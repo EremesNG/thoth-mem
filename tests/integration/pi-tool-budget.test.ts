@@ -26,9 +26,11 @@ it('keeps the five registered Pi definitions within their model-facing budget', 
     name, description, parameters, promptSnippet, promptGuidelines,
   }).length, 0);
 
-  // Compacted: 9,478 chars, with 5% headroom. Keep at least 20% off 11,895.
-  expect(size).toBeLessThanOrEqual(9_952);
-  expect(size).toBeLessThanOrEqual(Math.floor(11_895 * 0.8));
+  // Pi-only trimmed definitions: 6,434 chars, with 5% headroom.
+  // Namespace metadata and the always-on guideline are measured separately.
+  expect(size).toBe(6_434);
+  expect(size).toBeLessThanOrEqual(6_756);
+  expect(size).toBeLessThanOrEqual(Math.floor(9_478 * 0.8));
 });
 
 it('locks the six OpenCode native definitions aggregate model-facing budget', async () => {

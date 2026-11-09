@@ -1,6 +1,7 @@
 import type { LifecycleResult } from '../../memory-core/contracts.js';
 import { TOOL_OUTPUT_MAX_CHARS } from '../../tools/bounded-json.js';
-import { MEMORY_RECALL_INSTRUCTION_SENTENCES, MEMORY_SAVE_INSTRUCTION_SENTENCES, MEMORY_TOOL_CATALOG, type MemoryToolName } from '../../tools/index.js';
+import type { MemoryToolName } from '../../tools/index.js';
+import { parsePiExposure, resolvePiExposure, PI_MEMORY_GUIDELINE, PI_TOOL_CATALOG, PI_TOOL_NAMESPACE, type PiToolName, type PiToolExposure } from './tool-surface.js';
 import { recoveryWithProvenance, type RecoveryBlock } from '../recovery.js';
 import { createPiMcpClient, PiMcpStartupTimeoutError, type PiMcpClient, type PiMcpClientOptions } from './mcp-client.js';
 import { createToolRenderers } from './render.js';
@@ -22,10 +23,15 @@ interface PiToolResult {
 }
 
 interface PiExtensionApi {
+  getActiveTools?(): string[];
+  setActiveTools?(names: string[]): void;
   registerTool(definition: {
     name: string;
     label: string;
     description: string;
+    exposure?: PiToolExposure;
+    namespace?: typeof PI_TOOL_NAMESPACE;
+    defaultActive?: boolean;
     promptGuidelines?: string[];
     promptSnippet?: string;
     parameters: Record<string, unknown>;
@@ -117,25 +123,20 @@ export function createPiExtension(options: PiExtensionOptions = {}): (pi: PiExte
       catch (error) { report(error instanceof PiMcpStartupTimeoutError ? 'pi_mcp_startup_timeout' : 'pi_lifecycle_request_failed', context); return undefined; }
     };
 
-    for (const tool of MEMORY_TOOL_CATALOG) {
-      if (tool.name === 'mem_session') continue;
+    const exposures = new Map<PiToolName, PiToolExposure>();
+    const register = (tool: typeof PI_TOOL_CATALOG[number], exposure: PiToolExposure): void => {
       pi.registerTool({
         name: tool.name,
         label: tool.name,
         description: tool.description,
         parameters: tool.inputSchema,
-        ...(tool.name === 'mem_recall' ? {
-          promptGuidelines: [...MEMORY_RECALL_INSTRUCTION_SENTENCES],
-          promptSnippet: 'Recall project memory before non-trivial repository work.',
-        } : {}),
-        ...(tool.name === 'mem_save' ? {
-          promptGuidelines: [...MEMORY_SAVE_INSTRUCTION_SENTENCES],
-          promptSnippet: 'Save verified project knowledge and continuation handoffs.',
-        } : {}),
+        namespace: PI_TOOL_NAMESPACE,
+        exposure,
+        defaultActive: exposure === 'direct',
         ...createToolRenderers(tool.name),
         async execute(_toolCallId, params, signal, _onUpdate, context) {
           try {
-            const result = await client.callTool(tool.name as MemoryToolName, params, signal);
+            const result = await client.callTool(tool.name, params, signal);
             return { content: textContent(result, tool.name), details: result.structuredContent as Record<string, unknown> | undefined };
           } catch (error) {
             if (error instanceof PiMcpStartupTimeoutError) report('pi_mcp_startup_timeout', context);
@@ -146,9 +147,37 @@ export function createPiExtension(options: PiExtensionOptions = {}): (pi: PiExte
           }
         },
       });
-    }
+      exposures.set(tool.name, exposure);
+    };
+    // Action APIs are not bound during extension load.
+    for (const tool of PI_TOOL_CATALOG) register(tool, 'direct');
+
+    let exposureWarned = false;
+    const reconcileExposure = (context: PiExtensionContext): void => {
+      const configuration = parsePiExposure(process.env.THOTH_MEM_PI_EXPOSURE);
+      if (configuration.invalid && !exposureWarned && context.ui) {
+        exposureWarned = true;
+        report('pi_exposure_invalid_using_auto', context);
+      }
+      let active: string[] | undefined;
+      try {
+        if (pi.getActiveTools && pi.setActiveTools) active = pi.getActiveTools();
+      } catch { /* Unbound runtimes use direct exposure. */ }
+      const desired = resolvePiExposure(configuration.mode, active ?? []);
+      for (const tool of PI_TOOL_CATALOG) {
+        if (exposures.get(tool.name) !== desired[tool.name]) register(tool, desired[tool.name]);
+      }
+      if (!active) return;
+      const nonDirect = new Set<string>(PI_TOOL_CATALOG.filter(({ name }) => desired[name] !== 'direct').map(({ name }) => name));
+      const next = new Set(active.filter((name) => !nonDirect.has(name)));
+      for (const tool of PI_TOOL_CATALOG) if (desired[tool.name] === 'direct') next.add(tool.name);
+      const current = new Set(active);
+      if (current.size !== next.size || [...next].some((name) => !current.has(name))) pi.setActiveTools?.([...next]);
+    };
 
     pi.on('session_start', async (event, context) => {
+      exposureWarned = false;
+      reconcileExposure(context);
       try {
         const nextState = createPiLifecycleState(context, options.createRunNonce);
         if (nextState.rootSessionKey !== state?.rootSessionKey) startupTimeoutWarned = false;
@@ -176,7 +205,14 @@ export function createPiExtension(options: PiExtensionOptions = {}): (pi: PiExte
       } catch { report('pi_input_capture_failed', context); }
       return { action: 'continue' };
     });
-    pi.on('before_agent_start', async (_event, context) => {
+    pi.on('before_agent_start', async (event, context) => {
+      reconcileExposure(context);
+      const promptOptions = asRecord(event.systemPromptOptions);
+      if (promptOptions) {
+        const guidelines = Array.isArray(promptOptions.promptGuidelines) ? promptOptions.promptGuidelines : [];
+        if (!guidelines.includes(PI_MEMORY_GUIDELINE)) guidelines.push(PI_MEMORY_GUIDELINE);
+        promptOptions.promptGuidelines = guidelines;
+      }
       const run = state;
       const pending = delivery;
       if (!run || !pending) return undefined;

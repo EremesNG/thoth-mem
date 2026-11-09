@@ -1,0 +1,67 @@
+import { MEMORY_TOOL_CATALOG, type MemoryToolName } from '../../tools/index.js';
+
+export type PiToolName = Exclude<MemoryToolName, 'mem_session'>;
+export type PiToolExposure = 'direct' | 'codemode' | 'deferred';
+export type PiExposureMode = 'auto' | 'direct';
+
+const DESCRIPTIONS: Record<PiToolName, string> = {
+  mem_save: 'Save verified knowledge. Use verified project_key copied verbatim, never derived; root_session_key and harness together or neither. Send exactly one branch: evidence, observation, observation_review, observation_promotion. Handoffs require a stable topic_key; close with outcome under that key. Promoted content: Result, Rationale, optional Scope and Caveat / safe action.',
+  mem_recall: 'Search promoted project memory with task key terms.',
+  mem_context: 'Bounded handoff-first continuity; session pair together or neither.',
+  mem_get: 'Expand a selected record.',
+  mem_project: 'Read project views; list needs no fields, history needs id, other actions need project_key.',
+};
+
+// Clone schema structure without changing validation or the shared MCP catalog.
+// Keep compact identity and operation conditions; omit redundant field prose.
+const PROPERTY_DESCRIPTIONS: Record<string, string> = {
+  project_key: 'Verified project_key verbatim; never derived.',
+  evidence: 'Metadata needs event_key + session pair; forbids memory.',
+  memory: 'Requires evidence without metadata.',
+  observation: 'Needs event_key; session needs pair + coverage; project forbids coverage.',
+  observation_review: 'Needs event_key + session pair.',
+  observation_promotion: 'Needs event_key + session pair.',
+  cursor: 'Unchanged nextCursor; preserve project_key, since, until.',
+};
+
+function trimSchema(value: unknown, property?: string): unknown {
+  if (Array.isArray(value)) return value.map((child) => trimSchema(child));
+  if (!value || typeof value !== 'object') return value;
+  return Object.fromEntries(Object.entries(value).flatMap(([key, child]) => {
+    if (key === 'description') return property && PROPERTY_DESCRIPTIONS[property] ? [[key, PROPERTY_DESCRIPTIONS[property]]] : [];
+    if (key === 'properties' && child && typeof child === 'object') {
+      return [[key, Object.fromEntries(Object.entries(child).map(([name, schema]) => [name, trimSchema(schema, name)]))]];
+    }
+    return [[key, trimSchema(child)]];
+  }));
+}
+
+export const PI_TOOL_NAMESPACE = {
+  name: 'thoth_mem',
+  description: 'Project memory: recall/save; mem_context continuity, mem_get expansion, mem_project views.',
+  instructions: 'Call tools.mem_recall or tools.mem_save in codemode. Discover rare tools with searchTools or describeTool: mem_context builds bounded handoff-first continuity (project_key; session pair together or neither); mem_get expands a prior result id; mem_project provides list, timeline, briefing, history, summaries, observations. list needs no fields; history needs id; other actions need project_key. timeline accepts only project_key, since, until, cursor, limit, budget_chars. Session filters pair root_session_key with harness.',
+};
+
+export const PI_MEMORY_GUIDELINE = 'Before exploring non-trivial repository work, recall with task key terms, unprompted. Save verified decisions, root causes, failed approaches and non-obvious conventions unprompted. Use direct mem_recall/mem_save, or codemode tools.mem_recall/tools.mem_save; discover thoth_mem tools with searchTools/describeTool/describeNamespace. Skip trivial turns; use verified identity; close handoffs under the same topic_key.';
+
+export const PI_TOOL_CATALOG = MEMORY_TOOL_CATALOG.flatMap((tool) => tool.name === 'mem_session' ? [] : [{
+  name: tool.name as PiToolName,
+  description: DESCRIPTIONS[tool.name],
+  inputSchema: trimSchema(tool.inputSchema) as Record<string, unknown>,
+}]);
+
+export function parsePiExposure(value: string | undefined): { mode: PiExposureMode; invalid: boolean } {
+  return { mode: value === 'direct' ? 'direct' : 'auto', invalid: value !== undefined && value !== 'auto' && value !== 'direct' };
+}
+
+export function resolvePiExposure(mode: PiExposureMode, activeToolNames: readonly string[]): Record<PiToolName, PiToolExposure> {
+  const codemode = mode === 'auto' && activeToolNames.includes('codemode');
+  const discoverable = mode === 'auto' && (codemode || activeToolNames.includes('tool_search'));
+  return {
+    mem_save: codemode ? 'codemode' : 'direct',
+    mem_recall: codemode ? 'codemode' : 'direct',
+    mem_context: discoverable ? 'deferred' : 'direct',
+    mem_get: discoverable ? 'deferred' : 'direct',
+    mem_project: discoverable ? 'deferred' : 'direct',
+  };
+}
