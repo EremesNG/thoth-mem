@@ -36,7 +36,7 @@ The supported-host contract has exactly four native hosts:
 | OpenCode | `setup opencode` gates on stable ≥2.2.6; V2 native tools, packaged Skill, instruction-entry recovery, and one literal-Node/npx MCP child. | `tests/integration/opencode-native-plugin.test.ts`, `tests/integration/lifecycle.test.ts` |
 | Codex | `setup codex`; native plugin hooks call the shared public runner and pinned Node runtime. | `tests/integration/public-plugin-runner.test.ts`, `tests/setup/native-managers.test.ts` |
 | Claude Code | `setup claude`; native hooks call the shared public runner and pinned Node runtime. | `tests/integration/public-plugin-runner.test.ts`, `tests/setup/native-managers.test.ts` |
-| Pi | `setup pi`; admission is capability-based with no version allowlist. The native extension shares one lazy Node MCP child for tools and lifecycle calls. Reproducible SDK baseline: `1.0.1`; packed smoke reports the host selected by `PATH`. | `tests/setup/pi.test.ts`, `tests/integration/pi-lifecycle.test.ts`, `tests/integration/pi-mcp-client.test.ts`, `tests/integration/pi-native-plugin.test.ts`, `tests/integration/pi-tool-error.test.ts` |
+| Pi | `setup pi`; admission is capability-based with no version allowlist. The native extension shares one lazy Node MCP child for tools and lifecycle calls. Reproducible SDK baseline: `1.5.0`; packed smoke reports the host selected by `PATH`. | `tests/setup/pi.test.ts`, `tests/integration/pi-lifecycle.test.ts`, `tests/integration/pi-mcp-client.test.ts`, `tests/integration/pi-native-plugin.test.ts`, `tests/integration/pi-tool-error.test.ts` |
 
 Opt-in disposable OpenCode ≥2.2.6 loopback-provider verification (otherwise skipped): after `pnpm run build`, run `THOTH_MEM_OPENCODE_HOST_TEST=1 pnpm exec vitest run tests/integration/opencode-v2-host.test.ts --config vitest.integration.config.ts` (PowerShell: set `$env:THOTH_MEM_OPENCODE_HOST_TEST='1'` first).
 
@@ -50,9 +50,11 @@ pnpm exec vitest run tests/setup/pi.test.ts tests/integration/pi-lifecycle.test.
 Tool-contract size guards are `tests/tools/tool-budget.test.ts` for the six MCP
 definitions and `tests/integration/pi-tool-budget.test.ts` for Pi's five native
 definitions. They assert exact names and aggregate `JSON.stringify(...).length`
-character budgets: Pi 9,478 (ceiling 9,952) and MCP 11,332 (ceiling 11,899), with
-about 5% headroom and a separate guard for at least 20% savings from Pi 11,895
-and MCP 14,327 (recorded baseline 14,457). Increasing a budget requires a deliberate
+character budgets: Pi 6,434 for its Pi-only trimmed direct definitions (ceiling
+6,756, and at least 20% below the previous 9,478) and MCP 11,332 (ceiling 11,899),
+with about 5% headroom and a separate MCP guard for at least 20% savings from
+14,327 (recorded baseline 14,457). Pi exposure (codemode/deferred/direct) is
+covered by `tests/integration/pi-tool-exposure.test.ts`. Increasing a budget requires a deliberate
 definition change. Tool descriptions remain 1,574 chars (ceiling 1,653). Pi omits
 `$schema` and keeps `mem_session` hook-only, while MCP still enumerates all six tools.
 `tests/tools/published-schema.test.ts` validates representative strict inputs against

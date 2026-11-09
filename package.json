@@ -89,8 +89,8 @@
   },
   "devDependencies": {
     "@opencode/plugin": "2.2.6",
-    "@earendil-works/pi-coding-agent": "1.0.1",
-    "@earendil-works/pi-tui": "1.0.1",
+    "@earendil-works/pi-coding-agent": "1.5.0",
+    "@earendil-works/pi-tui": "1.5.0",
     "@types/better-sqlite3": "^7.6.13",
     "@types/node": "^25.9.1",
     "esbuild": "^0.25.5",

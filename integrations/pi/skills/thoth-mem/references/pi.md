@@ -21,7 +21,35 @@ accepted only when the returned project and session identity match the local
 dispatch.
 The extension alone calls `mem_session`; it is not a model-visible Pi tool.
 
-Pi's tested `1.0.1` SDK baseline exposes no native delegated-agent identity
+## Tool reachability
+
+All five memory tools belong to the `thoth_mem` namespace and retain the same
+inputs and identity rules. By default (`THOTH_MEM_PI_EXPOSURE=auto`):
+
+- With `codemode` active, call `await tools.mem_recall({...})` and
+  `await tools.mem_save({...})` from codemode scripts, not as direct tool calls.
+- `mem_context`, `mem_get`, and `mem_project` are deferred when `codemode` or
+  `tool_search` is active. Find them with codemode `searchTools`, `describeTool`,
+  or `describeNamespace("thoth_mem")`; call them through `tools.<name>`.
+  With only `tool_search`, search to activate a rare tool before calling it.
+  Exposure is reconciled each turn, so rediscover when needed.
+- Without either discovery tool, all five are direct tools. With only
+  `tool_search`, recall and save remain direct.
+- `THOTH_MEM_PI_EXPOSURE=direct` forces all five direct. Unknown values use auto
+  and produce at most one bounded warning per session.
+
+The extension re-evaluates active capabilities at session start and before each
+run, preserving unrelated active tools. A static recall/save rule is supplied
+every turn through structured prompt guidelines; recovery content remains only
+in the hidden message described above, never in system prompt guidelines.
+
+Codemode's inline listing shares a budget (Pi 1.5 defaults to 3000 estimated
+tokens) with other tools. Overflow omits some declarations from that listing,
+not from callable tools: use `searchTools`, `describeTool`, `describeNamespace`,
+or `ALL_TOOLS` to find them. Namespace instructions are available through
+`describeNamespace`, not in the inline listing.
+
+Pi's tested `1.5.0` SDK baseline exposes no native delegated-agent identity
 contract. The integration must not infer root authority or community delegation
 semantics from extension metadata, prompts, tool output, package sources, or
 third-party agent plugins. Ambiguous, incomplete, or child-key-mismatched
