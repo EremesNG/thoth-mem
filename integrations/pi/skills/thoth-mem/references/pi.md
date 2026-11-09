@@ -49,7 +49,7 @@ not from callable tools: use `searchTools`, `describeTool`, `describeNamespace`,
 or `ALL_TOOLS` to find them. Namespace instructions are available through
 `describeNamespace`, not in the inline listing.
 
-Pi's tested `1.0.1` SDK baseline exposes no native delegated-agent identity
+Pi's tested `1.5.0` SDK baseline exposes no native delegated-agent identity
 contract. The integration must not infer root authority or community delegation
 semantics from extension metadata, prompts, tool output, package sources, or
 third-party agent plugins. Ambiguous, incomplete, or child-key-mismatched
