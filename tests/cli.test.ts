@@ -337,15 +337,17 @@ describe('project merge CLI', () => {
       expect(JSON.parse(String(stdout.mock.calls.at(-1)?.[0]))).toEqual({
         schema: 'thoth-mem.project.merge.v1', data: {
           dryRun: true, from: { id: newer.projectId, key: from.key, name: from.name, counts },
-          into: { id: older.projectId, key: into.key, name: into.name, counts }, collisions,
+          into: { id: older.projectId, key: into.key, name: into.name, counts }, collisions, derivedSummaries: 1,
         },
       });
+      expect(await runCli([...args.filter((arg) => arg !== '--json'), '--dry-run'])).toBe(0);
+      expect(stdout.mock.calls.map(([chunk]) => chunk)).toContain('Derived summaries: 1\n');
       expect(readFileSync(databasePath).equals(bytes)).toBe(true);
       expect(readdirSync(dataDir)).toEqual(files);
 
       expect(await runCli(args)).toBe(0);
       const { data } = JSON.parse(String(stdout.mock.calls.at(-1)?.[0]));
-      expect(data).toMatchObject({ dryRun: false, collisions, mergedAt: expect.any(String), backup: { path: expect.any(String), status: 'created' } });
+      expect(data).toMatchObject({ dryRun: false, collisions, derivedSummaries: 1, mergedAt: expect.any(String), backup: { path: expect.any(String), status: 'created' } });
       const backup = new Database(data.backup.path, { readonly: true, fileMustExist: true });
       try {
         expect(backup.pragma('integrity_check', { simple: true })).toBe('ok');

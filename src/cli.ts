@@ -186,6 +186,7 @@ function runProjectIdentityCommand(args: string[], start: number, command: 'merg
       for (const side of [report.from, report.into]) {
         process.stdout.write(`- ${side.key}: ${Object.entries(side.counts).map(([kind, count]) => `${kind}=${count}`).join(', ')}\n`);
       }
+      process.stdout.write(`Derived summaries: ${report.derivedSummaries}\n`);
       process.stdout.write(`Current-topic collisions: ${report.collisions.length}\n`);
       for (const { topicKey, winnerId, supersededIds } of report.collisions) {
         process.stdout.write(`- ${topicKey}: keep ${winnerId}; supersede ${supersededIds.join(', ')}\n`);

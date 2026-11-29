@@ -99,7 +99,7 @@ export interface ProjectRenameInput { selector: string; name: string }
 export interface ProjectMergeInput { from: string; into: string; dryRun?: boolean }
 type ProjectMergeSide = StoredProjectIdentity & { counts: Record<'memories' | 'evidence' | 'sessions' | 'summaries' | 'observations', number> };
 interface ProjectMergePlan { from: ProjectMergeSide; into: ProjectMergeSide; collisions: Array<{ topicKey: string; winnerId: string; supersededIds: string[] }> }
-type ProjectMergeResult = ProjectMergePlan & ({ dryRun: true } | { dryRun: false; mergedAt: string; backup: MigrationBackup });
+type ProjectMergeResult = ProjectMergePlan & { derivedSummaries: number } & ({ dryRun: true } | { dryRun: false; mergedAt: string; backup: MigrationBackup });
 export interface ProjectListing { id: string; key: string; name: string; aliases: string[]; aliasCount: number; aliasesTruncated: boolean; shadowed: boolean }
 export type { ProjectMergeCandidate };
 
@@ -477,7 +477,10 @@ export class MemoryService {
   mergeProjects(input: ProjectMergeInput): ProjectMergeResult {
     const from = validateProjectSelector(input.from);
     const into = validateProjectSelector(input.into);
-    if (input.dryRun) return this.database.transaction(() => ({ ...planProjectMerge(this.database, from, into), dryRun: true as const }))();
+    if (input.dryRun) return this.database.transaction(() => {
+      const plan = planProjectMerge(this.database, from, into);
+      return { ...plan, dryRun: true as const, derivedSummaries: this.summarizeMergeSource(plan.from, 'preview') };
+    })();
     if (this.database.readonly || this.database.inTransaction || this.database.name === ':memory:') {
       throw new Error('Project merge apply requires a writable file-backed database and its own transaction');
     }
@@ -491,6 +494,8 @@ export class MemoryService {
       finally { source.close(); }
       if (!backup) throw new Error('Project merge requires a verified backup');
 
+      // A historical owner cannot accept normal summary writes after the link.
+      const derivedSummaries = this.summarizeMergeSource(plan.from, 'apply');
       const mergedAt = now();
       const sourceId = plan.from.id;
       const targetId = plan.into.id;
@@ -506,8 +511,29 @@ export class MemoryService {
       for (const collision of plan.collisions) {
         for (const loser of collision.supersededIds) supersede.run(mergedAt, loser);
       }
-      return { ...plan, dryRun: false, mergedAt, backup };
+      return { ...plan, dryRun: false, derivedSummaries, mergedAt, backup };
     }).immediate();
+  }
+
+  private summarizeMergeSource(project: StoredProjectIdentity, mode: 'preview' | 'apply'): number {
+    // Existing historical members were materialized on their own merge. Only
+    // the still-canonical source can gain new evidence and needs to be checked.
+    const pending = this.database.prepare<[string], SessionIdentityInput & { id: string; watermark: number }>(`
+      SELECT s.id,s.root_session_key AS rootSessionKey,s.harness,max(se.sequence) AS watermark
+      FROM sessions s JOIN session_events se ON se.session_id=s.id
+      JOIN evidence e ON e.id=se.evidence_id
+      LEFT JOIN session_summaries ss ON ss.session_id=s.id AND ss.status='current'
+      WHERE s.project_id=? AND e.kind<>'session_summary' AND se.sequence>coalesce(ss.source_sequence_to,0)
+      GROUP BY s.id ORDER BY s.id
+    `).all(project.id);
+    let derived = 0;
+    for (const session of pending) {
+      const summary = deriveSessionSummary(this.database, session.id, session.watermark);
+      if (!summary) continue;
+      if (mode === 'apply') this.persistDerivedSessionSummary(project, session, summary);
+      derived += 1;
+    }
+    return derived;
   }
 
   adoption(selector: string, asOf = new Date()) {
@@ -1222,8 +1248,12 @@ export class MemoryService {
       if (resolveProjectIdentityKey(this.database, project.key)?.id !== project.id) return current ? sessionSummaryFromId(this.database, current.id) : null;
       const summary = deriveSessionSummary(this.database, sessionId, watermark);
       if (!summary) return null;
-      return this.persistSessionSummary(project, { rootSessionKey: session.root_session_key, harness: session.harness }, `derived-summary:${sessionId}:${watermark}`, summary);
+      return this.persistDerivedSessionSummary(project, { id: sessionId, rootSessionKey: session.root_session_key, harness: session.harness }, summary);
     })();
+  }
+
+  private persistDerivedSessionSummary(project: LifecycleInput['project'], session: SessionIdentityInput & { id: string }, summary: SessionSummaryInput): SessionSummaryRecord {
+    return this.persistSessionSummary(project, session, `derived-summary:${session.id}:${summary.coverage.toSequence}`, summary);
   }
 
   private persistSessionSummary(project: LifecycleInput['project'], session: SessionIdentityInput, eventKey: string, summary: SessionSummaryInput): SessionSummaryRecord {

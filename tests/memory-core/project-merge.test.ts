@@ -1,4 +1,4 @@
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdtempSync, readdirSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
@@ -25,13 +25,61 @@ function fixture() {
     const database = new Database(databasePath, { readonly: true });
     try { check(database); } finally { database.close(); }
   };
-  return { service, merge, inspect };
+  // Include the WAL (committed bytes may still be there), not SQLite's transient shared memory.
+  const snapshotFiles = () => readdirSync(root).filter((name) => !name.endsWith('-shm'))
+    .map((name) => [name, readFileSync(join(root, name))] as const);
+  return { service, merge, inspect, snapshotFiles };
 }
 
 const evidence = (content: string) => ({ kind: 'explicit_save' as const, content });
 const decision = (content: string) => ({ kind: 'decision' as const, title: content, content, topicKey: 'group-topic' });
 
 describe('merged project writes and replays', () => {
+  it.each(['missing', 'stale'] as const)('preserves interrupted recovery with a %s source summary', (summaryState) => {
+    const baseline = fixture();
+    const merged = fixture();
+    const prompt = 'Verify that native recovery preserves the interrupted session objective after a project merge.';
+    const capture = { ...session, project: from, operation: 'capture_root' as const, eventKey: 'latest-prompt', content: prompt };
+    const recover = { harness: session.harness, rootSessionKey: 'next-root', operation: 'recover' as const, eventKey: 'recover' };
+    const seed = (service: MemoryService) => {
+      service.lifecycle({ ...session, project: into, operation: 'enroll', eventKey: 'enroll' });
+      service.lifecycle({ ...capture, project: control, content: 'The unrelated project has its own recoverable session objective.' });
+      let prior: string | null = null;
+      if (summaryState === 'stale') {
+        service.lifecycle({ ...capture, eventKey: 'first-prompt', content: 'Begin work on the interrupted session before capturing its updated objective.' });
+        prior = service.lifecycle({ ...session, project: from, operation: 'finalize', eventKey: 'finalize' }).summaryId;
+        expect(prior).not.toBeNull();
+      }
+      return { prior, captured: service.lifecycle(capture) };
+    };
+    try {
+      seed(baseline.service);
+      const withoutMerge = baseline.service.lifecycle({ ...recover, project: from }).recovery!;
+      expect(withoutMerge.selectedSummaryIds).toHaveLength(1);
+      expect(withoutMerge.context).toContain(prompt);
+
+      const { prior, captured } = seed(merged.service);
+      const before = merged.snapshotFiles();
+      const preview = merged.service.mergeProjects({ from: from.key, into: into.key, dryRun: true });
+      expect(merged.snapshotFiles()).toEqual(before);
+      const report = merged.merge();
+      const [current] = merged.service.projectSummaries({ projectKey: into.key }).items;
+      const result = merged.service.lifecycle({ ...recover, project: into });
+      expect(result.recovery!.selectedRecordIds).toHaveLength(withoutMerge.selectedRecordIds.length);
+      expect(result.recovery!.context).toContain(prompt);
+      expect(recoveryWithProvenance(result, recover.rootSessionKey, into, recover.harness)).toMatchObject({ source: 'verified' });
+
+      expect(preview).toMatchObject({ derivedSummaries: 1 });
+      expect(report).toMatchObject({ derivedSummaries: 1 });
+      expect(current).toMatchObject({
+        id: result.recovery!.selectedSummaryIds[0], projectId: captured.projectId, sessionId: captured.sessionId,
+        coverage: { toSequence: captured.event!.sequence }, status: 'current', supersedesId: prior,
+      });
+      expect(current!.claims).toContainEqual(expect.objectContaining({ kind: 'objective', content: prompt, supportIds: [captured.evidenceId] }));
+      expect(merged.service.projectSummaries({ projectKey: control.key, history: true }).items).toEqual([]);
+    } finally { baseline.service.close(); merged.service.close(); }
+  });
+
   it('retargets bound keys and preserves alias ownership through a subsequent group merge', () => {
     const { service, merge, inspect } = fixture();
     const clone = { key: 'git:bound-clone', name: 'Bound Clone', aliases: ['path:/bound-clone'] };
