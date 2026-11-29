@@ -35,7 +35,7 @@ function nativePi(cwd: string, dataDir: string, env: NodeJS.ProcessEnv = process
     registerTool: (tool) => tools.set(tool.name, tool), on: (name, handler) => handlers.set(name, handler),
   });
   return {
-    diagnostic, tools,
+    context, diagnostic, tools,
     event: (name: string, event: Record<string, unknown> = {}) => handlers.get(name)!(event, context),
     save: (project_key: string, project_intent?: 'foreign', signal?: AbortSignal) => tools.get('mem_save')!.execute('save', {
       project_key, project_name: 'Fixture', evidence: { kind: 'explicit_save', content: 'Verified workspace result.' }, ...(project_intent ? { project_intent } : {}),
@@ -108,6 +108,34 @@ describe('Pi native extension', () => {
       await pi.event('session_shutdown', { reason: 'reload' });
       start.mockRestore();
     }
+  });
+
+  it.each([
+    { failure: 'reload recovery deduplication', reason: 'reload' },
+    { failure: 'start reason validation', reason: '' },
+  ])('keeps the verified run pinned for saves and shutdown when $failure fails', async ({ reason }) => {
+    const cwd = mkdtempSync(join(tmpdir(), 'thoth-pi-start-failure-')); roots.push(cwd);
+    const workspaceKey = resolveLocalProjectIdentity(cwd).key;
+    const databasePath = join(cwd, 'memory.sqlite');
+    registerPiFixtureProject(databasePath, 'foreign');
+    // Invalid reasons prevent enrollment, so seed the workspace separately in that case.
+    if (reason !== 'reload') registerPiFixtureProject(databasePath, workspaceKey);
+    const pi = nativePi(cwd, cwd);
+    if (reason === 'reload') pi.context.sessionManager.getBranch = () => { throw new Error('branch unavailable'); };
+    try {
+      await pi.event('session_start', { reason });
+      expect(pi.diagnostic.mock.calls).toEqual([['pi_session_start_failed']]);
+      expect(await pi.event('before_agent_start')).toBeUndefined();
+      await expect.soft(pi.save('foreign')).rejects.toMatchObject(mismatch);
+      await expect(pi.save(workspaceKey)).resolves.toMatchObject({ details: { data: { evidence: expect.anything() } } });
+      await pi.event('input', { source: 'interactive', text: 'Capture verified workspace state after a failed start step.' });
+      await pi.event('session_shutdown', { reason: 'quit', targetSessionFile: 'session.jsonl' });
+      const service = new MemoryService({ databasePath });
+      try {
+        expect(service.projectSummaries({ projectKey: workspaceKey, rootSessionKey: 'workspace-run', harness: 'pi', budgetChars: 4_000 }).items)
+          .toEqual([expect.objectContaining({ version: 1, status: 'current' })]);
+      } finally { service.close(); }
+    } finally { await pi.event('session_shutdown', { reason: 'reload' }); }
   });
 
   it('clears the inherited pin when the run workspace is unresolved', async () => {

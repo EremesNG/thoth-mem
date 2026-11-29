@@ -222,7 +222,11 @@ export function createPiExtension(options: PiExtensionOptions = {}): (pi: PiExte
           : recoveryWithProvenance(recovered, run.rootSessionKey, run.project, 'pi');
         delivery = recovery ? { recovery, fallbackDelivered: false } : undefined;
       } catch {
-        if (state === (run ?? previousRun)) { state = undefined; delivery = undefined; }
+        if (state === (run ?? previousRun)) {
+          // Once verified, the run owns the workspace pin and shutdown even if recovery fails.
+          if (!run) state = undefined;
+          delivery = undefined;
+        }
         report('pi_session_start_failed', context);
       }
     });
