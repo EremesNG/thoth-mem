@@ -4,10 +4,12 @@ import { promisify } from 'node:util';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
 
+import { ProjectAdmissionError } from '../memory-core/contracts.js';
 import type { MemoryToolName } from '../tools/index.js';
 
 const DEFAULT_TIMEOUT_MS = 5_000;
 const DEFAULT_MAX_OUTPUT_BYTES = 256_000;
+const WORKSPACE_PROJECT_KEY_ENV = 'THOTH_MEM_WORKSPACE_PROJECT_KEY';
 
 export class McpChildStartupTimeoutError extends Error {
   readonly code = 'startup_timeout';
@@ -34,6 +36,7 @@ export interface McpChildClientOptions {
   startupTimeoutMs?: number;
   startupTimeoutError?: (message?: string) => McpChildStartupTimeoutError;
   env?: NodeJS.ProcessEnv;
+  workspaceProjectKey?: string;
   timeoutMs?: number;
   maxOutputBytes?: number;
   connect?: () => Promise<McpChildConnection>;
@@ -43,6 +46,55 @@ export interface McpChildClientOptions {
 export interface McpChildClient {
   callTool(name: MemoryToolName, arguments_: Record<string, unknown>, signal?: AbortSignal): Promise<Record<string, unknown>>;
   close(): Promise<void>;
+}
+
+export interface WorkspaceMcpClient extends Pick<McpChildClient, 'close'> {
+  callTool(projectKey: string | undefined, ...request: Parameters<McpChildClient['callTool']>): ReturnType<McpChildClient['callTool']>;
+}
+
+export function createWorkspaceMcpClient(createClient: (projectKey: string | undefined) => McpChildClient): WorkspaceMcpClient {
+  type Child = { projectKey: string | undefined; client: McpChildClient; inFlight: number; closing?: Promise<void> };
+  const children = new Set<Child>();
+  let current: Child | undefined;
+  let closed = false;
+  const dispose = (child: Child): Promise<void> => child.closing ??= child.client.close().finally(() => children.delete(child));
+  const retire = (child: Child): void => { void dispose(child).catch(() => undefined); };
+  return {
+    async callTool(projectKey, ...request) {
+      if (closed) throw new Error('Memory bridge is closed');
+      if (!current || current.projectKey !== projectKey) {
+        const previous = current;
+        // Publish the new slot before yielding. The child client coalesces its startup.
+        current = { projectKey, client: createClient(projectKey), inFlight: 0 };
+        children.add(current);
+        if (previous && previous.inFlight === 0) retire(previous);
+      }
+      const child = current;
+      child.inFlight += 1;
+      try { return await child.client.callTool(...request); }
+      finally {
+        child.inFlight -= 1;
+        // Closing a retired child must not delay its last response.
+        if (child !== current && child.inFlight === 0) retire(child);
+      }
+    },
+    async close() {
+      closed = true;
+      await Promise.all([...children].map(dispose));
+    },
+  };
+}
+
+export function projectAdmissionEnvelope(result: Record<string, unknown>) {
+  const payload = result.structuredContent;
+  if (result.isError !== true || !payload || typeof payload !== 'object' || !('schema' in payload)
+    || payload.schema !== 'thoth-mem.mcp.error' || !('error' in payload)) return undefined;
+  const error = payload.error;
+  if (!error || typeof error !== 'object' || !('code' in error) || !('retryable' in error) || error.retryable !== false) return undefined;
+  const { code } = error;
+  if (code !== 'project_not_found' && code !== 'project_mismatch') return undefined;
+  // Only fixed admission messages cross this boundary, not arbitrary MCP text.
+  return { schema: payload.schema, error: { code, message: new ProjectAdmissionError(code).message, retryable: false } };
 }
 
 function boundedError(error: unknown, options: McpChildClientOptions): Error {
@@ -56,7 +108,11 @@ function boundedError(error: unknown, options: McpChildClientOptions): Error {
 
 async function productionConnection(options: McpChildClientOptions, own: (connection: McpChildConnection) => void): Promise<McpChildConnection> {
   const client = new Client(options.clientIdentity);
-  const environment = Object.fromEntries(Object.entries(options.env ?? process.env).filter((entry): entry is [string, string] => typeof entry[1] === 'string'));
+  const environment = Object.fromEntries(Object.entries(options.env ?? process.env).filter((entry): entry is [string, string] => {
+    const name = process.platform === 'win32' ? entry[0].toUpperCase() : entry[0];
+    return name !== WORKSPACE_PROJECT_KEY_ENV && typeof entry[1] === 'string';
+  }));
+  if (options.workspaceProjectKey !== undefined) environment[WORKSPACE_PROJECT_KEY_ENV] = options.workspaceProjectKey;
   const transport = new StdioClientTransport({
     command: options.command,
     args: options.args,
@@ -177,6 +233,8 @@ export function createMcpChildClient(options: McpChildClientOptions): McpChildCl
         if (!value || typeof value !== 'object' || Array.isArray(value)) throw new Error('response envelope is invalid');
         const record = value as Record<string, unknown>;
         if (record.isError === true) {
+          const admission = name === 'mem_save' ? projectAdmissionEnvelope(record) : undefined;
+          if (admission) return { isError: true, structuredContent: admission, content: [{ type: 'text', text: JSON.stringify(admission) }] };
           const text = Array.isArray(record.content) && typeof (record.content[0] as { text?: unknown } | undefined)?.text === 'string'
             ? String((record.content[0] as { text: string }).text)
             : 'memory tool returned an error';

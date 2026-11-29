@@ -2,7 +2,7 @@ import type { Plugin } from '@opencode/plugin';
 
 import type { LifecycleInput, LifecycleResult } from '../../memory-core/contracts.js';
 import { normalizeAdapterEvent, type LifecycleIntent } from '../adapters/index.js';
-import type { McpChildClient } from '../mcp-child-client.js';
+import type { WorkspaceMcpClient } from '../mcp-child-client.js';
 import { resolveLocalProjectIdentity } from '../project-identity.js';
 import { identityOnlyRecovery, recoveryWithProvenance, type RecoveryBlock } from '../recovery.js';
 import { isBoundedIdentifier, resolveRootSession, sanitizeLifecycleContent, stableLifecycleEventKey } from './helpers.js';
@@ -15,7 +15,7 @@ const INTENTS: Record<LifecycleInput['operation'], LifecycleIntent> = {
 
 export async function registerLifecycle(
   ctx: Plugin.Context,
-  client: McpChildClient,
+  callTool: WorkspaceMcpClient['callTool'],
   subscription: AbortSignal,
   registrations: { dispose(): Promise<void> }[],
   report: (code: string) => void,
@@ -62,7 +62,7 @@ export async function registerLifecycle(
       projectName: project.name, rootSessionKey: sessionID, eventKey, ...(content ? { content } : {}),
     });
     dispatched.add(eventKey);
-    const result = await client.callTool('mem_session', {
+    const result = await callTool(input.project.key, 'mem_session', {
       operation: input.operation, harness: input.harness, project_key: input.project.key,
       project_name: input.project.name, root_session_key: input.rootSessionKey, event_key: input.eventKey,
       // A first prompt can beat session.created; bind before capturing its evidence.
@@ -101,7 +101,7 @@ export async function registerLifecycle(
     let recovery: RecoveryBlock | undefined;
     await bounded(async (signal) => {
       const project = resolveLocalProjectIdentity(ctx.location.directory);
-      const result = await client.callTool('mem_session', {
+      const result = await callTool(project.key, 'mem_session', {
         operation: 'recover', harness: 'opencode', project_key: project.key, project_name: project.name,
         ...(project.fingerprints ? { fingerprints: project.fingerprints } : {}),
         root_session_key: sessionID,

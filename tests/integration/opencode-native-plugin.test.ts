@@ -1,5 +1,5 @@
 import { spawnSync } from 'node:child_process';
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import * as fs from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { isAbsolute, join } from 'node:path';
@@ -8,6 +8,7 @@ import { pathToFileURL } from 'node:url';
 import type { Plugin } from '@opencode/plugin';
 import type { Info, ToolContext, ToolEditor } from '@opencode/plugin/promise/tool';
 import type { SkillEditor } from '@opencode/plugin/promise/skill';
+import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
 import Database from 'better-sqlite3';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -409,6 +410,147 @@ function pendingCloneMigration(database: Database.Database): void {
     INSERT INTO schema_migrations(version, applied_at) VALUES (12, 'revision-12-fixture');
   `);
 }
+
+function openCodeSave(fixture: ReturnType<typeof lifecycleFixture>) {
+  const tools = new Map<string, Info>();
+  vi.mocked(fixture.context.tool.transform).mockImplementation(async (transform) => {
+    transform({ add: (tool: Info) => tools.set(tool.name, tool) } as ToolEditor);
+    return { dispose: async () => undefined };
+  });
+  vi.mocked(fixture.context.session.get).mockResolvedValue({ id: 'root' } as Awaited<ReturnType<typeof fixture.context.session.get>>);
+  return {
+    tools,
+    save: async (project_key: string, project_intent?: 'foreign', signal = new AbortController().signal) => {
+      const result = await tools.get('mem_save')!.execute({
+        project_key, project_name: 'Fixture', evidence: { kind: 'explicit_save', content: 'Verified OpenCode workspace result.' }, ...(project_intent ? { project_intent } : {}),
+      }, { sessionID: 'root', signal } as ToolContext);
+      const content = Array.isArray(result.content) ? result.content[0] : result.content;
+      const text = typeof content === 'object' && content && 'text' in content ? content.text : content;
+      if (typeof text !== 'string') throw new Error('Missing OpenCode tool result text');
+      return JSON.parse(text) as unknown;
+    },
+  };
+}
+
+const openCodeAdmissionError = (code: string, message: string) => ({
+  schema: 'thoth-mem.mcp.error', error: { code, message, retryable: false },
+});
+const openCodeMismatch = openCodeAdmissionError('project_mismatch', 'Target project does not match the pinned workspace project.');
+const savedEvidence = { data: { evidence: expect.anything() } };
+
+function registerOpenCodeFixtureProject(dataDir: string, key: string) {
+  const service = new MemoryService({ databasePath: join(dataDir, 'memory.sqlite') });
+  try { service.lifecycle({ operation: 'enroll', harness: 'codex', project: { key, name: 'Fixture' }, rootSessionKey: 'seed', eventKey: 'seed' }); }
+  finally { service.close(); }
+}
+
+describe('OpenCode workspace pin', () => {
+  it('guards native saves while admitting both the workspace clone key and its canonical key', async () => {
+    const root = mkdtempSync(join(tmpdir(), 'thoth-opencode-save-pin-'));
+    let cleanup: (() => Promise<void>) | undefined;
+    try {
+      const { cwd, clone, original } = seedCloneIdentity(root);
+      registerOpenCodeFixtureProject(root, 'foreign');
+      const fixture = lifecycleFixture(true);
+      fixture.context.location.directory = cwd;
+      const { tools, save } = openCodeSave(fixture);
+      cleanup = await createThothMemPlugin({ runtimeConfig: {
+        explicitDataDir: root, env: { THOTH_MEM_WORKSPACE_PROJECT_KEY: 'foreign' },
+      } }).setup(fixture.context);
+      expect(tools.get('mem_save')?.input).toMatchObject({ properties: { project_intent: { enum: ['create', 'foreign'] } } });
+      await fixture.hook('prompt', { sessionID: 'root', messageID: 'first', prompt: { text: 'Capture the workspace before saving.' } });
+      expect(fixture.entries.get('thoth-mem-recovery')).toContain(`project_key=${clone.key};`);
+      await expect(save(clone.key)).resolves.toMatchObject(savedEvidence);
+      await expect(save(original.key)).resolves.toMatchObject(savedEvidence);
+      await expect(save('foreign')).resolves.toEqual(openCodeMismatch);
+      await expect(save('foreign', 'foreign')).resolves.toMatchObject(savedEvidence);
+      await expect(save('missing')).resolves.toEqual(openCodeAdmissionError('project_not_found', 'Target project is not registered.'));
+      await expect(save(clone.key, undefined, AbortSignal.abort('internal transport details'))).resolves.toEqual({
+        schema: 'thoth-mem.opencode.error', error: { code: 'tool_request_failed', message: 'Memory tool failed; retry the request.', retryable: true },
+      });
+    } finally { await cleanup?.(); rmSync(root, { recursive: true, force: true }); }
+  });
+
+  it('rotates once for concurrent calls after git init and lets the old path request finish', async () => {
+    const cwd = mkdtempSync(join(tmpdir(), 'thoth-opencode-save-rotate-'));
+    const fixture = lifecycleFixture(true);
+    fixture.context.location.directory = cwd;
+    const { save } = openCodeSave(fixture);
+    const entered = Promise.withResolvers<void>();
+    const release = Promise.withResolvers<void>();
+    const originalCall = Client.prototype.callTool;
+    let holdNextSave = false;
+    const call = vi.spyOn(Client.prototype, 'callTool').mockImplementation(async function (this: Client, request, ...args) {
+      if (request.name === 'mem_save' && holdNextSave) {
+        holdNextSave = false;
+        entered.resolve();
+        await release.promise;
+      }
+      return originalCall.call(this, request, ...args);
+    });
+    const start = vi.spyOn(StdioClientTransport.prototype, 'start');
+    let cleanup: (() => Promise<void>) | undefined;
+    let oldSave: ReturnType<typeof save> | undefined;
+    try {
+      const path = resolveLocalProjectIdentity(cwd).key;
+      cleanup = await createThothMemPlugin({ runtimeConfig: { explicitDataDir: cwd } }).setup(fixture.context);
+      await fixture.hook('prompt', { sessionID: 'root', messageID: 'first', prompt: { text: 'Capture the path workspace before Git initialization.' } });
+      expect(fixture.entries.get('thoth-mem-recovery')).toContain(`project_key=${path};`);
+      holdNextSave = true;
+      oldSave = save(path);
+      await Promise.race([entered.promise, oldSave.then(() => { throw new Error('Old child call never entered'); })]);
+      spawnSync('git', ['-C', cwd, 'init'], { stdio: 'pipe', windowsHide: true });
+      const git = resolveLocalProjectIdentity(cwd).key;
+      expect(git).toMatch(/^git:/u);
+      registerOpenCodeFixtureProject(cwd, git);
+      const rotated = await Promise.all([save(git), save(path)]);
+      expect(rotated[0]).toMatchObject(savedEvidence);
+      expect(rotated[1]).toEqual(openCodeMismatch);
+      expect(start).toHaveBeenCalledTimes(2);
+      release.resolve();
+      await expect(oldSave).resolves.toMatchObject(savedEvidence);
+    } finally {
+      release.resolve();
+      await oldSave;
+      await cleanup?.();
+      call.mockRestore();
+      start.mockRestore();
+      rmSync(cwd, { recursive: true, force: true });
+    }
+  });
+
+  it('removes an inherited pin when unresolved, pins the next resolved workspace and clears it again', async () => {
+    const root = mkdtempSync(join(tmpdir(), 'thoth-opencode-save-resolve-'));
+    const cwd = join(root, 'workspace');
+    const fixture = lifecycleFixture();
+    fixture.context.location.directory = cwd;
+    const { save } = openCodeSave(fixture);
+    const start = vi.spyOn(StdioClientTransport.prototype, 'start');
+    const diagnostic = vi.spyOn(console, 'error').mockImplementation(() => undefined);
+    let cleanup: (() => Promise<void>) | undefined;
+    vi.stubEnv('THOTH_MEM_WORKSPACE_PROJECT_KEY', ' invalid inherited pin ');
+    try {
+      writeFileSync(cwd, '');
+      registerOpenCodeFixtureProject(root, 'registered');
+      cleanup = await createThothMemPlugin({ runtimeConfig: { explicitDataDir: root } }).setup(fixture.context);
+      await expect(save('registered')).resolves.toMatchObject(savedEvidence);
+      expect(diagnostic).toHaveBeenCalledWith('[thoth-mem] OpenCode bridge degraded: opencode_workspace_project_unresolved');
+      rmSync(cwd);
+      mkdirSync(cwd);
+      await expect(save('registered')).resolves.toEqual(openCodeMismatch);
+      rmSync(cwd, { recursive: true });
+      writeFileSync(cwd, '');
+      await expect(save('registered')).resolves.toMatchObject(savedEvidence);
+      expect(start).toHaveBeenCalledTimes(3);
+    } finally {
+      await cleanup?.();
+      vi.unstubAllEnvs();
+      diagnostic.mockRestore();
+      start.mockRestore();
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+});
 
 describe('OpenCode clone enrollment across a pending migration', () => {
   it.each([true, false])('times out before dispatch without lifecycle writes, then retries (eligible=%s)', async (eligible) => {
