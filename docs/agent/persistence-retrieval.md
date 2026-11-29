@@ -46,6 +46,19 @@ Scoped `mem_recall` sizes its serialized envelope before the generic limiter. It
 
 Before final envelope bounding, `mem_project action=summaries` lists records newest first within `budget_chars`; records that fit that budget are unchanged. An oversized record retains all metadata and as many leading claims as fit, clipping the last included claim by code point when needed, with item `truncated: true`. Listing then stops with `payload_truncated`; a budget that holds a record's metadata never hides it behind an empty list. Use `mem_get` to expand a selected record, subject to the same tool-output cap.
 
+## Project admission for saves
+
+`mem_save` checks project admission inside the write transaction before persisting evidence, memory, or any observation submission, review, or promotion. A workspace pin comes from the server's `THOTH_MEM_WORKSPACE_PROJECT_KEY`, not from tool arguments. Pi pins the workspace for the session run; OpenCode resolves it per call. When workspace identity cannot be resolved, the child runs without a pin. Foreign-project checks are unavailable on Codex, Claude Code, and generic MCP; they enforce only the unregistered-key guard.
+
+| Target project | No intent | `project_intent: "create"` | `project_intent: "foreign"` |
+| --- | --- | --- | --- |
+| Unregistered (even if the key matches the pin) | `project_not_found` | Create and save | `project_not_found` |
+| Registered, no workspace pin | Save | Save | Save |
+| Registered, matches pinned workspace | Save | Save | Save |
+| Registered, differs from pinned workspace | `project_mismatch` | `project_mismatch` | Save |
+
+Registered keys are compared by canonical project, including clone bindings and merges. `create` never authorizes a save into an existing foreign project, and `foreign` never creates one. Rejections are non-retryable and leave no writes. Use the verified current project's key, not a key from recall unless the user explicitly asks to save there. Use `create` only to deliberately start an unregistered project (for example, on generic MCP without lifecycle hooks). Do not retry with an opt-in unless that intent is real. Internal lifecycle, import, and CLI paths are unchanged.
+
 ## Project identity and merge
 
 Each clone retains its own local `git:<uuid>` marker. `project_fingerprints` stores non-authoritative observations, not lookup keys. `project_key_bindings` maps exact Git keys to a canonical project by fingerprint or merge, separately from path aliases. Native integrations send fingerprints at session start. Admission requires launcher-set host metadata matching the root-session harness (the lifecycle CLI uses its explicit native harness); the client name is attribution only. Generic MCP callers still copy the verified key.
