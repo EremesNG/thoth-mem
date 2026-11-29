@@ -2,7 +2,16 @@ import { createHash } from 'node:crypto';
 
 import type Database from 'better-sqlite3';
 
-import type { EvidenceRecord, MemoryRecord, ProjectIdentityInput, SessionEventInput, SessionEventRecord, SessionIdentityInput } from '../contracts.js';
+import {
+  ProjectAdmissionError,
+  type EvidenceRecord,
+  type MemoryRecord,
+  type ProjectAdmissionPolicy,
+  type ProjectIdentityInput,
+  type SessionEventInput,
+  type SessionEventRecord,
+  type SessionIdentityInput,
+} from '../contracts.js';
 
 export function hashContent(value: string): string { return createHash('sha256').update(value.normalize('NFC')).digest('hex'); }
 export function stableUuid(value: string): string { const hex = hashContent(value); return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-5${hex.slice(13, 16)}-a${hex.slice(17, 20)}-${hex.slice(20, 32)}`; }
@@ -59,6 +68,21 @@ export function resolveProjectIdentityKey(database: Database.Database, key: stri
   if (!project) return undefined;
   const id = alias ? canonicalAliasOwner(database, alias) : canonicalProjectId(database, project.id);
   return id === project.id ? project : projectIdentityFromId(database, id);
+}
+
+/** Read-only check; call inside the save's immediate transaction before ensureProject can write. */
+export function requireProjectAdmission(database: Database.Database, key: string, policy?: ProjectAdmissionPolicy): void {
+  if (policy === undefined) return;
+  const { intent, workspaceProjectKey } = policy;
+  const target = resolveProjectIdentityKey(database, key);
+  if (!target) {
+    if (intent !== 'create') throw new ProjectAdmissionError('project_not_found');
+    return;
+  }
+  if (workspaceProjectKey === undefined || intent === 'foreign') return;
+  if (resolveProjectIdentityKey(database, workspaceProjectKey)?.id !== target.id) {
+    throw new ProjectAdmissionError('project_mismatch');
+  }
 }
 
 /** Unlike a dispatch key, a merge selector cannot name an already merged member. */

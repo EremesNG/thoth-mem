@@ -152,6 +152,20 @@ export interface SessionIdentityInput { rootSessionKey: string; harness: Harness
 export interface EvidenceInput { kind: EvidenceKind; content: string; sourceRef?: string | null; capturedAt?: string; metadata?: Record<string, unknown> }
 export interface PromotedMemoryInput { kind: MemoryKind; title: string; content: string; topicKey?: string | null; outcome?: MemoryOutcome; supersedesId?: string | null }
 export type ObservationProposedMemoryInput = Omit<PromotedMemoryInput, 'supersedesId'>;
+
+export type ProjectIntent = 'create' | 'foreign';
+/** An empty policy guards project creation; a trusted workspace key also guards foreign saves. */
+export interface ProjectAdmissionPolicy { intent?: ProjectIntent; workspaceProjectKey?: string }
+export type ProjectAdmissionErrorCode = 'project_not_found' | 'project_mismatch';
+export class ProjectAdmissionError extends Error {
+  constructor(readonly code: ProjectAdmissionErrorCode) {
+    super(code === 'project_not_found'
+      ? 'Target project is not registered.'
+      : 'Target project does not match the pinned workspace project.');
+    this.name = 'ProjectAdmissionError';
+  }
+}
+
 export interface SaveMemoryInput { project: ProjectIdentityInput; session?: SessionIdentityInput; evidence: EvidenceInput; memory?: PromotedMemoryInput; eventKey?: string }
 
 export interface ObservationCoverage { fromSequence: number; toSequence: number }
