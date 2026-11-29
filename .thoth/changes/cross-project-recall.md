@@ -138,7 +138,7 @@ Accepted values: Plan review: `OKAY | SKIPPED`; Plan review selection:
 
 **Plan review**: OKAY
 **Plan review selection**: EXPLICIT_REVIEW
-**Implementation**: PENDING
+**Implementation**: AUTHORIZED
 
 ## Verification
 
