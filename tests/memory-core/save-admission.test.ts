@@ -10,6 +10,9 @@ import { MemoryService } from '../../src/memory-core/service.js';
 
 const target = { key: 'path:/target', name: 'Target' };
 const workspace = { key: 'path:/workspace', name: 'Workspace' };
+const unregisteredGit = { key: 'git:unregistered', name: 'New Git project' };
+const adoptionInput = { ...unregisteredGit, aliases: [target.key] };
+const createPolicy = { intent: 'create', workspaceProjectKey: workspace.key } as const;
 const session = { harness: 'pi' as const, rootSessionKey: 'save-session' };
 const evidence = { kind: 'explicit_save' as const, content: 'Evidence for the project decision.' };
 const memory = { kind: 'decision' as const, title: 'Project decision', content: 'Use project-scoped evidence.' };
@@ -66,7 +69,7 @@ function expectRejection(call: () => unknown, snapshot: () => unknown, code: str
 describe('direct save project admission', () => {
   it.each(cases)('$state with $intentLabel intent: $expected', (testCase) => withLedger((service, snapshot) => {
     const registeredId = registerProjects(service, testCase);
-    const save = () => service.save({ ...saveInput, project: { ...target, aliases: ['path:/save-alias'] } }, testCase.policy);
+    const save = () => service.save(saveInput, testCase.policy);
     if (testCase.expected !== 'admit') {
       expectRejection(save, snapshot, testCase.expected);
       return;
@@ -78,6 +81,23 @@ describe('direct save project admission', () => {
     expect(service.recall({ projectKey: target.key, query: memory.title }).items[0]?.id).toBe(saved.memory!.id);
   }));
 
+  it('rejects alias adoption with create intent without renaming or writing into the path project', () => withLedger((service, snapshot) => {
+    enroll(service, workspace);
+    enroll(service, target);
+    const projects = service.listProjects();
+
+    expectRejection(() => service.save({ ...saveInput, project: adoptionInput }, createPolicy), snapshot, 'invalid_request');
+    expect(service.listProjects()).toEqual(projects);
+  }));
+
+  it.each([
+    { field: 'fingerprints', extra: { fingerprints: { remote: 'host.test/owner/repo', rootCommits: ['origin-root'] } } },
+    { field: 'rootHint', extra: { rootHint: '/target' } },
+  ])('rejects $field in a guarded save even without a workspace pin', ({ extra }) => withLedger((service, snapshot) => {
+    const project = { ...unregisteredGit, ...extra };
+    expectRejection(() => service.save({ ...saveInput, project }, { intent: 'create' }), snapshot, 'invalid_request');
+  }));
+
   it('still creates a project when called without a policy', () => withLedger((service) => {
     const saved = service.save(saveInput);
     expect(service.listProjects()).toContainEqual(expect.objectContaining({ key: target.key, id: saved.projectId }));
@@ -85,10 +105,10 @@ describe('direct save project admission', () => {
 });
 
 describe('canonical project admission', () => {
-  function expectSameProject(service: MemoryService, canonical: ProjectIdentityInput, canonicalId: string, equivalentKey: string) {
+  function expectSameProject(service: MemoryService, { key, name }: ProjectIdentityInput, canonicalId: string, equivalentKey: string) {
     for (const [project, workspaceProjectKey] of [
-      [{ key: equivalentKey, name: canonical.name }, canonical.key],
-      [canonical, equivalentKey],
+      [{ key: equivalentKey, name }, key],
+      [{ key, name }, equivalentKey],
     ] as const) {
       expect(service.save({ project, evidence }, { workspaceProjectKey }).projectId).toBe(canonicalId);
     }
@@ -145,6 +165,25 @@ function saveSupport(service: MemoryService) {
 const rejects = cases.filter(({ expected }) => expected !== 'admit');
 
 describe.each(['submitObservation', 'reviewObservation', 'promoteObservation'] as const)('%s project admission', (operation) => {
+  it('rejects alias adoption with create intent without renaming or writing into the path project', () => withLedger((service, snapshot) => {
+    enroll(service, workspace);
+    const supportId = saveSupport(service);
+    const candidate = candidateInput(supportId);
+    function prepareWrite() {
+      if (operation === 'submitObservation') return () => service.submitObservation({ ...candidate, project: adoptionInput }, createPolicy);
+      const { observation } = service.submitObservation(candidate);
+      const review = reviewInput(observation.id, supportId);
+      if (operation === 'reviewObservation') return () => service.reviewObservation({ ...review, project: adoptionInput }, createPolicy);
+      service.reviewObservation(review);
+      return () => service.promoteObservation({ project: adoptionInput, session, eventKey: 'promote', observationId: observation.id }, createPolicy);
+    }
+    const attempt = prepareWrite();
+    const projects = service.listProjects();
+
+    expectRejection(attempt, snapshot, 'invalid_request');
+    expect(service.listProjects()).toEqual(projects);
+  }));
+
   it.each(rejects)('rejects $state with $intentLabel intent: $expected', (testCase) => withLedger((service, snapshot) => {
     registerProjects(service, testCase);
     // For a registered project the operation could otherwise succeed. Unregistered projects cannot have same-project support.

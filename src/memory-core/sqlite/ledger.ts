@@ -70,10 +70,7 @@ export function resolveProjectIdentityKey(database: Database.Database, key: stri
   return id === project.id ? project : projectIdentityFromId(database, id);
 }
 
-/** Read-only check; call inside the save's immediate transaction before ensureProject can write. */
-export function requireProjectAdmission(database: Database.Database, key: string, policy?: ProjectAdmissionPolicy): void {
-  if (policy === undefined) return;
-  const { intent, workspaceProjectKey } = policy;
+function requireProjectAdmission(database: Database.Database, key: string, { intent, workspaceProjectKey }: ProjectAdmissionPolicy): void {
   const target = resolveProjectIdentityKey(database, key);
   if (!target) {
     if (intent !== 'create') throw new ProjectAdmissionError('project_not_found');
@@ -83,6 +80,18 @@ export function requireProjectAdmission(database: Database.Database, key: string
   if (resolveProjectIdentityKey(database, workspaceProjectKey)?.id !== target.id) {
     throw new ProjectAdmissionError('project_mismatch');
   }
+}
+
+/** Call inside the save's immediate transaction so admission and destination share a write lock. */
+export function ensureSaveProject(database: Database.Database, input: ProjectIdentityInput, policy?: ProjectAdmissionPolicy): string {
+  if (policy === undefined) return ensureProject(database, input);
+  if ('aliases' in input || 'fingerprints' in input || 'rootHint' in input) {
+    throw new ProjectAdmissionError('invalid_request');
+  }
+  // Use only the checked key and display name, never adoption metadata, to resolve the write destination.
+  const project = { key: input.key, name: input.name };
+  requireProjectAdmission(database, project.key, policy);
+  return ensureProject(database, project);
 }
 
 /** Unlike a dispatch key, a merge selector cannot name an already merged member. */

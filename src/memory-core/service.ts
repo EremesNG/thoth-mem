@@ -51,7 +51,7 @@ import { sanitizePrivateContent } from './privacy.js';
 import { canonicalizeSessionSummary, insertSessionSummaryProjection, sessionSummaryFromId } from './session-summaries.js';
 import { buildDerivedSessionSummary, deriveSessionSummary, parseHostCompactionClaims } from './session-summary-derivation.js';
 import { DEFAULT_LEXICAL_QUERY_STRATEGY, STABLE_LEXICAL_QUERY_STRATEGY, buildFtsQueryPlan, surgicalSnippet, surgicalSnippetWithMetrics, type LexicalQueryPlan, type LexicalQueryStrategyId } from './sqlite/fts.js';
-import { appendSessionEvent, canonicalProjectId, ensureProject, ensureSession, eventForEvidence, evidenceFromRow, hashContent, hydrateMemoryRows, listProjectMergeCandidates, memoryFromRow, now, previousSessionByActivity, projectGroupIds, projectIdReadScope, projectIdentityFromId, projectReadScope, projectSessionFilter, requireProjectAdmission, resolveProjectIdentityKey, resolveProjectMergeSelector, resolveSession, sessionActivityWatermark, stableUuid, type ProjectMergeCandidate, type StoredProjectIdentity } from './sqlite/ledger.js';
+import { appendSessionEvent, canonicalProjectId, ensureProject, ensureSaveProject, ensureSession, eventForEvidence, evidenceFromRow, hashContent, hydrateMemoryRows, listProjectMergeCandidates, memoryFromRow, now, previousSessionByActivity, projectGroupIds, projectIdReadScope, projectIdentityFromId, projectReadScope, projectSessionFilter, resolveProjectIdentityKey, resolveProjectMergeSelector, resolveSession, sessionActivityWatermark, stableUuid, type ProjectMergeCandidate, type StoredProjectIdentity } from './sqlite/ledger.js';
 import { ensureBackup, migrateCurrentSchema, MigrationError, SQLITE_SCHEMA_REVISION, type MigrationBackup, type MigrationReport } from './sqlite/migrations.js';
 import { fuseLexicalRanks } from './retrieval/rank-fusion.js';
 import { ProjectionRegistry } from './retrieval/projections.js';
@@ -602,8 +602,7 @@ export class MemoryService {
       throw new Error('Structured observation support requires verified session identity, event key, and evidence without memory');
     }
     return this.database.transaction((): SaveMemoryResult => {
-      requireProjectAdmission(this.database, input.project.key, policy);
-      const projectId = ensureProject(this.database, input.project);
+      const projectId = ensureSaveProject(this.database, input.project, policy);
       const evidenceContent = sanitizePrivateContent(input.evidence.content);
       const filteredMemory = input.memory ? {
         ...input.memory,
@@ -662,8 +661,7 @@ export class MemoryService {
     if (canonical.input.scope === 'session' && !input.session) throw new Error('Session-scoped observation requires verified session identity');
     if (input.session?.harness === 'import') throw new Error('Import sessions cannot submit observations');
     return this.database.transaction((): SubmitObservationResult => {
-      requireProjectAdmission(this.database, input.project.key, policy);
-      const projectId = ensureProject(this.database, input.project);
+      const projectId = ensureSaveProject(this.database, input.project, policy);
       const payloadHash = hashContent(canonical.canonicalJson);
       const receipt = findObservationReceipt(this.database, projectId, 'candidate', input.eventKey);
       if (receipt) {
@@ -753,8 +751,7 @@ export class MemoryService {
     if (!input.eventKey.trim()) throw new Error('Observation review event key is required');
     if (input.session.harness === 'import') throw new Error('Import sessions cannot review observations');
     return this.database.transaction((): ReviewObservationResult => {
-      requireProjectAdmission(this.database, input.project.key, policy);
-      const projectId = ensureProject(this.database, input.project);
+      const projectId = ensureSaveProject(this.database, input.project, policy);
       const payloadHash = hashContent(canonical.canonicalJson);
       const receipt = findObservationReceipt(this.database, projectId, 'review', input.eventKey);
       if (receipt) {
@@ -791,8 +788,7 @@ export class MemoryService {
     if (!input.eventKey.trim() || !input.observationId.trim()) throw new Error('Observation promotion requires event and observation IDs');
     if (input.session.harness === 'import') throw new Error('Import sessions cannot promote observations');
     return this.database.transaction((): PromoteObservationResult => {
-      requireProjectAdmission(this.database, input.project.key, policy);
-      const projectId = ensureProject(this.database, input.project);
+      const projectId = ensureSaveProject(this.database, input.project, policy);
       const payloadHash = hashContent(JSON.stringify({ observationId: input.observationId }));
       const receipt = findObservationReceipt(this.database, projectId, 'promotion', input.eventKey);
       if (receipt) {
