@@ -81,7 +81,11 @@ describe('compact publication and strict validation', () => {
     await withClient(async (client) => {
       const tools = (await client.listTools()).tools;
       for (const tool of tools) {
-        expect(forbiddenKeywords(tool.inputSchema), tool.name).toEqual([]);
+        expect(forbiddenKeywords(tool.inputSchema), tool.name).toEqual(tool.name === 'mem_recall' ? [
+          '.properties.scope.anyOf[1].properties.projects.minItems',
+          '.properties.scope.anyOf[1].properties.projects.maxItems',
+          '.properties.scope.anyOf[1].additionalProperties',
+        ] : []);
         const { $schema, ...schema } = tool.inputSchema;
         expect($schema).toBe('http://json-schema.org/draft-07/schema#');
         expect(schema).toEqual(MEMORY_TOOL_CATALOG.find((item) => item.name === tool.name)!.inputSchema);
@@ -97,6 +101,35 @@ describe('compact publication and strict validation', () => {
       expect(evidence).not.toHaveProperty('anyOf');
       expect(evidence).not.toHaveProperty('oneOf');
       expect((evidence.properties as Record<string, Record<string, unknown>>).metadata).not.toHaveProperty('required');
+    });
+  });
+
+  it('publishes and enforces the same closed, optional recall scope in MCP', async () => {
+    await withClient(async (client) => {
+      const tool = (await client.listTools()).tools.find(({ name }) => name === 'mem_recall')!;
+      expect(tool.inputSchema.required).not.toContain('scope');
+      expect(tool.inputSchema.properties?.scope).toMatchObject({ anyOf: [
+        { const: 'all' },
+        { type: 'object', additionalProperties: false, required: ['projects'], properties: {
+          projects: { type: 'array', items: { type: 'string' }, minItems: 1, maxItems: 10 },
+        } },
+      ] });
+      const published = z.fromJSONSchema(tool.inputSchema);
+      const input = { project_key: identity.project_key, query: 'validation' };
+      for (const scope of [undefined, 'all', { projects: ['repo:named'] }, { projects: Array(10).fill('repo:named') }]) {
+        const args = { ...input, ...(scope === undefined ? {} : { scope }) };
+        expect(published.safeParse(args).success).toBe(true);
+        const result = await client.callTool({ name: 'mem_recall', arguments: args });
+        expect(result.isError).not.toBe(true);
+      }
+      for (const scope of [null, 'global', ['repo:named'], {}, { projects: [] }, { projects: [42] },
+        { projects: Array(11).fill('repo:named') }, { projects: ['repo:named'], extra: true }]) {
+        const args = { ...input, scope };
+        expect(published.safeParse(args).success).toBe(false);
+        const result = await client.callTool({ name: 'mem_recall', arguments: args });
+        expect(result).toMatchObject({ isError: true, content: [{ type: 'text', text: expect.stringContaining('Input validation error') }] });
+        expect(result.structuredContent).toBeUndefined();
+      }
     });
   });
 

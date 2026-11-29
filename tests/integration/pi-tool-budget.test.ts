@@ -26,10 +26,11 @@ it('keeps the five registered Pi definitions within their model-facing budget', 
     name, description, parameters, promptSnippet, promptGuidelines,
   }).length, 0);
 
-  // Pi-only trimmed definitions: 6,434 chars, with 5% headroom.
+  // Recall scope adds 219 chars: 6,434 → 6,653; ceiling 6,756 → 6,975.
   // Namespace metadata and the always-on guideline are measured separately.
-  expect(size).toBe(6_434);
-  expect(size).toBeLessThanOrEqual(6_756);
+  const recallScopeGrowth = 219;
+  expect(size).toBe(6_434 + recallScopeGrowth);
+  expect(size).toBeLessThanOrEqual(6_756 + recallScopeGrowth);
   expect(size).toBeLessThanOrEqual(Math.floor(9_478 * 0.8));
 });
 
@@ -50,8 +51,8 @@ it('locks the six OpenCode native definitions aggregate model-facing budget', as
         'mem_save', 'mem_recall', 'mem_context', 'mem_get', 'mem_project', 'thoth_mem_root_identity',
       ]);
       const size = tools.reduce((total, { name, description, input }) => total + JSON.stringify({ name, description, input }).length, 0);
-      // All six native definitions, including identity; changes require deliberate review.
-      expect(size).toBe(8_811);
+      // All six native definitions, including identity; recall scope adds 266 chars: 8,811 → 9,077.
+      expect(size).toBe(9_077);
     } finally {
       await cleanup();
     }
