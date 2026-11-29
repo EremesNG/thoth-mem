@@ -107,6 +107,75 @@ export function projectGroupIds(database: Database.Database, projectId: string):
   `).pluck().all(projectId) as string[];
 }
 
+export interface ProjectMergeCandidate {
+  remote: string;
+  reason: 'ambiguous_remote' | 'data_holding' | 'disjoint_roots';
+  projectCount: number;
+  projects: Array<StoredProjectIdentity & { hasData: boolean }>;
+}
+
+const CANDIDATE_REMOTE_LIMIT = 100;
+const CANDIDATE_PROJECT_LIMIT = 100;
+
+/** Advisory only: observations in this listing never authorize a binding. */
+export function listProjectMergeCandidates(database: Database.Database): ProjectMergeCandidate[] {
+  type CandidateRow = StoredProjectIdentity & { remote: string; projectCount: number; hasData: 0 | 1; disjointRoots: 0 | 1 };
+  const rows = database.prepare<[number, number], CandidateRow>(`
+    WITH RECURSIVE project_owners(id, canonical_id) AS (
+      SELECT id,id FROM projects p
+      WHERE NOT EXISTS (SELECT 1 FROM project_merges m WHERE m.source_project_id=p.id)
+        -- Bound keys can shadow empty project rows with stale observations.
+        AND NOT EXISTS (SELECT 1 FROM project_key_bindings b WHERE b.binding_key=p.identity_key AND b.project_id<>p.id)
+      UNION ALL
+      SELECT m.source_project_id,o.canonical_id
+      FROM project_merges m JOIN project_owners o ON m.target_project_id=o.id
+    ), remote_projects AS (
+      SELECT DISTINCT f.fingerprint_value AS remote, o.canonical_id
+      FROM project_fingerprints f JOIN project_owners o ON o.id=f.project_id
+      WHERE f.fingerprint_kind='remote'
+    ), candidate_remotes AS (
+      SELECT remote, count(*) AS project_count FROM remote_projects
+      GROUP BY remote HAVING count(*)>1 ORDER BY remote LIMIT ?
+    ), ranked_projects AS (
+      SELECT c.remote,c.project_count,p.id,p.identity_key,p.display_name,
+        row_number() OVER (PARTITION BY c.remote ORDER BY p.identity_key) AS rank
+      FROM candidate_remotes c JOIN remote_projects r USING(remote) JOIN projects p ON p.id=r.canonical_id
+    ), pair_roots AS (
+      SELECT DISTINCT p.remote,p.id,f.fingerprint_value AS root
+      FROM ranked_projects p JOIN project_owners o ON o.canonical_id=p.id
+      JOIN project_fingerprints f ON f.project_id=o.id AND f.fingerprint_kind='root_commit'
+      WHERE p.project_count=2
+    ), disjoint_remotes AS (
+      -- A pair contradicts only when both have roots and none are shared.
+      SELECT remote FROM pair_roots GROUP BY remote HAVING count(DISTINCT id)=2
+      EXCEPT
+      SELECT remote FROM pair_roots GROUP BY remote,root HAVING count(*)>1
+    ), data_projects AS (
+      SELECT project_id FROM memories UNION SELECT project_id FROM evidence
+    ), data_owners AS (
+      SELECT DISTINCT o.canonical_id FROM data_projects d JOIN project_owners o ON o.id=d.project_id
+    )
+    SELECT p.remote,p.project_count AS projectCount,p.id,p.identity_key AS key,p.display_name AS name,
+      d.canonical_id IS NOT NULL AS hasData,r.remote IS NOT NULL AS disjointRoots
+    FROM ranked_projects p LEFT JOIN data_owners d ON d.canonical_id=p.id
+    LEFT JOIN disjoint_remotes r ON r.remote=p.remote
+    WHERE p.rank<=? ORDER BY p.remote,p.rank
+  `).all(CANDIDATE_REMOTE_LIMIT, CANDIDATE_PROJECT_LIMIT);
+
+  const groups = new Map<string, ProjectMergeCandidate>();
+  for (const { remote, projectCount, key, name, id, hasData, disjointRoots } of rows) {
+    let group = groups.get(remote);
+    if (!group) {
+      group = { remote, projectCount, reason: disjointRoots ? 'disjoint_roots' : 'ambiguous_remote', projects: [] };
+      groups.set(remote, group);
+    }
+    group.projects.push({ key, name, id, hasData: Boolean(hasData) });
+    // In larger groups there is a remote tie even after excluding the caller.
+    if (projectCount === 2 && !disjointRoots && hasData) group.reason = 'data_holding';
+  }
+  return [...groups.values()];
+}
+
 type ProjectReadScope = { where: (column: string) => string; parameter: string };
 
 export function projectReadScope(database: Database.Database, projectId: string): ProjectReadScope {

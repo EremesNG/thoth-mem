@@ -49,7 +49,7 @@ import { sanitizePrivateContent } from './privacy.js';
 import { canonicalizeSessionSummary, insertSessionSummaryProjection, sessionSummaryFromId } from './session-summaries.js';
 import { buildDerivedSessionSummary, deriveSessionSummary, parseHostCompactionClaims } from './session-summary-derivation.js';
 import { DEFAULT_LEXICAL_QUERY_STRATEGY, STABLE_LEXICAL_QUERY_STRATEGY, buildFtsQueryPlan, surgicalSnippet, surgicalSnippetWithMetrics, type LexicalQueryStrategyId } from './sqlite/fts.js';
-import { appendSessionEvent, ensureProject, ensureSession, eventForEvidence, evidenceFromRow, hashContent, hydrateMemoryRows, memoryFromRow, now, previousSessionByActivity, projectIdentityFromId, projectReadScope, projectSessionFilter, resolveProjectIdentityKey, resolveSession, sessionActivityWatermark, stableUuid } from './sqlite/ledger.js';
+import { appendSessionEvent, ensureProject, ensureSession, eventForEvidence, evidenceFromRow, hashContent, hydrateMemoryRows, listProjectMergeCandidates, memoryFromRow, now, previousSessionByActivity, projectIdentityFromId, projectReadScope, projectSessionFilter, resolveProjectIdentityKey, resolveSession, sessionActivityWatermark, stableUuid, type ProjectMergeCandidate } from './sqlite/ledger.js';
 import { migrateCurrentSchema, MigrationError, SQLITE_SCHEMA_REVISION, type MigrationReport } from './sqlite/migrations.js';
 import { fuseLexicalRanks } from './retrieval/rank-fusion.js';
 import { ProjectionRegistry } from './retrieval/projections.js';
@@ -97,6 +97,7 @@ type ContextSelection = 'explicit' | 'recovery';
 export interface RetrievalTelemetry { stage: 'compact' | 'context' | 'full_fetch'; finalized: boolean; escalated: boolean; avoided: boolean; full_fetches: 0 | 1; avoided_full_fetches: 0 | 1 }
 export interface ProjectRenameInput { selector: string; name: string }
 export interface ProjectListing { id: string; key: string; name: string; aliases: string[]; aliasCount: number; aliasesTruncated: boolean; shadowed: boolean }
+export type { ProjectMergeCandidate };
 
 const MAX_CORRELATION_STATES = 1_024;
 export const PROJECT_ALIAS_INSPECTION_LIMIT = 256;
@@ -357,6 +358,11 @@ export class MemoryService {
       const shadowing = this.database.prepare('SELECT project_id FROM project_aliases WHERE alias_key=? AND project_id<>?').get(row.identity_key, row.id) as { project_id: string } | undefined;
       return { id: row.id, key: row.identity_key, name: row.display_name, aliases, aliasCount, aliasesTruncated: aliasCount > aliases.length, shadowed: Boolean(shadowing) };
     });
+  }
+
+  /** Read-only, ordered by remote and then project key; at most 100 of each. */
+  projectMergeCandidates(): ProjectMergeCandidate[] {
+    return listProjectMergeCandidates(this.database);
   }
 
   adoption(selector: string, asOf = new Date()) {

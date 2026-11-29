@@ -269,27 +269,70 @@ describe('fingerprint admission and refusal', () => {
     } finally { memory.close(); }
   });
 
-  it.each([
-    ['different remote owner', gitProject('fork', 'github.com/fork-owner/repo')],
-    ['disjoint roots', gitProject('disjoint', 'github.com/owner/repo', ['root-b'])],
-    ['an evidence-holding clone', gitProject('with-evidence')],
-    ['two remote candidates despite only one matching root', gitProject('ambiguous')],
-  ])('isolates %s', (scenario, clone) => {
+  it.each<{ scenario: string; clone: ProjectIdentityInput; evidenceOnly?: boolean; competing?: ProjectIdentityInput }>([
+    { scenario: 'a shared root but no matching remote', clone: gitProject('unrelated', 'gitlab.com/other/project') },
+    { scenario: 'different owner of the same repo name', clone: { ...gitProject('fork', 'github.com/fork-owner/repo'), name: 'original' } },
+    { scenario: 'disjoint roots', clone: gitProject('disjoint', 'github.com/owner/repo', ['root-b']) },
+    { scenario: 'an evidence-holding clone', clone: gitProject('with-evidence'), evidenceOnly: true },
+    {
+      scenario: 'two remote candidates despite only one matching root', clone: gitProject('ambiguous'),
+      competing: gitProject('second-owner', 'github.com/owner/repo', ['root-b']),
+    },
+  ])('isolates $scenario', ({ clone, evidenceOnly, competing }) => {
     const memory = service();
     try {
       const original = gitProject('original');
       const owner = recover(memory, original);
       memory.save({ project: original, evidence: { kind: 'explicit_save', content: 'owner evidence' }, memory: { kind: 'decision', title: 'Registry', content: 'Use the registry.' } });
-      if (scenario === 'an evidence-holding clone') {
-        memory.save({ project: clone, evidence: { kind: 'explicit_save', content: 'already owns evidence, without memories' } });
-      }
-      if (scenario.startsWith('two remote candidates')) {
-        const second = recover(memory, gitProject('second-owner', 'github.com/owner/repo', ['root-b']));
+      const evidenceOwner = evidenceOnly
+        ? memory.save({ project: clone, evidence: { kind: 'explicit_save', content: 'already owns evidence, without memories' } })
+        : undefined;
+      const blockedOwners = [owner.projectId];
+      if (competing) {
+        const second = recover(memory, competing);
         expect(second.projectId).not.toBe(owner.projectId);
+        blockedOwners.push(second.projectId);
+        memory.save({ project: competing, evidence: { kind: 'explicit_save', content: 'second owner evidence' }, memory: { kind: 'decision', title: 'Second registry', content: 'Use the second registry.' } });
       }
-      expect(recover(memory, clone).projectId).not.toBe(owner.projectId);
+      const rejected = recover(memory, clone);
+      expect(blockedOwners).not.toContain(rejected.projectId);
+      if (evidenceOwner) expect(rejected.projectId).toBe(evidenceOwner.projectId);
+      expect(rejected.recovery?.selectedMemoryIds).toEqual([]);
       expect(memory.recall({ projectKey: clone.key, query: 'registry' }).items).toEqual([]);
       expect(memory.context({ projectKey: clone.key }).items).toEqual([]);
+    } finally { memory.close(); }
+  });
+
+  it('keeps an existing memory-only caller separate from a unique remote match', () => {
+    const path = fixturePath();
+    const memory = new MemoryService({ databasePath: path });
+    try {
+      const original = gitProject('original');
+      const owner = recover(memory, original);
+      const prior = memory.save({ project: original, evidence: { kind: 'explicit_save', content: 'owner evidence' }, memory: { kind: 'decision', title: 'Registry', content: 'Use the registry.' } });
+      const clone = gitProject('memory-only');
+      const existing = recover(memory, clone, false);
+      const database = new Database(path);
+      try {
+        // Public saves always attach evidence; seed a stored memory with no evidence to exercise the independent guard.
+        database.prepare('INSERT INTO memories VALUES(?,?,?,?,?,?,?,?,?,?,?,?)').run(
+          'memory-only', existing.projectId, null, 'decision', 'Use the mirror', 'Use the mirror for builds.',
+          'unknown', 'current', '2025-01-01T00:00:00.000Z', null, null, '2025-01-01T00:00:00.000Z',
+        );
+      } finally { database.close(); }
+
+      const rejected = recover(memory, clone);
+      expect(rejected.projectId).toBe(existing.projectId);
+      expect(rejected.projectId).not.toBe(owner.projectId);
+      expect(rejected.recovery?.selectedMemoryIds).toEqual(['memory-only']);
+      expect(memory.recall({ projectKey: clone.key, query: 'registry' }).items).toEqual([]);
+      expect(memory.recall({ projectKey: clone.key, query: 'mirror' }).items.map(({ id }) => id)).toEqual(['memory-only']);
+      expect(memory.recall({ projectKey: original.key, query: 'mirror' }).items).toEqual([]);
+      expect(memory.context({ projectKey: clone.key }).selectedMemoryIds).toEqual(['memory-only']);
+      expect(memory.context({ projectKey: original.key }).selectedMemoryIds).toEqual([prior.memory!.id]);
+      expect(memory.projectMergeCandidates()).toMatchObject([{
+        reason: 'data_holding', projects: [{ key: clone.key, hasData: true }, { key: original.key, hasData: true }],
+      }]);
     } finally { memory.close(); }
   });
 });
