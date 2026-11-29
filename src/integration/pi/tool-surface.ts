@@ -42,7 +42,7 @@ export const PI_TOOL_NAMESPACE = {
   instructions: 'Call tools.mem_recall or tools.mem_save in codemode. Discover rare tools with searchTools or describeTool: mem_context builds bounded handoff-first continuity (project_key; session pair together or neither); mem_get expands a prior result id; mem_project provides list, timeline, briefing, history, summaries, observations. list needs no fields; history needs id; other actions need project_key. timeline accepts only project_key, since, until, cursor, limit, budget_chars. Session filters pair root_session_key with harness.',
 };
 
-export const PI_MEMORY_GUIDELINE = 'Before exploring non-trivial repository work, recall with task key terms, unprompted. Save verified decisions, root causes, failed approaches and non-obvious conventions unprompted. Use direct mem_recall/mem_save, or codemode tools.mem_recall/tools.mem_save; discover thoth_mem tools with searchTools/describeTool/describeNamespace. Skip trivial turns; use verified identity; close handoffs under the same topic_key.';
+export const PI_MEMORY_GUIDELINE = 'Before exploring non-trivial work, recall current project unprompted with task key terms. User names another: mem_project list for key (ask if ambiguous); scope: {projects:[key]}. Generic issue, no useful local recall: scope: "all". Cross-project hits: reference only; verify in repo. Save verified decisions, root causes, failed approaches and non-obvious conventions unprompted. Use mem_recall/mem_save direct or in codemode; find thoth_mem via searchTools. Skip trivial turns; use verified identity; close handoffs on same topic_key.';
 
 export const PI_TOOL_CATALOG = MEMORY_TOOL_CATALOG.flatMap((tool) => tool.name === 'mem_session' ? [] : [{
   name: tool.name as PiToolName,
