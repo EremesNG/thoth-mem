@@ -20,6 +20,7 @@ Preceding question (verbatim): "De que se trataba la proteccion al guardar entre
 - Plan review round 3 (Oracle, OKAY, valid verdict): Pi/OpenCode pin lifetimes resolved; no regressions.
 - S-1 done: optional `policy?: ProjectAdmissionPolicy` ({intent?, workspaceProjectKey?}) on save/submitObservation/reviewObservation/promoteObservation; `ProjectAdmissionError` with `code` project_not_found|project_mismatch (fixed messages, no key echo); 56 new tests; memory-core 552 passed.
 - S-2 done: `project_intent` closed enum; `THOTH_MEM_WORKSPACE_PROJECT_KEY` read once at startup, invalid value fails before storage opens; admission errors mapped to bounded non-retryable envelope; budgets MCP 11,726 -> 11,920 (+194), Pi direct 6,653 -> 6,716 (+63), OpenCode native 9,077 -> 9,271 (+194); tools/integration 404 passed, 1 skipped.
+- S-3 done: shared `createWorkspaceMcpClient` (child per pin, in-flight calls finish on the retired child); Pi pins at session_start with one bounded drift diagnostic; OpenCode re-resolves per call; inherited pin removed when unresolved; only project_not_found/project_mismatch pass through (Pi rejects execution, OpenCode returns the envelope text); budgets unchanged (Pi 6,716, OpenCode 9,271); integration 296 passed, 1 skipped.
 
 ## Specs
 
@@ -96,7 +97,7 @@ Approach: add a read-only admission check to the service save operations (policy
   - Return milestone: tool and integration tests green
   - Stop / reassessment: budget growth exceeds about 300 chars on any host, or the SDK pre-validation path cannot carry the new error codes
   - Commit: 6d4c71c
-- [ ] S-3: Pi and OpenCode pin the workspace project on child launch
+- [x] S-3: Pi and OpenCode pin the workspace project on child launch
   - Outcome: both hosts set the env from local identity and expose `project_intent`
   - Known entrypoints: src/integration/mcp-child-client.ts (options env), src/integration/pi/mcp-client.ts, src/integration/pi/index.ts (~123-195), src/integration/pi/lifecycle.ts (~46-49), src/integration/pi/tool-surface.ts, src/integration/opencode/plugin.ts, src/integration/opencode/tools.ts, src/integration/opencode/lifecycle.ts, src/integration/project-identity.ts (resolveLocalProjectIdentity), tests/integration/pi-native-plugin.test.ts, tests/integration/opencode-native-plugin.test.ts, tests/integration/mcp-child-client.test.ts
   - SKILLS: tdd C:\Users\EremesNG\.pi\agent\skills\tdd\SKILL.md; simplify C:\Users\EremesNG\.pi\agent\skills\simplify\SKILL.md
@@ -109,7 +110,7 @@ Approach: add a read-only admission check to the service save operations (policy
   - Focused check and PASS evidence: `pnpm vitest run tests/integration --exclude tests/integration/public-marketplace-smoke.test.ts --maxWorkers 3 --testTimeout 40000` passes
   - Return milestone: integration tests green
   - Stop / reassessment: child replacement cannot be made safe for in-flight calls or lifecycle finalization, or per-call identity resolution has side effects beyond those lifecycle already performs
-  - Commit: PENDING
+  - Commit: 18ecafd
 - [ ] S-4: Shared skills, Pi guideline and docs describe the save guard
   - Outcome: identical guidance across five SKILL.md copies plus Pi guideline; README and docs/agent/persistence-retrieval.md updated; distribution lock updated
   - Known entrypoints: plugin/skills/thoth-mem/SKILL.md, integrations/{claude-code,codex,opencode,pi}/skills/thoth-mem/SKILL.md, src/integration/pi/tool-surface.ts (guideline), plugin/distribution-lock.json, README.md, docs/agent/persistence-retrieval.md
