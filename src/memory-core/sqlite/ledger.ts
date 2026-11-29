@@ -12,14 +12,47 @@ export interface StoredProjectIdentity { id: string; key: string; name: string }
 
 const PROHIBITED_PROJECT_IDENTITY_CHARACTERS = /[\p{Cc}\p{Zl}\p{Zp}]/u;
 
-export function resolveProjectIdentityKey(database: Database.Database, key: string): StoredProjectIdentity | undefined {
-  const alias = database.prepare(`
+function keyBinding(database: Database.Database, key: string): string | undefined {
+  return (database.prepare('SELECT project_id FROM project_key_bindings WHERE binding_key=?').get(key) as { project_id: string } | undefined)?.project_id;
+}
+
+function projectByAlias(database: Database.Database, key: string): StoredProjectIdentity | undefined {
+  return database.prepare(`
     SELECT p.id,p.identity_key AS key,p.display_name AS name
     FROM project_aliases a JOIN projects p ON p.id=a.project_id
     WHERE a.alias_key=?
   `).get(key) as StoredProjectIdentity | undefined;
-  if (alias) return alias;
+}
+
+function projectByKey(database: Database.Database, key: string): StoredProjectIdentity | undefined {
   return database.prepare('SELECT id,identity_key AS key,display_name AS name FROM projects WHERE identity_key=?').get(key) as StoredProjectIdentity | undefined;
+}
+
+export function canonicalProjectId(database: Database.Database, id: string): string {
+  const mergeTarget = database.prepare('SELECT target_project_id FROM project_merges WHERE source_project_id=?');
+  const seen = new Set<string>();
+  while (!seen.has(id)) {
+    seen.add(id);
+    const merge = mergeTarget.get(id) as { target_project_id: string } | undefined;
+    if (!merge) return id;
+    id = merge.target_project_id;
+  }
+  throw new Error('Project merge cycle detected');
+}
+
+function canonicalAliasOwner(database: Database.Database, project: StoredProjectIdentity): string {
+  // An alias may still belong to the empty row shadowed by an exact Git binding.
+  return canonicalProjectId(database, keyBinding(database, project.key) ?? project.id);
+}
+
+export function resolveProjectIdentityKey(database: Database.Database, key: string): StoredProjectIdentity | undefined {
+  const binding = keyBinding(database, key);
+  if (binding) return projectIdentityFromId(database, canonicalProjectId(database, binding));
+  const alias = projectByAlias(database, key);
+  const project = alias ?? projectByKey(database, key);
+  if (!project) return undefined;
+  const id = alias ? canonicalAliasOwner(database, alias) : canonicalProjectId(database, project.id);
+  return id === project.id ? project : projectIdentityFromId(database, id);
 }
 
 export function projectIdentityFromId(database: Database.Database, id: string): StoredProjectIdentity {
@@ -38,53 +71,136 @@ function canonicalAliases(input: ProjectIdentityInput): string[] {
 
 function bindAliases(database: Database.Database, projectId: string, aliases: string[], at: string): void {
   for (const alias of aliases) {
-    const existing = database.prepare('SELECT project_id FROM project_aliases WHERE alias_key=?').get(alias) as { project_id: string } | undefined;
-    if (existing && existing.project_id !== projectId) throw new Error('Project alias is already bound to another project');
+    const existing = projectByAlias(database, alias);
+    if (existing && existing.id !== projectId && canonicalAliasOwner(database, existing) !== projectId) throw new Error('Project alias is already bound to another project');
     if (existing) database.prepare('UPDATE project_aliases SET last_seen_at=? WHERE alias_key=?').run(at, alias);
     else database.prepare("INSERT INTO project_aliases(alias_key,project_id,alias_kind,first_seen_at,last_seen_at) VALUES(?,?,'path',?,?)").run(alias, projectId, at, at);
   }
 }
 
-export function ensureProject(database: Database.Database, input: ProjectIdentityInput): string {
+function legacyPathProject(database: Database.Database, key: string, aliases: string[]): StoredProjectIdentity | undefined {
+  for (const alias of aliases) {
+    const bound = projectByAlias(database, alias);
+    if (bound?.key.startsWith('git:') && bound.key !== key) throw new Error('Project alias is already bound to another project');
+    const project = bound ?? projectByKey(database, alias);
+    if (project) return project;
+  }
+  return undefined;
+}
+
+function canBindExistingProject(database: Database.Database, id: string): boolean {
+  // Explicit merges already establish identity. Never shadow their canonical owner.
+  return !database.prepare(`
+    SELECT 1 FROM project_merges WHERE target_project_id=?
+    UNION ALL SELECT 1 FROM memories WHERE project_id=?
+    UNION ALL SELECT 1 FROM evidence WHERE project_id=?
+    LIMIT 1
+  `).get(id, id, id);
+}
+
+export function projectGroupIds(database: Database.Database, projectId: string): string[] {
+  return database.prepare(`
+    WITH RECURSIVE project_group(id) AS (
+      VALUES(?) UNION
+      SELECT m.source_project_id FROM project_merges m JOIN project_group g ON m.target_project_id=g.id
+    ) SELECT id FROM project_group
+  `).pluck().all(projectId) as string[];
+}
+
+type ProjectReadScope = { where: (column: string) => string; parameter: string };
+
+export function projectReadScope(database: Database.Database, projectId: string): ProjectReadScope {
+  const ids = projectGroupIds(database, projectId);
+  if (ids.length === 1) return { where: (column) => `${column}=?`, parameter: projectId };
+  return { where: (column) => `${column} IN (SELECT value FROM json_each(?))`, parameter: JSON.stringify(ids) };
+}
+
+export function projectSessionFilter(scope: ProjectReadScope, session: Partial<SessionIdentityInput>, column = 'session_id'): { sql: string; parameters: string[] } {
+  if (!session.rootSessionKey || !session.harness) return { sql: '', parameters: [] };
+  return {
+    sql: `AND ${column} IN (SELECT id FROM sessions WHERE ${scope.where('project_id')} AND root_session_key=? AND harness=?)`,
+    parameters: [scope.parameter, session.rootSessionKey, session.harness],
+  };
+}
+
+function fingerprintMatch(database: Database.Database, remote: string, roots: string[], ownId: string | undefined): string | undefined {
+  // Count matching canonical projects before checking roots. Roots can veto, never break a remote tie.
+  const matches = database.prepare(`
+    SELECT f.project_id FROM project_fingerprints f JOIN projects p ON p.id=f.project_id
+    WHERE f.fingerprint_kind='remote' AND f.fingerprint_value=?
+      AND NOT EXISTS (SELECT 1 FROM project_key_bindings b WHERE b.binding_key=p.identity_key AND b.binding_kind='fingerprint' AND b.project_id<>p.id)
+  `);
+  let candidate: string | undefined;
+  for (const observedId of matches.pluck().iterate(remote) as Iterable<string>) {
+    const canonicalId = canonicalProjectId(database, observedId);
+    if (canonicalId === ownId) continue;
+    if (candidate && candidate !== canonicalId) return undefined;
+    candidate = canonicalId;
+  }
+  if (!candidate || !roots.length) return candidate;
+
+  const rootValues = database.prepare("SELECT fingerprint_value FROM project_fingerprints WHERE project_id=? AND fingerprint_kind='root_commit'").pluck();
+  const requestedRoots = new Set(roots);
+  let hasRoots = false;
+  for (const id of projectGroupIds(database, candidate)) {
+    for (const value of rootValues.iterate(id) as Iterable<string>) {
+      if (requestedRoots.has(value)) return candidate;
+      hasRoots = true;
+    }
+  }
+  return hasRoots ? undefined : candidate;
+}
+
+function observeFingerprints(database: Database.Database, id: string, fingerprints: NonNullable<ProjectIdentityInput['fingerprints']>, at: string): void {
+  const upsert = database.prepare(`
+    INSERT INTO project_fingerprints VALUES(?,?,?,?,?)
+    ON CONFLICT(project_id,fingerprint_kind,fingerprint_value) DO UPDATE SET last_seen_at=excluded.last_seen_at
+  `);
+  if (fingerprints.remote) upsert.run(id, 'remote', fingerprints.remote, at, at);
+  for (const root of new Set(fingerprints.rootCommits)) upsert.run(id, 'root_commit', root, at, at);
+}
+
+/** An admitting caller with an open transaction must acquire its write lock before any reads. */
+export function ensureProject(database: Database.Database, input: ProjectIdentityInput, fingerprintsAdmitted = false): string {
+  if (!database.inTransaction) return database.transaction(() => ensureProject(database, input, fingerprintsAdmitted)).immediate();
   const key = input.key;
   if (!key.trim()) throw new Error('project_key is required; send the exact verified project_key');
   if (Array.from(key).length > 4096 || PROHIBITED_PROJECT_IDENTITY_CHARACTERS.test(key)) throw new Error('project_key must contain at most 4096 code points and no control or line-separator characters; send the exact verified project_key');
   if (!input.name.trim()) throw new Error('project_name is required; send creation/display metadata for project_key');
   const aliases = canonicalAliases(input);
   const at = now();
-  const found = resolveProjectIdentityKey(database, key);
-  if (found) {
-    bindAliases(database, found.id, aliases, at);
-    return found.id;
+  const gitKey = key.startsWith('git:');
+  const fingerprints = gitKey && key.length > 4 && fingerprintsAdmitted ? input.fingerprints : undefined;
+  const finish = (id: string): string => {
+    bindAliases(database, id, aliases, at);
+    if (fingerprints) observeFingerprints(database, id, fingerprints, at);
+    return id;
+  };
+
+  const binding = keyBinding(database, key);
+  if (binding) return finish(canonicalProjectId(database, binding));
+  const alias = projectByAlias(database, key);
+  if (alias) return finish(canonicalAliasOwner(database, alias));
+  const found = projectByKey(database, key);
+  const canonicalId = found && canonicalProjectId(database, found.id);
+  const pathProject = gitKey && !found ? legacyPathProject(database, key, aliases) : undefined;
+  if (pathProject) {
+    database.prepare('UPDATE projects SET identity_key=?,updated_at=? WHERE id=?').run(key, at, pathProject.id);
+    return finish(canonicalProjectId(database, pathProject.id));
   }
 
-  let adopted: StoredProjectIdentity | undefined;
-  if (key.startsWith('git:')) {
-    for (const alias of aliases) {
-      const bound = database.prepare(`
-        SELECT p.id,p.identity_key AS key,p.display_name AS name
-        FROM project_aliases a JOIN projects p ON p.id=a.project_id
-        WHERE a.alias_key=?
-      `).get(alias) as StoredProjectIdentity | undefined;
-      if (bound) {
-        if (bound.key.startsWith('git:') && bound.key !== key) throw new Error('Project alias is already bound to another project');
-        adopted = bound;
-        break;
-      }
-      const exact = database.prepare('SELECT id,identity_key AS key,display_name AS name FROM projects WHERE identity_key=?').get(alias) as StoredProjectIdentity | undefined;
-      if (exact) { adopted = exact; break; }
+  if (fingerprints?.remote && (!found || canonicalId === found.id)) {
+    const candidate = fingerprintMatch(database, fingerprints.remote, fingerprints.rootCommits ?? [], canonicalId);
+    if (candidate && (!found || canBindExistingProject(database, found.id))) {
+      database.prepare("INSERT INTO project_key_bindings VALUES(?,?,'fingerprint',?)").run(key, candidate, at);
+      return finish(candidate);
     }
   }
-  if (adopted) {
-    database.prepare('UPDATE projects SET identity_key=?,updated_at=? WHERE id=?').run(key, at, adopted.id);
-    bindAliases(database, adopted.id, aliases, at);
-    return adopted.id;
-  }
+  if (canonicalId) return finish(canonicalId);
 
   const id = stableUuid(`project:${key}`);
   database.prepare('INSERT INTO projects VALUES(?,?,?,?,?,?)').run(id, key, input.name.trim(), input.rootHint ?? null, at, at);
-  bindAliases(database, id, aliases, at);
-  return id;
+  return finish(id);
 }
 
 export function resolveSession(database: Database.Database, projectId: string, input: SessionIdentityInput): { id: string; exists: boolean } {
@@ -120,17 +236,17 @@ export function sessionActivityWatermark(database: Database.Database, sessionId:
   return (database.prepare("SELECT coalesce(max(se.sequence),0) AS watermark FROM session_events se JOIN evidence e ON e.id=se.evidence_id WHERE se.session_id=? AND e.kind<>'session_summary'").get(sessionId) as { watermark: number }).watermark;
 }
 
-/** One project-scoped aggregate over indexed session events; summary writes never count as activity. */
-export function previousSessionByActivity(database: Database.Database, projectId: string, currentSessionId: string | null): { id: string; watermark: number } | undefined {
+/** One scoped aggregate over indexed session events; summary writes never count as activity. */
+export function previousSessionByActivity(database: Database.Database, scope: ProjectReadScope, currentSessionId: string | null): { id: string; watermark: number } | undefined {
   return database.prepare(`
     SELECT s.id,max(se.sequence) AS watermark
     FROM sessions s JOIN session_events se ON se.session_id=s.id
     JOIN evidence e ON e.id=se.evidence_id
-    WHERE s.project_id=? AND s.id<>? AND e.kind<>'session_summary'
+    WHERE ${scope.where('s.project_id')} AND s.id<>? AND e.kind<>'session_summary'
     GROUP BY s.id
     ORDER BY max(julianday(e.captured_at)) DESC,s.id ASC
     LIMIT 1
-  `).get(projectId, currentSessionId ?? '') as { id: string; watermark: number } | undefined;
+  `).get(scope.parameter, currentSessionId ?? '') as { id: string; watermark: number } | undefined;
 }
 
 export function sessionEvidence(database: Database.Database, sessionId: string, watermark: number): Array<EvidenceRecord & { event: SessionEventRecord }> {

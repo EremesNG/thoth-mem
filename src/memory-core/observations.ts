@@ -1,7 +1,5 @@
 import type Database from 'better-sqlite3';
 
-import { resolveProjectIdentityKey } from './sqlite/ledger.js';
-
 import {
   MEMORY_KIND_VALUES,
   MEMORY_OUTCOME_VALUES,
@@ -20,7 +18,7 @@ import {
   type ObservationReviewInput,
 } from './contracts.js';
 import { sanitizePrivateContent } from './privacy.js';
-import { stableUuid } from './sqlite/ledger.js';
+import { projectReadScope, projectSessionFilter, resolveProjectIdentityKey, stableUuid } from './sqlite/ledger.js';
 
 const OBSERVATION_EVIDENCE_SCHEMA = 'thoth-mem.observation.v1';
 const OBSERVATION_REVIEW_EVIDENCE_SCHEMA = 'thoth-mem.observation-review.v1';
@@ -314,11 +312,8 @@ export function listObservationRecords(database: Database.Database, input: ListO
   const limit = Math.max(1, Math.min(input.limit ?? 50, 100));
   const project = resolveProjectIdentityKey(database, input.projectKey);
   if (!project) return { items: [], requestedChars, returnedChars: 0, truncated: false };
-  let sessionId: string | null = null;
-  if (input.rootSessionKey && input.harness) {
-    sessionId = (database.prepare('SELECT id FROM sessions WHERE project_id=? AND root_session_key=? AND harness=?').get(project.id, input.rootSessionKey, input.harness) as { id: string } | undefined)?.id ?? null;
-    if (!sessionId) return { items: [], requestedChars, returnedChars: 0, truncated: false };
-  }
+  const scope = projectReadScope(database, project.id);
+  const filter = projectSessionFilter(scope, input, 'o.session_id');
   const temporal = input.temporal ?? 'current';
   const rows = database.prepare(`
     WITH queue AS (
@@ -331,14 +326,14 @@ export function listObservationRecords(database: Database.Database, input: ListO
       LEFT JOIN observation_reviews r ON r.observation_id=o.id
       LEFT JOIN observation_promotions p ON p.observation_id=o.id
       LEFT JOIN observations successor ON successor.predecessor_id=o.id
-      WHERE o.project_id=? ${sessionId ? 'AND o.session_id=?' : ''}
+      WHERE ${scope.where('o.project_id')} ${filter.sql}
       GROUP BY o.id
     )
     SELECT * FROM queue
     WHERE ${temporal === 'current' ? 'successor_id IS NULL' : 'successor_id IS NOT NULL'} ${input.state ? 'AND state=?' : ''}
     ORDER BY state_priority,created_at,id
     LIMIT ?
-  `).all(...(sessionId ? [project.id, sessionId] : [project.id]), ...(input.state ? [input.state] : []), limit + 1) as Array<Record<string, unknown>>;
+  `).all(scope.parameter, ...filter.parameters, ...(input.state ? [input.state] : []), limit + 1) as Array<Record<string, unknown>>;
   const items: ObservationListItem[] = [];
   let returnedChars = 0;
   for (const row of rows.slice(0, limit)) {

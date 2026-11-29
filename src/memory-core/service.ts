@@ -49,7 +49,7 @@ import { sanitizePrivateContent } from './privacy.js';
 import { canonicalizeSessionSummary, insertSessionSummaryProjection, sessionSummaryFromId } from './session-summaries.js';
 import { buildDerivedSessionSummary, deriveSessionSummary, parseHostCompactionClaims } from './session-summary-derivation.js';
 import { DEFAULT_LEXICAL_QUERY_STRATEGY, STABLE_LEXICAL_QUERY_STRATEGY, buildFtsQueryPlan, surgicalSnippet, surgicalSnippetWithMetrics, type LexicalQueryStrategyId } from './sqlite/fts.js';
-import { appendSessionEvent, ensureProject, ensureSession, eventForEvidence, evidenceFromRow, hashContent, hydrateMemoryRows, memoryFromRow, now, previousSessionByActivity, projectIdentityFromId, resolveProjectIdentityKey, resolveSession, sessionActivityWatermark, stableUuid } from './sqlite/ledger.js';
+import { appendSessionEvent, ensureProject, ensureSession, eventForEvidence, evidenceFromRow, hashContent, hydrateMemoryRows, memoryFromRow, now, previousSessionByActivity, projectIdentityFromId, projectReadScope, projectSessionFilter, resolveProjectIdentityKey, resolveSession, sessionActivityWatermark, stableUuid } from './sqlite/ledger.js';
 import { migrateCurrentSchema, MigrationError, SQLITE_SCHEMA_REVISION, type MigrationReport } from './sqlite/migrations.js';
 import { fuseLexicalRanks } from './retrieval/rank-fusion.js';
 import { ProjectionRegistry } from './retrieval/projections.js';
@@ -535,8 +535,9 @@ export class MemoryService {
       return { items: [], nextCursor: null, hasMore: false, requestedChars, returnedChars: 0 };
     }
     if (cursor && (cursor.projectId !== project.id || cursor.since !== since || cursor.until !== until)) throw new Error(TIMELINE_CURSOR_SCOPE_ERROR);
-    const clauses = ['project_id=?'];
-    const parameters: unknown[] = [project.id];
+    const scope = projectReadScope(this.database, project.id);
+    const clauses = [scope.where('project_id')];
+    const parameters: unknown[] = [scope.parameter];
     if (since) { clauses.push('julianday(valid_from)>=julianday(?)'); parameters.push(since); }
     if (until) { clauses.push('julianday(valid_from)<=julianday(?)'); parameters.push(until); }
     if (cursor) {
@@ -701,7 +702,9 @@ export class MemoryService {
       this.recallObserver?.({ strategyId, configHash: plan?.configHash ?? null, planHash: plan?.planHash ?? null, totalElapsedMs: performance.now() - totalStart, stages, work: { rankedFtsRows: 0, fusedLexicalRows: 0, hydratedMemoryRows: 0, hydratedEvidenceLinks: 0, memoryHydrationStatements: 0, evidenceHydrationStatements: 0, snippetTokenChecks: 0, returnedRows: 0, sourceChars: 0, evidenceChars: 0, returnedChars: 0 }, result: { requestedLimit: limit, maxLexicalResults: plan?.maxLexicalResults ?? null, returnedCount: 0, budget: result.budget } });
       return result;
     }
-    const exact = this.database.prepare(`SELECT m.id,m.created_at,1000 AS raw_score,'structured' AS lane FROM memories m WHERE m.project_id=? AND (m.id=? OR m.topic_key=?) ${input.history ? '' : "AND m.status='current'"} ORDER BY m.created_at DESC,m.id ASC LIMIT ?`).all(project.id, input.query, input.query, limit) as Array<Record<string, unknown>>;
+    const scope = projectReadScope(this.database, project.id);
+    const projectFilter = scope.where('m.project_id');
+    const exact = this.database.prepare(`SELECT m.id,m.created_at,1000 AS raw_score,'structured' AS lane FROM memories m WHERE ${projectFilter} AND (m.id=? OR m.topic_key=?) ${input.history ? '' : "AND m.status='current'"} ORDER BY m.created_at DESC,m.id ASC LIMIT ?`).all(scope.parameter, input.query, input.query, limit) as Array<Record<string, unknown>>;
     stages.push({ kind: 'exact', executed: true, elapsedMs: performance.now() - exactStart, rows: exact.length });
     const unique = new Map<string, Record<string, unknown>>();
     for (const row of exact) {
@@ -739,11 +742,11 @@ export class MemoryService {
             FROM memory_fts
             JOIN memories m ON m.id=memory_fts.memory_id
             LEFT JOIN imported_cohorts ic ON ic.memory_id=m.id
-            WHERE memory_fts MATCH ? AND m.project_id=? ${input.history ? '' : "AND m.status='current'"}
+            WHERE memory_fts MATCH ? AND ${projectFilter} ${input.history ? '' : "AND m.status='current'"}
               AND coalesce(ic.cohort_sequence,0)=? ${exclusionSql}
             ORDER BY raw_score DESC,m.created_at DESC,m.id ASC
             LIMIT ?
-          `).all(input.query, stage.query, project.id, cohortSequence, ...exactIds, stageLimit) as Array<Record<string, unknown>>;
+          `).all(input.query, stage.query, scope.parameter, cohortSequence, ...exactIds, stageLimit) as Array<Record<string, unknown>>;
           const metrics = stageMetrics.get(kind)!;
           metrics.elapsedMs += performance.now() - stageStart;
           metrics.rows += lexical.length;
@@ -758,9 +761,9 @@ export class MemoryService {
             FROM legacy_import_cohorts lic
             JOIN legacy_import_rows lir ON lir.import_id=lic.import_id AND lir.disposition='imported' AND lir.memory_id IS NOT NULL
             JOIN memories m ON m.id=lir.memory_id
-            WHERE m.project_id=?
+            WHERE ${projectFilter}
             ORDER BY lic.cohort_sequence
-          `).all(project.id) as Array<{ cohort_sequence: number }>);
+          `).all(scope.parameter) as Array<{ cohort_sequence: number }>);
         }
       }
 
@@ -788,7 +791,7 @@ export class MemoryService {
         const stageStart = performance.now();
         const exclusionSql = exactIds.length > 0 ? `AND m.id NOT IN (${exactIds.map(() => '?').join(',')})` : '';
         const stageLimit = Math.min(limit - unique.size, plan.maxStageResults ?? limit);
-        const lexical = this.database.prepare(`SELECT m.id,m.created_at,-bm25(memory_fts) AS raw_score,'lexical' AS lane FROM memory_fts JOIN memories m ON m.id=memory_fts.memory_id WHERE memory_fts MATCH ? AND m.project_id=? ${input.history ? '' : "AND m.status='current'"} ${exclusionSql} ORDER BY raw_score DESC,m.created_at DESC,m.id ASC LIMIT ?`).all(stage.query, project.id, ...exactIds, stageLimit) as Array<Record<string, unknown>>;
+        const lexical = this.database.prepare(`SELECT m.id,m.created_at,-bm25(memory_fts) AS raw_score,'lexical' AS lane FROM memory_fts JOIN memories m ON m.id=memory_fts.memory_id WHERE memory_fts MATCH ? AND ${projectFilter} ${input.history ? '' : "AND m.status='current'"} ${exclusionSql} ORDER BY raw_score DESC,m.created_at DESC,m.id ASC LIMIT ?`).all(stage.query, scope.parameter, ...exactIds, stageLimit) as Array<Record<string, unknown>>;
         rankedFtsRows += lexical.length;
         lexicalLists.set(kind, lexical);
         stages.push({ kind, executed: true, elapsedMs: performance.now() - stageStart, rows: lexical.length });
@@ -811,7 +814,7 @@ export class MemoryService {
         const excludedIds = [...unique.keys()];
         const exclusionSql = excludedIds.length > 0 ? `AND m.id NOT IN (${excludedIds.map(() => '?').join(',')})` : '';
         const stageLimit = Math.min(limit - unique.size, plan?.maxLexicalResults ?? limit);
-        const lexical = this.database.prepare(`SELECT m.id,m.created_at,-bm25(memory_fts) AS raw_score,'lexical' AS lane FROM memory_fts JOIN memories m ON m.id=memory_fts.memory_id WHERE memory_fts MATCH ? AND m.project_id=? ${input.history ? '' : "AND m.status='current'"} ${exclusionSql} ORDER BY raw_score DESC,m.created_at DESC,m.id ASC LIMIT ?`).all(stage.query, project.id, ...excludedIds, stageLimit) as Array<Record<string, unknown>>;
+        const lexical = this.database.prepare(`SELECT m.id,m.created_at,-bm25(memory_fts) AS raw_score,'lexical' AS lane FROM memory_fts JOIN memories m ON m.id=memory_fts.memory_id WHERE memory_fts MATCH ? AND ${projectFilter} ${input.history ? '' : "AND m.status='current'"} ${exclusionSql} ORDER BY raw_score DESC,m.created_at DESC,m.id ASC LIMIT ?`).all(stage.query, scope.parameter, ...excludedIds, stageLimit) as Array<Record<string, unknown>>;
         rankedFtsRows += lexical.length;
         stages.push({ kind, executed: true, elapsedMs: performance.now() - stageStart, rows: lexical.length });
         for (const row of lexical) {
@@ -904,12 +907,9 @@ export class MemoryService {
     const requestedChars = Math.max(64, Math.min(input.budgetChars ?? 4_000, 20_000));
     const project = resolveProjectIdentityKey(this.database, input.projectKey);
     if (!project) return { items: [], requestedChars, returnedChars: 0, truncated: false };
-    let sessionId: string | null = null;
-    if (input.rootSessionKey && input.harness) {
-      sessionId = (this.database.prepare('SELECT id FROM sessions WHERE project_id=? AND root_session_key=? AND harness=?').get(project.id, input.rootSessionKey, input.harness) as { id: string } | undefined)?.id ?? null;
-      if (!sessionId) return { items: [], requestedChars, returnedChars: 0, truncated: false };
-    }
-    const rows = this.database.prepare(`SELECT id FROM session_summaries WHERE project_id=? ${sessionId ? 'AND session_id=?' : ''} ${input.history ? '' : "AND status='current'"} ORDER BY source_sequence_to DESC,created_at DESC,id`).all(...(sessionId ? [project.id, sessionId] : [project.id])) as Array<{ id: string }>;
+    const scope = projectReadScope(this.database, project.id);
+    const filter = projectSessionFilter(scope, input);
+    const rows = this.database.prepare(`SELECT id FROM session_summaries WHERE ${scope.where('project_id')} ${filter.sql} ${input.history ? '' : "AND status='current'"} ORDER BY source_sequence_to DESC,created_at DESC,id`).all(scope.parameter, ...filter.parameters) as Array<{ id: string }>;
     const items: Array<SessionSummaryRecord & { truncated?: true }> = [];
     let returnedChars = 0;
     for (const row of rows) {
@@ -956,19 +956,24 @@ export class MemoryService {
     const project = resolveProjectIdentityKey(this.database, input.projectKey);
     if (!project) return { items: [], selectedSummaryIds: [], selectedMemoryIds: [], selectedRecordIds: [], budget: measure(requested, 0, 0, 0), lanes, warnings: [], correlationId };
 
-    let sessionId: string | null = null;
-    if (input.rootSessionKey && input.harness) {
-      sessionId = (this.database.prepare('SELECT id FROM sessions WHERE project_id=? AND root_session_key=? AND harness=?').get(project.id, input.rootSessionKey, input.harness) as { id: string } | undefined)?.id ?? null;
-    }
-
+    const scope = projectReadScope(this.database, project.id);
     const items: ContextResult['items'] = [];
     let remaining = requested;
     let sourceChars = 0;
     let evidenceChars = 0;
     const explicitSession = selection === 'explicit' && Boolean(input.rootSessionKey);
-    const previous = explicitSession ? undefined : previousSessionByActivity(this.database, project.id, sessionId);
-    const summarySessionId = explicitSession ? sessionId : previous?.id;
-    const selected = summarySessionId ? this.database.prepare("SELECT id FROM session_summaries WHERE session_id=? AND status='current' ORDER BY source_sequence_to DESC,created_at DESC,id LIMIT 1").get(summarySessionId) as { id: string } | undefined : undefined;
+    // Recovery excludes only the current canonical session. The same pair on a merged owner is historical.
+    const currentSessionId = !explicitSession && input.rootSessionKey && input.harness
+      ? (this.database.prepare('SELECT id FROM sessions WHERE project_id=? AND root_session_key=? AND harness=?').pluck().get(project.id, input.rootSessionKey, input.harness) as string | undefined) ?? null
+      : null;
+    const previous = explicitSession ? undefined : previousSessionByActivity(this.database, scope, currentSessionId);
+    let selected: { id: string } | undefined;
+    if (explicitSession) {
+      const filter = projectSessionFilter(scope, input);
+      selected = this.database.prepare(`SELECT id FROM session_summaries WHERE ${scope.where('project_id')} ${filter.sql} AND status='current' ORDER BY source_sequence_to DESC,created_at DESC,id LIMIT 1`).get(scope.parameter, ...filter.parameters) as { id: string } | undefined;
+    } else if (previous) {
+      selected = this.database.prepare("SELECT id FROM session_summaries WHERE session_id=? AND status='current' ORDER BY source_sequence_to DESC,created_at DESC,id LIMIT 1").get(previous.id) as { id: string } | undefined;
+    }
     let summary = selected ? sessionSummaryFromId(this.database, selected.id)! : null;
     if (previous && (!summary || summary.coverage.toSequence < previous.watermark)) {
       summary = this.deriveAndPersistSessionSummary(previous.id) ?? summary;
@@ -1016,13 +1021,13 @@ export class MemoryService {
         -- Only the newest open handoff leads; older unclosed handoffs must not crowd it.
         SELECT *, CASE WHEN kind='handoff' THEN ROW_NUMBER() OVER (PARTITION BY kind='handoff' ORDER BY created_at DESC,id ASC) END AS handoff_rank
         FROM memories c
-        WHERE project_id=? AND status='current'
+        WHERE ${scope.where('c.project_id')} AND status='current'
           -- A non-handoff memory that supersedes a handoff only records its closure; keep it out of continuation.
           AND NOT (kind<>'handoff' AND EXISTS (SELECT 1 FROM memories h WHERE h.id=c.supersedes_id AND h.kind='handoff'))
       ) m
       ORDER BY continuation_priority,created_at DESC,id ASC
       LIMIT 20
-    `).all(project.id) as Array<Record<string, unknown>>;
+    `).all(scope.parameter) as Array<Record<string, unknown>>;
     sourceChars += rows.reduce((sum, row) => sum + String(row.content).length, 0);
     const appendMemory = (row: Record<string, unknown>): void => {
       if (remaining < 32) return;
@@ -1069,9 +1074,12 @@ export class MemoryService {
       const watermark = sessionActivityWatermark(this.database, sessionId);
       const current = this.database.prepare("SELECT id,source_sequence_to FROM session_summaries WHERE session_id=? AND status='current'").get(sessionId) as { id: string; source_sequence_to: number } | undefined;
       if (current && current.source_sequence_to >= watermark) return sessionSummaryFromId(this.database, current.id);
+      const project = projectIdentityFromId(this.database, session.project_id);
+      // A merged source session is historical. New writes would open a different canonical session,
+      // whose summary cannot cite this source session's evidence.
+      if (resolveProjectIdentityKey(this.database, project.key)?.id !== project.id) return current ? sessionSummaryFromId(this.database, current.id) : null;
       const summary = deriveSessionSummary(this.database, sessionId, watermark);
       if (!summary) return null;
-      const project = projectIdentityFromId(this.database, session.project_id);
       return this.persistSessionSummary(project, { rootSessionKey: session.root_session_key, harness: session.harness }, `derived-summary:${sessionId}:${watermark}`, summary);
     })();
   }
@@ -1085,14 +1093,16 @@ export class MemoryService {
     });
   }
 
-  lifecycle(input: LifecycleInput): LifecycleResult {
+  /** Only an internal caller that has verified native admission may pass true. */
+  lifecycle(input: LifecycleInput, fingerprintsAdmitted = false): LifecycleResult {
     requireCanonicalValue('operation', LIFECYCLE_OPERATION_VALUES, input.operation);
     requireCanonicalValue('harness', HARNESS_VALUES, input.harness);
     const canonicalSummary = input.summary ? canonicalizeSessionSummary(input.summary) : null;
     if (canonicalSummary && input.operation !== 'checkpoint_pre_compact' && input.operation !== 'finalize') throw new Error(`summary is only valid for operation="checkpoint_pre_compact" or operation="finalize"; received operation="${input.operation}"`);
     if (canonicalSummary && input.identityConfidence === 'degraded') throw new Error('A verified root identity is required to submit a summary');
-    return this.database.transaction(() => {
-      const projectId = ensureProject(this.database, input.project);
+    const admitFingerprints = fingerprintsAdmitted && input.identityConfidence !== 'degraded' && input.project.fingerprints !== undefined;
+    const apply = this.database.transaction(() => {
+      const projectId = ensureProject(this.database, input.project, admitFingerprints);
       const session = resolveSession(this.database, projectId, input);
       const sessionId = session.id;
       const storedProject = projectIdentityFromId(this.database, projectId);
@@ -1100,11 +1110,11 @@ export class MemoryService {
       const payloadHash = canonicalSummary ? hashContent(JSON.stringify({ content: lifecycleContent, summary: canonicalSummary.canonicalJson })) : hashContent(lifecycleContent);
       const found = this.database.prepare('SELECT payload_hash,outcome,evidence_id,summary_id FROM lifecycle_receipts WHERE harness=? AND project_id=? AND root_session_key=? AND event_key=? AND operation=?').get(input.harness, projectId, input.rootSessionKey, input.eventKey, input.operation) as { payload_hash: string; outcome: LifecycleResult['outcome']; evidence_id: string | null; summary_id: string | null } | undefined;
       const recovery = (outcome: LifecycleResult['outcome']): NonNullable<LifecycleResult['recovery']> => {
-        const contextInput = { projectKey: storedProject.key, rootSessionKey: input.rootSessionKey, harness: input.harness };
+        const contextInput = { projectKey: input.project.key, rootSessionKey: input.rootSessionKey, harness: input.harness };
         const briefing = outcome === 'confirmed' ? this.context(contextInput, 'recovery') : null;
         const rendered = renderContinuation({
           rootSessionKey: input.rootSessionKey,
-          projectKey: storedProject.key,
+          projectKey: input.project.key,
           projectName: storedProject.name,
           items: briefing?.items ?? [],
         });
@@ -1126,7 +1136,7 @@ export class MemoryService {
           outcome,
           duplicate,
           projectId,
-          projectKey: storedProject.key,
+          projectKey: input.project.key,
           projectName: storedProject.name,
           sessionId,
           evidenceId,
@@ -1168,6 +1178,8 @@ export class MemoryService {
       }
       this.database.prepare('INSERT INTO lifecycle_receipts(harness,project_id,root_session_key,event_key,operation,payload_hash,outcome,confirmed_at,diagnostic_code,evidence_id,summary_id) VALUES(?,?,?,?,?,?,?,?,?,?,?)').run(input.harness, projectId, input.rootSessionKey, input.eventKey, input.operation, payloadHash, outcome, outcome === 'confirmed' ? now() : null, outcome === 'degraded' ? 'identity_unconfirmed' : null, evidenceId, summaryId);
       return result(outcome, false, evidenceId, summaryId);
-    })();
+    });
+    // Admit under a write lock so concurrent clone enrollments see committed bindings and observations.
+    return admitFingerprints ? apply.immediate() : apply();
   }
 }

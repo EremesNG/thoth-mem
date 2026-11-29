@@ -1,17 +1,37 @@
+import { once } from 'node:events';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { Worker } from 'node:worker_threads';
 
-import { afterEach, describe, expect, it } from 'vitest';
+import Database from 'better-sqlite3';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 
+import type { ProjectIdentityInput } from '../../src/memory-core/contracts.js';
 import { MemoryService } from '../../src/memory-core/service.js';
+import { ensureProject, stableUuid } from '../../src/memory-core/sqlite/ledger.js';
+
+import { seedProjectScaleRows } from './project-scale-fixture.js';
 
 const roots: string[] = [];
 
-function service(): MemoryService {
+function fixturePath(): string {
   const root = mkdtempSync(join(tmpdir(), 'thoth-project-adoption-'));
   roots.push(root);
-  return new MemoryService({ databasePath: join(root, 'memory.sqlite') });
+  return join(root, 'memory.sqlite');
+}
+
+function service(): MemoryService {
+  return new MemoryService({ databasePath: fixturePath() });
+}
+
+function gitProject(id: string, remote = 'github.com/owner/repo', rootCommits = ['root-a']): ProjectIdentityInput {
+  return { key: `git:${id}`, name: id, fingerprints: { remote, rootCommits } };
+}
+
+function recover(memory: MemoryService, project: ProjectIdentityInput, admitted = true) {
+  return memory.lifecycle({ operation: 'recover', harness: 'codex', project, rootSessionKey: 'clone-session', eventKey: 'clone-start' }, admitted);
 }
 
 afterEach(() => {
@@ -118,7 +138,7 @@ describe('canonical project adoption', () => {
         project: { key: exactAlias, name: 'Ignored lifecycle alias hint' },
         rootSessionKey: 'exact-alias-session',
         eventKey: 'exact-alias-recover',
-      }).projectKey).toBe('git:55555555-5555-4555-8555-555555555555');
+      }).projectKey).toBe(exactAlias);
       expect(memory.listProjects()).toHaveLength(1);
       expect(() => memory.save({
         project: { key: 'git:66666666-6666-4666-8666-666666666666', name: 'Invalid', aliases: ['   '] },
@@ -167,3 +187,166 @@ describe('canonical project adoption', () => {
     } finally { memory.close(); }
   });
 });
+
+describe('admitted Git fingerprints', () => {
+  it('binds a fresh key and echoes that key with a canonical session and prior memory', () => {
+    const memory = service();
+    try {
+      const original = gitProject('original');
+      const clone = gitProject('fresh-clone');
+      const enrolled = recover(memory, original);
+      const prior = memory.save({ project: original, evidence: { kind: 'explicit_save', content: 'foundation' }, memory: { kind: 'decision', title: 'Use the shared registry', content: 'Use the shared registry for builds.' } });
+      const recovered = recover(memory, clone);
+      expect(recovered).toMatchObject({ projectId: enrolled.projectId, projectKey: clone.key, projectName: original.name, sessionId: stableUuid(`session:${enrolled.projectId}:codex:clone-session`) });
+      expect(recovered.recovery?.context).toContain(`project_key=${clone.key}; project_name=${original.name}`);
+      expect(recovered.recovery?.selectedMemoryIds).toEqual([prior.memory!.id]);
+      const captured = memory.lifecycle({ operation: 'capture_root', harness: 'codex', project: clone, rootSessionKey: 'clone-session', eventKey: 'capture', content: 'Record activity under the canonical project.' });
+      expect(captured).toMatchObject({ projectId: enrolled.projectId, projectKey: clone.key, sessionId: recovered.sessionId });
+      expect(memory.get({ id: captured.evidenceId! }).record).toMatchObject({ projectId: enrolled.projectId, sessionId: recovered.sessionId });
+      expect(memory.recall({ projectKey: clone.key, query: 'registry' }).items.map(({ id }) => id)).toEqual([prior.memory!.id]);
+      expect(memory.listProjects()).toHaveLength(1);
+    } finally { memory.close(); }
+  });
+});
+
+describe('fingerprint admission and refusal', () => {
+  it('accepts a unique remote without shared root observations and refreshes last seen', () => {
+    const path = fixturePath();
+    const memory = new MemoryService({ databasePath: path });
+    vi.useFakeTimers({ toFake: ['Date'] });
+    try {
+      vi.setSystemTime(new Date('2025-01-01T00:00:00.000Z'));
+      const original = recover(memory, gitProject('original', undefined, []));
+      vi.setSystemTime(new Date('2025-01-02T00:00:00.000Z'));
+      expect(recover(memory, gitProject('first-clone')).projectId).toBe(original.projectId);
+      vi.setSystemTime(new Date('2025-01-03T00:00:00.000Z'));
+      expect(recover(memory, gitProject('second-clone', undefined, [])).projectId).toBe(original.projectId);
+      const inspect = new Database(path, { readonly: true });
+      try {
+        expect(inspect.prepare('SELECT fingerprint_kind,first_seen_at,last_seen_at FROM project_fingerprints WHERE project_id=? ORDER BY fingerprint_kind').all(original.projectId)).toEqual([
+          { fingerprint_kind: 'remote', first_seen_at: '2025-01-01T00:00:00.000Z', last_seen_at: '2025-01-03T00:00:00.000Z' },
+          { fingerprint_kind: 'root_commit', first_seen_at: '2025-01-02T00:00:00.000Z', last_seen_at: '2025-01-02T00:00:00.000Z' },
+        ]);
+      } finally { inspect.close(); }
+    } finally { vi.useRealTimers(); memory.close(); }
+  });
+
+  it('binds an already-empty key without moving its row or path alias', () => {
+    const path = fixturePath();
+    const memory = new MemoryService({ databasePath: path });
+    const clone = { ...gitProject('empty-clone'), aliases: ['path:C:/empty-clone'] };
+    try {
+      const empty = recover(memory, { ...clone, fingerprints: { remote: 'github.com/old/remote' } });
+      const original = gitProject('original');
+      const owner = recover(memory, original);
+      expect(recover(memory, clone).projectId).toBe(owner.projectId);
+      const saved = memory.save({ project: clone, evidence: { kind: 'explicit_save', content: 'registry note' }, memory: { kind: 'decision', title: 'Registry', content: 'Use the registry.' } });
+      expect(memory.recall({ projectKey: clone.aliases[0]!, query: 'registry' }).items.map(({ id }) => id)).toEqual([saved.memory!.id]);
+      const inspect = new Database(path, { readonly: true });
+      try {
+        expect(inspect.prepare('SELECT id FROM projects WHERE identity_key=?').pluck().get(clone.key)).toBe(empty.projectId);
+        expect(inspect.prepare('SELECT project_id FROM project_aliases WHERE alias_key=?').pluck().get(clone.aliases[0])).toBe(empty.projectId);
+        expect(inspect.prepare('SELECT binding_kind FROM project_key_bindings WHERE binding_key=? AND project_id=?').pluck().get(clone.key, owner.projectId)).toBe('fingerprint');
+      } finally { inspect.close(); }
+      expect(recover(memory, gitProject('third-clone')).projectId).toBe(owner.projectId);
+    } finally { memory.close(); }
+  });
+
+  it('ignores unadmitted fingerprints and rolls back an admitted alias collision', () => {
+    const path = fixturePath();
+    const memory = new MemoryService({ databasePath: path });
+    const original = { ...gitProject('original'), aliases: ['path:C:/owned'] };
+    try {
+      const owner = recover(memory, original);
+      const untrusted = gitProject('untrusted');
+      expect(recover(memory, untrusted, false).projectId).not.toBe(owner.projectId);
+      expect(() => recover(memory, { ...gitProject('collision'), aliases: original.aliases })).toThrow(/alias.*another project/i);
+      const inspect = new Database(path, { readonly: true });
+      try {
+        expect(inspect.prepare('SELECT DISTINCT project_id FROM project_fingerprints').pluck().all()).toEqual([owner.projectId]);
+        expect(inspect.prepare('SELECT binding_key FROM project_key_bindings').all()).toEqual([]);
+      } finally { inspect.close(); }
+    } finally { memory.close(); }
+  });
+
+  it.each([
+    ['different remote owner', gitProject('fork', 'github.com/fork-owner/repo')],
+    ['disjoint roots', gitProject('disjoint', 'github.com/owner/repo', ['root-b'])],
+    ['an evidence-holding clone', gitProject('with-evidence')],
+    ['two remote candidates despite only one matching root', gitProject('ambiguous')],
+  ])('isolates %s', (scenario, clone) => {
+    const memory = service();
+    try {
+      const original = gitProject('original');
+      const owner = recover(memory, original);
+      memory.save({ project: original, evidence: { kind: 'explicit_save', content: 'owner evidence' }, memory: { kind: 'decision', title: 'Registry', content: 'Use the registry.' } });
+      if (scenario === 'an evidence-holding clone') {
+        memory.save({ project: clone, evidence: { kind: 'explicit_save', content: 'already owns evidence, without memories' } });
+      }
+      if (scenario.startsWith('two remote candidates')) {
+        const second = recover(memory, gitProject('second-owner', 'github.com/owner/repo', ['root-b']));
+        expect(second.projectId).not.toBe(owner.projectId);
+      }
+      expect(recover(memory, clone).projectId).not.toBe(owner.projectId);
+      expect(memory.recall({ projectKey: clone.key, query: 'registry' }).items).toEqual([]);
+      expect(memory.context({ projectKey: clone.key }).items).toEqual([]);
+    } finally { memory.close(); }
+  });
+});
+
+it('binds both concurrent enrollments through independent SQLite writers', async () => {
+  const path = fixturePath();
+  const memory = new MemoryService({ databasePath: path });
+  const original = recover(memory, gitProject('original'));
+  memory.close();
+  const servicePath = fileURLToPath(new URL('../../src/memory-core/service.ts', import.meta.url));
+  const barrier = new SharedArrayBuffer(4);
+  const clones = ['racing-clone-a', 'racing-clone-b'].map((id) => gitProject(id));
+  const workers = clones.map((project) => new Worker(`
+    const { parentPort, workerData } = require('node:worker_threads');
+    require('tsx/cjs');
+    const { MemoryService } = require(workerData.servicePath);
+    const service = new MemoryService({ databasePath: workerData.path });
+    try {
+      const barrier = new Int32Array(workerData.barrier);
+      if (Atomics.add(barrier, 0, 1) === 0) {
+        if (Atomics.wait(barrier, 0, 1, 5000) === 'timed-out') throw new Error('Clone rendezvous timed out');
+      } else Atomics.notify(barrier, 0);
+      parentPort.postMessage(service.lifecycle({
+        operation: 'recover', project: workerData.project, harness: 'codex', rootSessionKey: 'concurrent', eventKey: 'start',
+      }, true).projectId);
+    } finally { service.close(); }
+  `, { eval: true, execArgv: [], workerData: { path, servicePath, barrier, project } }));
+  try {
+    expect(await Promise.all(workers.map(async (worker) => (await once(worker, 'message'))[0]))).toEqual([original.projectId, original.projectId]);
+    const inspect = new Database(path, { readonly: true });
+    try {
+      expect(inspect.prepare('SELECT binding_key FROM project_key_bindings ORDER BY binding_key').pluck().all()).toEqual(clones.map(({ key }) => key));
+      expect(inspect.prepare('SELECT count(*) FROM projects').pluck().get()).toBe(1);
+    } finally { inspect.close(); }
+  } finally { await Promise.all(workers.map((worker) => worker.terminate())); }
+}, 15_000);
+
+it('binds a fresh key on a cold connection to 100,000 evidence rows and 20,000 memories in under 50 ms', () => {
+  const path = fixturePath();
+  const memory = new MemoryService({ databasePath: path });
+  const original = recover(memory, gitProject('original'));
+  memory.close();
+  const fixture = new Database(path);
+  try {
+    fixture.transaction(() => seedProjectScaleRows(fixture, original.projectId, 20_000, '2026-10-20T00:00:00.000Z'))();
+    expect(fixture.prepare('SELECT count(*) FROM evidence').pluck().get()).toBe(100_000);
+    expect(fixture.prepare('SELECT count(*) FROM memories').pluck().get()).toBe(20_000);
+  } finally { fixture.close(); }
+
+  const cold = new Database(path, { fileMustExist: true });
+  try {
+    cold.pragma('foreign_keys = ON');
+    const started = performance.now();
+    const id = ensureProject(cold, gitProject('cold-clone'), true);
+    const elapsedMs = performance.now() - started;
+    console.info(`Cold indexed clone adoption: ${elapsedMs.toFixed(2)} ms`);
+    expect(id).toBe(original.projectId);
+    expect(elapsedMs).toBeLessThan(50);
+  } finally { cold.close(); }
+}, 15_000);

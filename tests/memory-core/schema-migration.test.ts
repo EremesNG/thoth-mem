@@ -14,6 +14,8 @@ import { MemoryService } from '../../src/memory-core/service.js';
 import { migrateCurrentSchema, preV10BackupPath, preV11BackupPath, preV12BackupPath, preV13BackupPath, preV4BackupPath, preV6BackupPath, preV7BackupPath, preV8BackupPath, preV9BackupPath, REVISION_ELEVEN_EMPTY_SESSIONS_SQL, SQLITE_SCHEMA_REVISION } from '../../src/memory-core/sqlite/migrations.js';
 import { LEGACY_IMPORT_AUDIT_SCHEMA_SQL, LEGACY_IMPORT_COHORT_SCHEMA_SQL, PROJECT_ALIAS_SCHEMA_SQL, REVISION_FIVE_SCHEMA_SQL, REVISION_FOUR_SCHEMA_SQL, REVISION_SIX_SCHEMA_SQL, REVISION_THREE_SCHEMA_SQL, REVISION_TWELVE_SCHEMA_SQL } from '../../src/memory-core/sqlite/schema.js';
 
+import { seedProjectScaleRows } from './project-scale-fixture.js';
+
 // Freeze historical summary DDL independently of the current projection.
 function previousSummarySchema(sql: string): string {
   return sql
@@ -328,20 +330,7 @@ function createRevisionTwelveFixture(path: string, memoryCount = 1): void {
       database.exec(REVISION_TWELVE_SCHEMA_SQL);
       database.prepare('INSERT INTO schema_migrations VALUES(12,?)').run(at);
       database.prepare("INSERT INTO projects VALUES('project-1','git:fixture','Fixture',NULL,?,?)").run(at, at);
-      // Generate data in SQL while preserving the real triggers and FTS index.
-      const sequence = 'WITH RECURSIVE rows(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM rows WHERE n<?)';
-      database.prepare(`${sequence}
-        INSERT INTO evidence
-        SELECT 'evidence-'||n,'project-1',NULL,'explicit_save','fixture evidence '||n,'hash-'||n,NULL,?,'{}' FROM rows
-      `).run(memoryCount * 5, at);
-      database.prepare(`${sequence}
-        INSERT INTO memories
-        SELECT 'memory-'||n,'project-1',NULL,'decision','Fixture title '||n,'fixture content '||n,'succeeded','current',?,NULL,NULL,? FROM rows
-      `).run(memoryCount, at, at);
-      database.exec(`
-        INSERT INTO memory_evidence
-        SELECT id,'evidence-'||substr(id,8),'supports' FROM memories;
-      `);
+      seedProjectScaleRows(database, 'project-1', memoryCount, at);
     })();
   } finally { database.close(); }
 }
