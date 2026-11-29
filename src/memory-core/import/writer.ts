@@ -4,7 +4,7 @@ import Database from 'better-sqlite3';
 
 import type { MemoryKind, MemoryOutcome, MemoryStatus } from '../contracts.js';
 import { sanitizeLegacyImportContent } from '../privacy.js';
-import { hashContent, stableUuid } from '../sqlite/ledger.js';
+import { hashContent, projectReadScope, stableUuid } from '../sqlite/ledger.js';
 import { SQLITE_SCHEMA_REVISION } from '../sqlite/migrations.js';
 import {
   type EntityDispositionCounts,
@@ -120,7 +120,15 @@ function writeCandidateTransaction(
   const mappings = new Map(plan.projectMappings.map((mapping) => [mapping.sourceProject, mapping]));
   const sessionMappings = new Map<string, ProjectMapping | null>();
   const sessionIds = new Map<string, string>();
-  const targetCurrentTopics = new Set((database.prepare("SELECT project_id,topic_key FROM memories WHERE status='current' AND topic_key IS NOT NULL").all() as Array<{ project_id: string; topic_key: string }>).map((row) => `${row.project_id}\u0000${row.topic_key}`));
+  const targetCurrentTopics = new Map<string, Set<string>>();
+  for (const { resolvedProjectId: id, disposition } of plan.projectMappings) {
+    if (!id || disposition !== 'mapped' || targetCurrentTopics.has(id)) continue;
+    const scope = projectReadScope(database, id);
+    const topics = database.prepare(`
+      SELECT topic_key FROM memories WHERE ${scope.where('project_id')} AND status='current' AND topic_key IS NOT NULL
+    `).pluck().all(scope.parameter) as string[];
+    targetCurrentTopics.set(id, new Set(topics));
+  }
 
   for (const mapping of plan.projectMappings) {
     if (mapping.disposition !== 'isolated') continue;
@@ -315,7 +323,9 @@ function writeCandidateTransaction(
       || left.candidate.sourceKey.localeCompare(right.candidate.sourceKey)
       || left.candidate.entity.localeCompare(right.candidate.entity));
     const first = values[0]!;
-    const collides = first.candidate.topicKey !== null && targetCurrentTopics.has(`${first.candidate.projectId}\u0000${first.candidate.topicKey}`);
+    // Existing winners remain authoritative; the imported chain is retained as history.
+    const { projectId, topicKey } = first.candidate;
+    const collides = topicKey !== null && targetCurrentTopics.get(projectId)?.has(topicKey);
     let predecessorId: string | null = null;
     for (let index = 0; index < values.length; index++) {
       const value = values[index]!;

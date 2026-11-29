@@ -5,7 +5,7 @@ import Database from 'better-sqlite3';
 
 import type { MemoryKind, MemoryOutcome } from '../contracts.js';
 import { sanitizeLegacyImportContent } from '../privacy.js';
-import { stableUuid } from '../sqlite/ledger.js';
+import { canonicalProjectId, projectIdentityFromId, stableUuid } from '../sqlite/ledger.js';
 import { SQLITE_SCHEMA_REVISION } from '../sqlite/migrations.js';
 import {
   IMPORT_POLICY,
@@ -14,7 +14,6 @@ import {
   type ImportPlan,
   type LegacyEntity,
   type MappingManifest,
-  type ProjectBasis,
   type ProjectDisposition,
   type ProjectMapping,
   type RowReason,
@@ -95,21 +94,28 @@ const TARGET_BASELINE_TABLES = ['projects','project_aliases','sessions','evidenc
 
 export function currentBaselineManifest(database: Database.Database): Record<string, unknown[]> {
   const tables = new Set((database.prepare("SELECT name FROM sqlite_master WHERE type='table'").all() as Array<{ name: string }>).map((row) => row.name));
-  return Object.fromEntries(TARGET_BASELINE_TABLES.filter((table) => tables.has(table)).map((table) => [table, tableRows(database, table)]));
+  const manifest = Object.fromEntries(TARGET_BASELINE_TABLES.filter((table) => tables.has(table)).map((table) => [table, tableRows(database, table)]));
+  // Bind the merge graph when it exists without changing the base of a pre-merge schema upgraded with an empty graph.
+  const merges = tables.has('project_merges') ? tableRows(database, 'project_merges') : [];
+  if (merges.length) manifest.project_merges = merges;
+  return manifest;
 }
 
 export function currentLogicalFingerprint(database: Database.Database): string {
   return hashCanonical(currentBaselineManifest(database));
 }
 
-function currentProjectCandidates(database: Database.Database, selector: string): Array<{ id: string; key: string; name: string; basis: 'exact_identity' | 'exact_path_alias' }> {
+function currentProjectCandidates(database: Database.Database, selector: string, hasMerges: boolean): Array<{ id: string; key: string; name: string; basis: 'exact_identity' | 'exact_path_alias' }> {
   const candidates = database.prepare(`
     SELECT id,identity_key AS key,display_name AS name,'exact_identity' AS basis FROM projects WHERE identity_key=?
     UNION ALL
     SELECT p.id,p.identity_key,p.display_name,'exact_path_alias' FROM project_aliases a JOIN projects p ON p.id=a.project_id WHERE a.alias_key=?
     ORDER BY id,basis
   `).all(selector, selector) as Array<{ id: string; key: string; name: string; basis: 'exact_identity' | 'exact_path_alias' }>;
-  return candidates.filter((candidate, index) => candidates.findIndex((other) => other.id === candidate.id) === index);
+  return candidates.map((candidate) => {
+    const id = hasMerges ? canonicalProjectId(database, candidate.id) : candidate.id;
+    return id === candidate.id ? candidate : { ...projectIdentityFromId(database, id), basis: candidate.basis };
+  });
 }
 
 function sourceProjects(dataset: LegacyDataset): Map<string, Set<string>> {
@@ -130,6 +136,7 @@ function sourceProjects(dataset: LegacyDataset): Map<string, Set<string>> {
 function resolveProjects(dataset: LegacyDataset, target: Database.Database | null, mapping: MappingManifest | null): ProjectResolution[] {
   const explicit = new Map(mapping?.mappings.map((item) => [item.sourceProject, item.targetSelector]) ?? []);
   const projects = sourceProjects(dataset);
+  const hasMerges = Boolean(target?.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='project_merges'").get());
   for (const sourceProject of explicit.keys()) {
     if (!projects.has(sourceProject)) throw new Error(`Mapping source project is not present in the legacy source: ${sourceProject}`);
   }
@@ -138,15 +145,15 @@ function resolveProjects(dataset: LegacyDataset, target: Database.Database | nul
     if (!normalizeIdentity(sourceProject)) return { sourceProjectHash, sourceProject, disposition: 'quarantined', basis: 'placeholder_identity', destinationSelector: null, resolvedProjectId: null, destinationKey: null, destinationName: null };
     const explicitSelector = explicit.get(sourceProject);
     const selectors = explicitSelector ? [explicitSelector] : [sourceProject, ...pathAliases];
-    const candidates = target ? selectors.flatMap((selector) => currentProjectCandidates(target, selector)) : [];
+    const candidates = target ? selectors.flatMap((selector) => currentProjectCandidates(target, selector, hasMerges).map((candidate) => ({ ...candidate, selector }))) : [];
     const unique = candidates.filter((candidate, index) => candidates.findIndex((other) => other.id === candidate.id) === index);
     if (explicitSelector) {
       if (unique.length !== 1) return { sourceProjectHash, sourceProject, disposition: 'quarantined', basis: unique.length > 1 ? 'ambiguous_identity' : 'project_conflict', destinationSelector: explicitSelector, resolvedProjectId: null, destinationKey: null, destinationName: null };
       const found = unique[0]!; return { sourceProjectHash, sourceProject, disposition: 'mapped', basis: 'explicit', destinationSelector: explicitSelector, resolvedProjectId: found.id, destinationKey: found.key, destinationName: found.name };
     }
     if (unique.length === 1) {
-      const found = unique[0]!; const basis: ProjectBasis = candidates.find((candidate) => candidate.id === found.id)?.basis ?? 'exact_identity';
-      return { sourceProjectHash, sourceProject, disposition: 'mapped', basis, destinationSelector: selectors.find((selector) => currentProjectCandidates(target!, selector).some((candidate) => candidate.id === found.id)) ?? sourceProject, resolvedProjectId: found.id, destinationKey: found.key, destinationName: found.name };
+      const found = unique[0]!;
+      return { sourceProjectHash, sourceProject, disposition: 'mapped', basis: found.basis, destinationSelector: found.selector, resolvedProjectId: found.id, destinationKey: found.key, destinationName: found.name };
     }
     if (unique.length > 1) return { sourceProjectHash, sourceProject, disposition: 'quarantined', basis: 'ambiguous_identity', destinationSelector: null, resolvedProjectId: null, destinationKey: null, destinationName: null };
     const key = `legacy:${sourceProject}`;

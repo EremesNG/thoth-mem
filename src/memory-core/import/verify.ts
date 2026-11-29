@@ -1,7 +1,7 @@
 import Database from 'better-sqlite3';
 
 import { sanitizeLegacyImportContent } from '../privacy.js';
-import { hashContent, stableUuid } from '../sqlite/ledger.js';
+import { canonicalProjectId, hashContent, stableUuid } from '../sqlite/ledger.js';
 import { SQLITE_SCHEMA_REVISION } from '../sqlite/migrations.js';
 import { canonicalJson, classifyLegacyMemory, hashCanonical, legacyObservationVersion, type EntityDispositionCounts, type ImportPlan, type ImportReport, type LegacyEntity, type ProjectMapping, type RowDisposition, type RowReason } from './contracts.js';
 import { currentBaselineManifest, inspectLegacyForApply, type LegacyDataset } from './inspect.js';
@@ -197,13 +197,63 @@ function expectedReceipts(plan: ImportPlan, dataset: LegacyDataset, importedAt: 
   return receipts;
 }
 
-function verifyTemporalLineage(database: Database.Database, importId: string): boolean {
-  const memories = database.prepare('SELECT id,project_id,topic_key,status,valid_from,invalid_at,supersedes_id FROM memories').all() as Array<{ id: string; project_id: string; topic_key: string | null; status: string; valid_from: string; invalid_at: string | null; supersedes_id: string | null }>;
+function verifyTemporalLineage(database: Database.Database, importId: string, replay: boolean): boolean {
+  const memories = database.prepare(`
+    SELECT id,project_id,topic_key,status,valid_from,invalid_at,supersedes_id,julianday(valid_from) AS valid_day FROM memories
+  `).all() as Array<{ id: string; project_id: string; topic_key: string | null; status: string; valid_from: string; invalid_at: string | null; supersedes_id: string | null; valid_day: number | null }>;
   const byId = new Map(memories.map((memory) => [memory.id, memory]));
   const imported = importedMemoryIds(database, importId);
-  const successors = new Map<string, typeof memories>();
-  for (const memory of memories) if (memory.supersedes_id) successors.set(memory.supersedes_id, [...(successors.get(memory.supersedes_id) ?? []), memory]);
-  if ([...successors.values()].some((items) => items.length > 1)) return false;
+  const canonicalIds = new Map<string, string>();
+  const topicGroups = new Map<string, typeof memories>();
+  const currentTopics = new Set<string>();
+  const successors = new Map<string, typeof memories[number]>();
+  const topicGroup = (memory: typeof memories[number]) => `${canonicalIds.get(memory.project_id)}${KEY_SEPARATOR}${memory.topic_key}`;
+  for (const memory of memories) {
+    if (!canonicalIds.has(memory.project_id)) canonicalIds.set(memory.project_id, canonicalProjectId(database, memory.project_id));
+    if (memory.supersedes_id) {
+      if (successors.has(memory.supersedes_id)) return false;
+      successors.set(memory.supersedes_id, memory);
+    }
+    if (memory.topic_key !== null) {
+      const key = topicGroup(memory);
+      if (!topicGroups.has(key)) topicGroups.set(key, []);
+      topicGroups.get(key)!.push(memory);
+      if (memory.status === 'current') {
+        if (currentTopics.has(key)) return false;
+        currentTopics.add(key);
+      }
+    }
+  }
+
+  const edges = database.prepare('SELECT source_project_id,target_project_id,merged_at FROM project_merges').all() as Array<{
+    source_project_id: string; target_project_id: string; merged_at: string;
+  }>;
+  const bySource = new Map(edges.map((edge) => [edge.source_project_id, edge]));
+  const groupAt = (projectId: string, boundary: string, includeBoundary: boolean): string => {
+    let edge = bySource.get(projectId);
+    // Paths used here were already checked for cycles by canonicalProjectId.
+    while (edge && (edge.merged_at < boundary || (includeBoundary && edge.merged_at === boundary))) {
+      projectId = edge.target_project_id;
+      edge = bySource.get(projectId);
+    }
+    return projectId;
+  };
+  const mergeBacksSupersession = (memory: typeof memories[number], boundary: string): boolean => {
+    if (memory.topic_key === null || (!replay && imported.has(memory.id))) return false;
+    const before = groupAt(memory.project_id, boundary, false);
+    const after = groupAt(memory.project_id, boundary, true);
+    // Merge closes the loser's interval without rewriting the winner's existing lineage.
+    // Require a higher-priority peer on the other side of a merge at that exact boundary.
+    return (topicGroups.get(topicGroup(memory)) ?? []).some((peer) => {
+      if (peer.project_id === memory.project_id || peer.status === 'historical' || (!replay && imported.has(peer.id))) return false;
+      const winnerDay = peer.valid_day ?? -Infinity;
+      const loserDay = memory.valid_day ?? -Infinity;
+      return (winnerDay > loserDay || (winnerDay === loserDay && peer.id < memory.id))
+        && groupAt(peer.project_id, boundary, false) !== before
+        && groupAt(peer.project_id, boundary, true) === after;
+    });
+  };
+
   for (const memory of memories) {
     const seen = new Set<string>();
     let cursor: typeof memory | undefined = memory;
@@ -212,27 +262,23 @@ function verifyTemporalLineage(database: Database.Database, importId: string): b
       seen.add(cursor.id);
       const predecessor = byId.get(cursor.supersedes_id);
       const importedTopicChanged = predecessor && imported.has(cursor.id) && imported.has(predecessor.id) && predecessor.topic_key !== cursor.topic_key;
-      if (!predecessor || predecessor.project_id !== cursor.project_id || importedTopicChanged
+      if (!predecessor || canonicalIds.get(predecessor.project_id) !== canonicalIds.get(cursor.project_id) || importedTopicChanged
         || predecessor.valid_from > cursor.valid_from || predecessor.invalid_at !== cursor.valid_from || predecessor.status !== 'superseded') return false;
       cursor = predecessor;
     }
     if (memory.status === 'current' && memory.invalid_at !== null) return false;
     if (memory.status === 'superseded') {
       const next = successors.get(memory.id);
-      if (memory.invalid_at === null || next?.length !== 1 || next[0]!.valid_from !== memory.invalid_at) return false;
+      if (memory.invalid_at === null || (next ? next.valid_from !== memory.invalid_at : !mergeBacksSupersession(memory, memory.invalid_at))) return false;
     }
     if (memory.status === 'historical' && memory.invalid_at === null) return false;
   }
-  const topicGroups = new Map<string, number>();
-  for (const memory of memories.filter((item) => item.topic_key !== null && item.status === 'current')) {
-    const key = `${memory.project_id}${KEY_SEPARATOR}${memory.topic_key}`;
-    topicGroups.set(key, (topicGroups.get(key) ?? 0) + 1);
-  }
-  return [...topicGroups.values()].every((count) => count === 1);
+  return true;
 }
 
 function baselinePreserved(database: Database.Database, baseline: Record<string, unknown[]>): boolean {
   const current = currentBaselineManifest(database);
+  if (canonicalJson(current.project_merges ?? []) !== canonicalJson(baseline.project_merges ?? [])) return false;
   return Object.entries(baseline).every(([table, rows]) => {
     const currentRows = new Set((current[table] ?? []).map((row) => canonicalJson(row)));
     return rows.every((row) => currentRows.has(canonicalJson(row)));
@@ -381,7 +427,7 @@ export function verifyImportedDatabase(options: {
       && summary.rows === options.plan.integrityExpectations.receiptCount
       && (options.replay || canonicalJson(actualDelta) === canonicalJson(expectedDelta));
     const provenance = receiptHashesAndIds;
-    const temporalLineage = verifyTemporalLineage(database, options.importId);
+    const temporalLineage = verifyTemporalLineage(database, options.importId, options.replay ?? false);
     const memoriesForFts = database.prepare("SELECT id AS memory_id,project_id,title,content,coalesce(topic_key,'') AS topic_key FROM memories ORDER BY id").all();
     const ftsRows = database.prepare('SELECT memory_id,project_id,title,content,topic_key FROM memory_fts ORDER BY memory_id').all();
     const fts = canonicalJson(memoriesForFts) === canonicalJson(ftsRows);
