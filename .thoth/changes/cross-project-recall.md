@@ -22,6 +22,10 @@ Follow-up (verbatim): "La busqueda global es justamente de forma explicita, pero
 - Plan review round 1 (Oracle, REJECT, valid verdict): (1) the half-cap quota was undefined against the shared lexical cap of five and the snippet character budget - dominant current hits could consume all stable slots or the first snippet the whole budget; the tools delta omitted ceil/backfill; a retrieval delta was needed for per-pool exact/cohort precedence; (2) the generic MCP envelope limiter can clip opaque project keys, so attribution passthrough is unsafe; (3) `benchmark:fixture` runs stale dist and overwrites a tracked report, and the p95 gate lacked a pinned non-exact workload. Repaired: independent current/foreign pools with their own lexical caps, item quota and character-budget split with backfill and an explicit no-fit outcome; scoped envelope sizing before the generic limiter with whole-item drops and no label clipping; build-first benchmark with deterministic-field comparison and report restore; pinned broad FTS workload with warmups and samples.
 - Plan review round 2 (Oracle, REJECT, valid verdict): ranking, retrieval delta and timing workload resolved. Remaining: (1) a schema-valid correlation_id can exceed the envelope cap by itself, so whole-item drops cannot guarantee mandatory metadata fits and a clipped ID breaks the mem_get telemetry round-trip; (2) the benchmark runner overwrites the tracked fixture report outside S-1 ownership and the restore step could discard unstaged work. Repaired: scoped calls bound correlation_id and fail with a bounded error before recording telemetry when mandatory metadata cannot fit; the benchmark runner gains an explicit output-path option owned by S-1 and the check writes only to a temp path.
 - Plan review round 3 (Oracle, OKAY, valid verdict): both round-2 blockers resolved; no blocking risks.
+- S-1 done: all-scope p95 21.68 ms (30 runs after 5 warmups). Benchmark: the tracked fixture report differs from a fresh HEAD build in 18 deterministic fields (pre-existing drift); the S-1 build differs from the fresh HEAD build in zero deterministic fields; tracked report not written.
+- S-2 done: declaration budgets MCP 11,460 -> 11,726 (+266), Pi direct 6,434 -> 6,653 (+219), OpenCode native 8,811 -> 9,077 (+266). Scoped envelope sizing reserves 2 extra UTF-16 units for worst-case telemetry (root decision; borderline reused IDs fail conservatively, never clipped).
+- S-3 done: skills +385 chars each (6,829 -> 7,214, five copies identical); Pi guideline 416 -> 536 chars; root updated plugin/distribution-lock.json skill checksum (mechanical) and `pnpm run integration:verify` passes.
+- S-4 done: suite excluding the two packed smoke files 1,174 passed / 2 skipped; packed smoke files 20/20 with --maxWorkers 1 (two 180 s subprocess timeouts under --maxWorkers 2 attributed to contention); integration:verify passes.
 
 ## Specs
 
@@ -73,7 +77,7 @@ An agent can explicitly recall memories from named other projects or from all pr
 
 Approach: extend recall scope resolution in the service (reuse projectReadScope/projectGroupIds to build the union of canonical groups; `all` drops the project predicate), apply current-first half-cap ordering before caps/truncation, add canonical project attribution for scoped calls; then expose `scope` in the MCP schema with re-pinned declaration budgets; then update shared guidance; then docs. TDD per unit, then `simplify`. Broader checks: `pnpm run build`, suite excluding the two packed smoke files, and the packed smoke tests separately.
 
-- [ ] S-1: Service-level scoped recall with ordering, attribution and performance
+- [x] S-1: Service-level scoped recall with ordering, attribution and performance
   - Outcome: `recall` supports omitted / `{projects}` / `'all'` scope per S-1 with tests and a timing check
   - Known entrypoints: src/memory-core/service.ts (recall ~854-1029), src/memory-core/sqlite/ledger.ts (projectReadScope, projectGroupIds, resolveProjectIdentityKey), src/memory-core/sqlite/fts.ts, src/memory-core/retrieval/**, src/memory-core/contracts.ts (RecallItem, RecallInput), tests/memory-core/retrieval.test.ts, tests/memory-core/project-group.test.ts
   - SKILLS: tdd C:\Users\EremesNG\.pi\agent\skills\tdd\SKILL.md; SQLite C:\DEV\Proyectos\Webstorm\thoth-mem\.agents\skills\sqlite\SKILL.md; simplify C:\Users\EremesNG\.pi\agent\skills\simplify\SKILL.md
@@ -86,8 +90,8 @@ Approach: extend recall scope resolution in the service (reuse projectReadScope/
   - Focused check and PASS evidence: `pnpm vitest run tests/memory-core --maxWorkers 3 --testTimeout 40000` passes; the pinned broad-workload timing test (S-1 workload, 5 warmups, 30 samples) reports p95 under 250 ms; `pnpm run build` then run the fixture benchmark with the new explicit output-path option writing to a temporary file outside the repository, and compare only deterministic result fields against `git show HEAD:benchmarks/results/fixture-report.json` (excluding measured timings); the tracked report is never written
   - Return milestone: memory-core tests green with measured timing
   - Stop / reassessment: all-scope timing cannot meet the budget without an index/schema change
-  - Commit: PENDING
-- [ ] S-2: MCP `scope` input, attribution output and re-pinned declaration budgets
+  - Commit: b94ed4f
+- [x] S-2: MCP `scope` input, attribution output and re-pinned declaration budgets
   - Outcome: closed `scope` schema on `mem_recall`, attribution passthrough, budgets re-pinned to measured values
   - Known entrypoints: src/tools/index.ts (mem_recall ~348-357, schema registration), src/tools/bounded-json.ts, tests/tools/tool-budget.test.ts, tests/tools/mcp.test.ts, tests/integration/pi-tool-budget.test.ts, OpenCode native budget test, src/integration/pi/tool-surface.ts, docs/agent/testing.md (budget notes)
   - SKILLS: tdd C:\Users\EremesNG\.pi\agent\skills\tdd\SKILL.md; simplify C:\Users\EremesNG\.pi\agent\skills\simplify\SKILL.md
@@ -100,8 +104,8 @@ Approach: extend recall scope resolution in the service (reuse projectReadScope/
   - Focused check and PASS evidence: `pnpm vitest run tests/tools tests/integration --exclude tests/integration/public-marketplace-smoke.test.ts --maxWorkers 3 --testTimeout 40000` passes with new pins
   - Return milestone: tool and integration tests green
   - Stop / reassessment: budget growth exceeds about 300 chars on any host
-  - Commit: PENDING
-- [ ] S-3: Shared skills and Pi guideline describe explicit cross-project recall
+  - Commit: 735e9fa
+- [x] S-3: Shared skills and Pi guideline describe explicit cross-project recall
   - Outcome: identical recall guidance update across five SKILL.md copies plus Pi guideline
   - Known entrypoints: plugin/skills/thoth-mem/SKILL.md, integrations/{claude-code,codex,opencode,pi}/skills/thoth-mem/SKILL.md, src/integration/pi/tool-surface.ts (guideline), packaging tests comparing skill copies
   - SKILLS: none
@@ -114,8 +118,8 @@ Approach: extend recall scope resolution in the service (reuse projectReadScope/
   - Focused check and PASS evidence: `pnpm vitest run tests/packaging --testNamePattern '^(?!.*(?:packs, installs, cold-starts))'` and Pi budget tests pass; copies byte-identical
   - Return milestone: packaging/guidance tests green
   - Stop / reassessment: guideline growth breaks a host budget pin beyond S-2's re-pin
-  - Commit: PENDING
-- [ ] S-4: Agent docs and README describe scoped recall
+  - Commit: 81cded6
+- [x] S-4: Agent docs and README describe scoped recall
   - Outcome: docs updated; full-suite evidence collected
   - Known entrypoints: docs/agent/persistence-retrieval.md, README.md
   - SKILLS: none
@@ -128,7 +132,7 @@ Approach: extend recall scope resolution in the service (reuse projectReadScope/
   - Focused check and PASS evidence: `pnpm run build`; suite excluding the two packed smoke files passes; packed smoke tests pass separately
   - Return milestone: full suite green
   - Stop / reassessment: environment-only failures need classification
-  - Commit: PENDING
+  - Commit: bd377d6
 
 ## Authorization
 
