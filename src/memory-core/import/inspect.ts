@@ -26,6 +26,7 @@ import {
   sha256,
 } from './contracts.js';
 import { importTargetGuard } from './merge-boundary.js';
+import { withImportTargetSnapshot } from './target-snapshot.js';
 
 const AUTHORITATIVE_TABLES = new Set(['sessions', 'user_prompts', 'observations', 'observation_versions']);
 const PLACEHOLDER_IDENTITY = /^(?:unknown|none|unassigned|null|n\/a|-)$/iu;
@@ -257,45 +258,66 @@ function samePhysicalFile(left: string, right: string): boolean {
   return leftStat.dev === rightStat.dev && leftStat.ino !== 0n && leftStat.ino === rightStat.ino;
 }
 
+function assertPlanningTargetUnchanged(path: string, files: FileFingerprint | null, logical: string): void {
+  if (!files) {
+    if (!existsSync(path)) return;
+  } else {
+    // Only admitted plans touch the live target. Keep the live readability check
+    // so an exclusive lock still fails planning before CLI custody is allocated.
+    const target = new Database(path, { readonly: true, fileMustExist: true });
+    try {
+      const unchanged = target.transaction(() => currentLogicalFingerprint(target) === logical
+        && canonicalJson(fileFingerprint(path)) === canonicalJson(files))();
+      if (unchanged) return;
+    } finally { target.close(); }
+  }
+  throw new Error('Current target changed during planning');
+}
+
 export function planLegacyImport(options: PlanLegacyImportOptions): ImportPlan {
   const sourcePath = resolve(options.sourcePath); const targetPath = resolve(options.targetPath);
   if (sourcePath.toLocaleLowerCase() === targetPath.toLocaleLowerCase()) throw new Error('Legacy source and current target must be distinct paths');
   if (!existsSync(sourcePath)) throw new Error('Legacy source does not exist');
   if (samePhysicalFile(sourcePath, targetPath)) throw new Error('Legacy source and current target resolve to the same physical file');
-  const sourceFilesBefore = fileFingerprint(sourcePath); const targetExists = existsSync(targetPath); const targetFilesBefore = targetExists ? fileFingerprint(targetPath) : null;
-  const source = new Database(sourcePath, { readonly: true, fileMustExist: true }); let target: Database.Database | null = null;
+  const sourceFilesBefore = fileFingerprint(sourcePath);
+  const source = new Database(sourcePath, { readonly: true, fileMustExist: true });
   try {
     source.pragma('query_only = ON');
     const objects = databaseObjects(source); const dataset = readLegacyDataset(source, objects); const sourceLogical = logicalSourceFingerprint(dataset);
-    if (targetExists) {
-      target = new Database(targetPath, { readonly: true, fileMustExist: true }); target.pragma('query_only = ON'); target.pragma('foreign_keys = ON');
-      const version = target.prepare('SELECT max(version) AS version FROM schema_migrations').get() as { version: number | null };
-      if (version.version !== SQLITE_SCHEMA_REVISION && version.version !== SQLITE_SCHEMA_REVISION - 1) throw new Error('Current target schema revision is unsupported');
-    }
-    const targetLogical = target ? currentLogicalFingerprint(target) : hashCanonical({ absent: true });
-    const mappings = resolveProjects(dataset, target, options.mapping ?? null); const planned = plannedDispositions(dataset, mappings, target);
-    const inventory: Record<LegacyEntity, number> = {
-      session: dataset.sessions.length,
-      prompt: dataset.prompts.length,
-      session_summary: dataset.sessions.filter((row) => typeof row.summary === 'string' && row.summary.trim()).length,
-      observation_version: dataset.observationVersions.length,
-      observation: dataset.observations.length,
-    };
-    const plan = sealImportPlan({
-      schema: 'thoth-mem.import.plan.v4', version: 4, createdAt: statSync(sourcePath).mtime.toISOString(),
-      source: { path: sourcePath, schema: 'legacy-v1', logicalFingerprint: sourceLogical, fileFingerprint: sourceFilesBefore, authoritativeInventory: inventory, ignoredSchemaObjects: objects.filter((object) => object.category !== 'authoritative') },
-      target: { path: targetPath, absent: !target, schemaRevision: target ? Number((target.prepare('SELECT max(version) AS version FROM schema_migrations').get() as { version: number }).version) : null, logicalFingerprint: targetLogical, fileFingerprint: targetFilesBefore, baselineManifestHash: targetLogical },
-      policy: IMPORT_POLICY,
-      mappingRequest: options.mapping ?? null,
-      projectMappings: mappings.map(({ destinationKey: _destinationKey, destinationName: _destinationName, ...mapping }) => mapping), mappingHash: '',
-      plannedDispositions: planned.dispositions, reasonCounts: planned.reasons,
-      integrityExpectations: { targetRevision: SQLITE_SCHEMA_REVISION, baselinePreservationHash: targetLogical, receiptCount: Object.values(inventory).reduce((sum, value) => sum + value, 0), requireFtsEquality: true, requireProvenance: true },
+    return withImportTargetSnapshot(targetPath, (target) => {
+      let schemaRevision: number | null = null;
+      if (target) {
+        target.pragma('foreign_keys = ON');
+        schemaRevision = (target.prepare('SELECT max(version) AS version FROM schema_migrations').get() as { version: number | null }).version;
+        if (schemaRevision !== SQLITE_SCHEMA_REVISION && schemaRevision !== SQLITE_SCHEMA_REVISION - 1) throw new Error('Current target schema revision is unsupported');
+      }
+      const mappings = resolveProjects(dataset, target, options.mapping ?? null);
+      const targetLogical = target ? currentLogicalFingerprint(target) : hashCanonical({ absent: true });
+      const targetFiles = target ? fileFingerprint(target.name) : null;
+      const planned = plannedDispositions(dataset, mappings, target);
+      const inventory: Record<LegacyEntity, number> = {
+        session: dataset.sessions.length,
+        prompt: dataset.prompts.length,
+        session_summary: dataset.sessions.filter((row) => typeof row.summary === 'string' && row.summary.trim()).length,
+        observation_version: dataset.observationVersions.length,
+        observation: dataset.observations.length,
+      };
+      const plan = sealImportPlan({
+        schema: 'thoth-mem.import.plan.v4', version: 4, createdAt: statSync(sourcePath).mtime.toISOString(),
+        source: { path: sourcePath, schema: 'legacy-v1', logicalFingerprint: sourceLogical, fileFingerprint: sourceFilesBefore, authoritativeInventory: inventory, ignoredSchemaObjects: objects.filter((object) => object.category !== 'authoritative') },
+        target: { path: targetPath, absent: !target, schemaRevision, logicalFingerprint: targetLogical, fileFingerprint: targetFiles, baselineManifestHash: targetLogical },
+        policy: IMPORT_POLICY,
+        mappingRequest: options.mapping ?? null,
+        projectMappings: mappings.map(({ destinationKey: _destinationKey, destinationName: _destinationName, ...mapping }) => mapping), mappingHash: '',
+        plannedDispositions: planned.dispositions, reasonCounts: planned.reasons,
+        integrityExpectations: { targetRevision: SQLITE_SCHEMA_REVISION, baselinePreservationHash: targetLogical, receiptCount: Object.values(inventory).reduce((sum, value) => sum + value, 0), requireFtsEquality: true, requireProvenance: true },
+      });
+      const sourceFilesAfter = fileFingerprint(sourcePath);
+      if (canonicalJson(sourceFilesAfter) !== canonicalJson(sourceFilesBefore) || logicalSourceFingerprint(readLegacyDataset(source, objects)) !== sourceLogical) throw new Error('Legacy source changed during planning');
+      assertPlanningTargetUnchanged(targetPath, targetFiles, targetLogical);
+      return plan;
     });
-    const sourceFilesAfter = fileFingerprint(sourcePath); const targetFilesAfter = target ? fileFingerprint(targetPath) : null;
-    if (canonicalJson(sourceFilesAfter) !== canonicalJson(sourceFilesBefore) || logicalSourceFingerprint(readLegacyDataset(source, objects)) !== sourceLogical) throw new Error('Legacy source changed during planning');
-    if (canonicalJson(targetFilesAfter) !== canonicalJson(targetFilesBefore) || (target && currentLogicalFingerprint(target) !== targetLogical)) throw new Error('Current target changed during planning');
-    return plan;
-  } finally { target?.close(); source.close(); }
+  } finally { source.close(); }
 }
 
 export function inspectLegacyForApply(path: string): { dataset: LegacyDataset; logicalFingerprint: string; fileFingerprint: FileFingerprint } {

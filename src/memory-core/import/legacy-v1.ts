@@ -32,6 +32,7 @@ import {
 } from './contracts.js';
 import { currentBaselineManifest, currentLogicalFingerprint, fileFingerprint, inspectLegacyForApply } from './inspect.js';
 import { MergedImportTargetError, assertUnmergedImportTargets } from './merge-boundary.js';
+import { withImportTargetSnapshot } from './target-snapshot.js';
 import { databaseCounts, verifyCommittedReplay, verifyImportedDatabase, type ImportRowDelta } from './verify.js';
 import { writeLegacyImportCandidate as writeCandidate } from './writer.js';
 
@@ -99,15 +100,14 @@ function targetState(plan: ImportPlan): { logical: string; file: ReturnType<type
 export interface CommittedLegacyImport { id: string; planHash: string; sourceFingerprint: string }
 
 export function findCommittedLegacyImport(targetPath: string, sourceFingerprint: string, mappings?: readonly ProjectMapping[]): CommittedLegacyImport | null {
-  if (!existsSync(targetPath)) return null;
-  const database = new Database(targetPath, { readonly: true, fileMustExist: true, timeout: 0 });
-  try {
+  return withImportTargetSnapshot(targetPath, (database) => {
+    if (!database) return null;
     if (mappings) assertUnmergedImportTargets(database, mappings);
     const table = database.prepare("SELECT count(*) AS count FROM sqlite_master WHERE type='table' AND name='legacy_imports'").get() as { count: number };
     if (!table.count) return null;
     const row = database.prepare('SELECT id,plan_hash,source_fingerprint FROM legacy_imports WHERE source_fingerprint=?').get(sourceFingerprint) as { id: string; plan_hash: string; source_fingerprint: string } | undefined;
     return row ? { id: row.id, planHash: row.plan_hash, sourceFingerprint: row.source_fingerprint } : null;
-  } finally { database.close(); }
+  });
 }
 
 function assertSourceBound(plan: ImportPlan): void {

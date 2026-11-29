@@ -1,4 +1,5 @@
-import { copyFileSync, mkdtempSync, readFileSync, readdirSync, rmSync } from 'node:fs';
+import { createHash } from 'node:crypto';
+import { copyFileSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
@@ -22,8 +23,10 @@ afterEach(() => { for (const root of roots.splice(0)) rmSync(root, { recursive: 
 function fixture(legacyProject: string) {
   const root = mkdtempSync(join(tmpdir(), 'thoth-import-merge-'));
   roots.push(root);
+  const targetDir = join(root, 'current');
+  mkdirSync(targetDir);
   const sourcePath = join(root, 'legacy.sqlite');
-  const targetPath = join(root, 'memory.sqlite');
+  const targetPath = join(targetDir, 'memory.sqlite');
   const legacy = new Database(sourcePath);
   try {
     legacy.exec(`
@@ -42,7 +45,7 @@ function fixture(legacyProject: string) {
     save(service, source, 'Older source decision', older);
     save(service, target, 'Newer target decision', newer);
   });
-  return { root, targetPath, withService, plan: () => planLegacyImport({ sourcePath, targetPath }) };
+  return { targetDir, targetPath, withService, plan: () => planLegacyImport({ sourcePath, targetPath }) };
 }
 
 function save(service: MemoryService, project: typeof target, title: string, capturedAt: string) {
@@ -68,42 +71,75 @@ function counts(path: string) {
   } finally { database.close(); }
 }
 
+function directorySnapshot(directory: string): Record<string, unknown> {
+  return Object.fromEntries(readdirSync(directory, { withFileTypes: true }).map((entry) => {
+    const path = join(directory, entry.name);
+    return [entry.name, entry.isDirectory() ? directorySnapshot(path) : createHash('sha256').update(readFileSync(path)).digest('hex')];
+  }));
+}
+
+function closedTargetSnapshot(targetDir: string) {
+  // Opening SQLite to count rows here would create the very sidecars we check for.
+  const before = directorySnapshot(targetDir);
+  expect(before).not.toHaveProperty('memory.sqlite-wal');
+  expect(before).not.toHaveProperty('memory.sqlite-shm');
+  return before;
+}
+
 describe('legacy import merge boundary', () => {
   it.each([
     ['the merge target', target.key],
     ['the physical merge source', source.key],
     ['a merge binding with no physical project of its own', sourceGitKey],
-  ])('refuses to plan an import targeting %s', (_kind, selector) => {
-    const { plan, withService } = fixture(selector);
+  ])('refuses to plan an import targeting %s without changing files', (_kind, selector) => {
+    const { targetDir, plan, withService } = fixture(selector);
     withService(mergeWithGitBinding);
+    const before = closedTargetSnapshot(targetDir);
+
     expect(plan).toThrow(expect.objectContaining(refusal));
+    expect(directorySnapshot(targetDir)).toEqual(before);
   });
 
   it.each([target.key, source.key, sourceGitKey])('refuses apply without writes when %s becomes a merge target or source after planning', async (selector) => {
-    const { root, targetPath, plan, withService } = fixture(selector);
+    const { targetDir, plan, withService } = fixture(selector);
     const importPlan = plan();
     withService(mergeWithGitBinding);
-    const before = counts(targetPath);
-    const files = readdirSync(root);
-    const bytes = readFileSync(targetPath);
+    const before = closedTargetSnapshot(targetDir);
 
     await expect(applyLegacyImport({ plan: importPlan })).rejects.toMatchObject({
       ...refusal, report: { committed: false, failure: refusal, receipts: { imports: 0, projects: 0, rows: 0 } },
     });
-    expect(counts(targetPath)).toEqual(before);
-    expect(readFileSync(targetPath)).toEqual(bytes);
-    expect(readdirSync(root)).toEqual(files);
+    expect(directorySnapshot(targetDir)).toEqual(before);
   });
 
-  it('refuses replay after a previously imported project merges', async () => {
-    const { targetPath, plan, withService } = fixture(target.key);
+  it('sees a committed merge in the WAL without modifying the live sidecars', async () => {
+    const { targetDir, targetPath, plan } = fixture(target.key);
+    const importPlan = plan();
+    const mainBeforeMerge = directorySnapshot(targetDir)['memory.sqlite'];
+    const service = new MemoryService({ databasePath: targetPath });
+    try {
+      merge(service);
+      const before = directorySnapshot(targetDir);
+      expect(before['memory.sqlite']).toBe(mainBeforeMerge);
+      expect(readFileSync(`${targetPath}-wal`).byteLength).toBeGreaterThan(0);
+      expect(before).toHaveProperty('memory.sqlite-shm');
+
+      expect(plan).toThrow(expect.objectContaining(refusal));
+      expect(directorySnapshot(targetDir)).toEqual(before);
+      await expect(applyLegacyImport({ plan: importPlan })).rejects.toMatchObject(refusal);
+      expect(directorySnapshot(targetDir)).toEqual(before);
+    } finally { service.close(); }
+  });
+
+  it('refuses replay without changing files after a previously imported project merges', async () => {
+    const { targetDir, plan, withService } = fixture(target.key);
     const importPlan = plan();
     expect(await applyLegacyImport({ plan: importPlan })).toMatchObject({ committed: true });
     withService(merge);
-    const before = counts(targetPath);
+    const before = closedTargetSnapshot(targetDir);
 
     await expect(applyLegacyImport({ plan: importPlan })).rejects.toMatchObject(refusal);
-    expect(counts(targetPath)).toEqual(before);
+    expect(directorySnapshot(targetDir)).toEqual(before);
   });
 
   it('imports into an unmerged project without interpreting unrelated merge lineage', async () => {
@@ -124,10 +160,10 @@ describe('legacy import merge boundary', () => {
   });
 
   it('refuses to write to a candidate that already contains a merge of the planned project', () => {
-    const { root, targetPath, plan, withService } = fixture(target.key);
+    const { targetDir, targetPath, plan, withService } = fixture(target.key);
     const importPlan = plan();
     withService(merge);
-    const candidatePath = join(root, 'candidate.sqlite');
+    const candidatePath = join(targetDir, 'candidate.sqlite');
     copyFileSync(targetPath, candidatePath);
     const before = counts(candidatePath);
 
@@ -136,7 +172,7 @@ describe('legacy import merge boundary', () => {
   });
 
   it('refuses publication when a project merges after candidate preparation', async () => {
-    const { root, targetPath, plan, withService } = fixture(target.key);
+    const { targetDir, targetPath, plan, withService } = fixture(target.key);
     const importPlan = plan();
     const artifacts = allocateImportArtifacts(importPlan);
     await createVerifiedTargetBackup(importPlan, artifacts);
@@ -145,10 +181,10 @@ describe('legacy import merge boundary', () => {
     closeCandidateForPublication(artifacts.candidatePath);
     withService(merge);
     const before = counts(targetPath);
-    const files = readdirSync(root);
+    const files = readdirSync(targetDir);
 
     expect(() => publishCandidate(importPlan, artifacts)).toThrow(expect.objectContaining(refusal));
     expect(counts(targetPath)).toEqual(before);
-    expect(readdirSync(root)).toEqual(files);
+    expect(readdirSync(targetDir)).toEqual(files);
   });
 });
