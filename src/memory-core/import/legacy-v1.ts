@@ -5,11 +5,11 @@ export type { LegacyCandidateWriteResult, WriteLegacyImportCandidateOptions } fr
 export { parseImportPlan, parseMappingManifest } from './contracts.js';
 export type { ImportPlan, MappingManifest } from './contracts.js';
 
-import { existsSync } from 'node:fs';
+import { existsSync, rmSync } from 'node:fs';
 
 import Database from 'better-sqlite3';
 
-import { migrateCurrentSchema } from '../sqlite/migrations.js';
+import { migrateCurrentSchema, preV13BackupPath } from '../sqlite/migrations.js';
 import {
   allocateImportArtifacts,
   cleanupCandidate,
@@ -28,8 +28,10 @@ import {
   type ImportFailureCode,
   type ImportPlan,
   type ImportReport,
+  type ProjectMapping,
 } from './contracts.js';
 import { currentBaselineManifest, currentLogicalFingerprint, fileFingerprint, inspectLegacyForApply } from './inspect.js';
+import { MergedImportTargetError, assertUnmergedImportTargets } from './merge-boundary.js';
 import { databaseCounts, verifyCommittedReplay, verifyImportedDatabase, type ImportRowDelta } from './verify.js';
 import { writeLegacyImportCandidate as writeCandidate } from './writer.js';
 
@@ -85,16 +87,22 @@ function invalidPlanReport(planHash: string, startedAt: string, message: string)
 function targetState(plan: ImportPlan): { logical: string; file: ReturnType<typeof fileFingerprint> } | null {
   if (!existsSync(plan.target.path)) return null;
   const database = new Database(plan.target.path, { readonly: true, fileMustExist: true, timeout: 0 });
-  try { database.pragma('query_only = ON'); return { logical: currentLogicalFingerprint(database), file: fileFingerprint(plan.target.path) }; }
-  finally { database.close(); }
+  try {
+    database.pragma('query_only = ON');
+    return database.transaction(() => {
+      assertUnmergedImportTargets(database, plan.projectMappings);
+      return { logical: currentLogicalFingerprint(database), file: fileFingerprint(plan.target.path) };
+    })();
+  } finally { database.close(); }
 }
 
 export interface CommittedLegacyImport { id: string; planHash: string; sourceFingerprint: string }
 
-export function findCommittedLegacyImport(targetPath: string, sourceFingerprint: string): CommittedLegacyImport | null {
+export function findCommittedLegacyImport(targetPath: string, sourceFingerprint: string, mappings?: readonly ProjectMapping[]): CommittedLegacyImport | null {
   if (!existsSync(targetPath)) return null;
   const database = new Database(targetPath, { readonly: true, fileMustExist: true, timeout: 0 });
   try {
+    if (mappings) assertUnmergedImportTargets(database, mappings);
     const table = database.prepare("SELECT count(*) AS count FROM sqlite_master WHERE type='table' AND name='legacy_imports'").get() as { count: number };
     if (!table.count) return null;
     const row = database.prepare('SELECT id,plan_hash,source_fingerprint FROM legacy_imports WHERE source_fingerprint=?').get(sourceFingerprint) as { id: string; plan_hash: string; source_fingerprint: string } | undefined;
@@ -117,6 +125,7 @@ function assertTargetBound(plan: ImportPlan): void {
 }
 
 function failureCode(phase: string, error: unknown): ImportFailureCode {
+  if (error instanceof MergedImportTargetError) return error.code;
   const message = boundedMessage(error).toLocaleLowerCase();
   if (message.includes('locked') || message.includes('busy')) return 'TARGET_LOCKED';
   if (phase === 'source') return 'SOURCE_CHANGED';
@@ -147,7 +156,7 @@ export async function applyLegacyImport(options: ApplyLegacyImportOptions): Prom
   try {
     assertSourceBound(plan);
     phase = 'target';
-    const existing = findCommittedLegacyImport(plan.target.path, plan.source.logicalFingerprint);
+    const existing = findCommittedLegacyImport(plan.target.path, plan.source.logicalFingerprint, plan.projectMappings);
     if (existing) {
       phase = 'replay';
       if (existing.planHash !== plan.planHash) throw new Error('Committed source is bound to a different plan, mapping, or policy');
@@ -228,6 +237,10 @@ export async function applyLegacyImport(options: ApplyLegacyImportOptions): Prom
     }
     const code = failureCode(phase, error);
     if (artifacts) {
+      if (!published && error instanceof MergedImportTargetError) {
+        if (artifacts.backupPath) rmSync(artifacts.backupPath, { force: true });
+        rmSync(preV13BackupPath(artifacts.candidatePath), { force: true });
+      }
       report.artifacts.backupPath = artifacts.backupPath && existsSync(artifacts.backupPath) ? artifacts.backupPath : null;
       report.artifacts.recoveryBundlePath = existsSync(artifacts.recoveryBundlePath) ? artifacts.recoveryBundlePath : null;
       report.artifacts.candidateCleaned = cleanupCandidate(artifacts);

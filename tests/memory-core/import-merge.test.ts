@@ -1,23 +1,25 @@
-import { mkdtempSync, rmSync } from 'node:fs';
+import { copyFileSync, mkdtempSync, readFileSync, readdirSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
 import Database from 'better-sqlite3';
 import { afterEach, describe, expect, it } from 'vitest';
 
-import { applyLegacyImport, planLegacyImport } from '../../src/memory-core/import/legacy-v1.js';
+import { allocateImportArtifacts, cloneBackupToCandidate, closeCandidateForPublication, createVerifiedTargetBackup, publishCandidate } from '../../src/memory-core/import/backup.js';
+import { applyLegacyImport, planLegacyImport, writeLegacyImportCandidate } from '../../src/memory-core/import/legacy-v1.js';
 import { MemoryService } from '../../src/memory-core/service.js';
 
-const source = { key: 'git:merge-source', name: 'Source', aliases: ['path:/legacy-source'] };
+const source = { key: 'path:/legacy-source', name: 'Source' };
 const target = { key: 'git:merge-target', name: 'Target' };
-const unrelated = { key: 'git:unrelated', name: 'Unrelated' };
+const sourceGitKey = 'git:merge-source';
+const refusal = { code: 'PLAN_INVALID', message: 'Legacy import cannot target a merged project; import before merging.' };
 const topic = 'merge-topic';
 const older = '2024-01-01T00:00:00.000Z';
 const newer = '2024-02-01T00:00:00.000Z';
 const roots: string[] = [];
 afterEach(() => { for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true }); });
 
-function fixture(seed: (service: MemoryService, targetPath: string) => void, legacyProject = target.key) {
+function fixture(legacyProject: string) {
   const root = mkdtempSync(join(tmpdir(), 'thoth-import-merge-'));
   roots.push(root);
   const sourcePath = join(root, 'legacy.sqlite');
@@ -32,141 +34,121 @@ function fixture(seed: (service: MemoryService, targetPath: string) => void, leg
     legacy.prepare('INSERT INTO sessions VALUES(?,?,?)').run('legacy-session', legacyProject, older);
     legacy.prepare('INSERT INTO observations VALUES(?,?,?,?,?,?,?,?)').run(1, 'legacy-session', 'decision', 'Imported decision', 'Preserve the imported history.', legacyProject, topic, newer);
   } finally { legacy.close(); }
-  const service = new MemoryService({ databasePath: targetPath });
-  try { seed(service, targetPath); } finally { service.close(); }
-  return {
-    targetPath,
-    plan: () => planLegacyImport({ sourcePath, targetPath }),
+  const withService = <T>(run: (service: MemoryService) => T) => {
+    const service = new MemoryService({ databasePath: targetPath });
+    try { return run(service); } finally { service.close(); }
   };
+  withService((service) => {
+    save(service, source, 'Older source decision', older);
+    save(service, target, 'Newer target decision', newer);
+  });
+  return { root, targetPath, withService, plan: () => planLegacyImport({ sourcePath, targetPath }) };
 }
 
-function save(service: MemoryService, project: typeof target, title: string, capturedAt = older) {
-  return service.save({ project, evidence: { kind: 'explicit_save', content: title, capturedAt }, memory: { kind: 'decision', title, content: title, topicKey: topic } }).memory!;
+function save(service: MemoryService, project: typeof target, title: string, capturedAt: string) {
+  return service.save({ project, evidence: { kind: 'explicit_save', content: title, capturedAt }, memory: { kind: 'decision', title, content: title, topicKey: topic } });
 }
 
 function merge(service: MemoryService) {
   return service.mergeProjects({ from: source.key, into: target.key });
 }
 
-describe('legacy import into merged projects', () => {
-  it('keeps the existing group winner current and imports the colliding revision as history', async () => {
-    const { targetPath, plan } = fixture((service) => {
-      save(service, source, 'Existing source winner');
-      save(service, unrelated, 'Unrelated winner');
-      service.save({ project: target, evidence: { kind: 'explicit_save', content: 'Initialize the target.' } });
-      merge(service);
+function mergeWithGitBinding(service: MemoryService) {
+  merge(service);
+  service.save({ project: { key: sourceGitKey, name: 'Source Git clone', aliases: [source.key] }, evidence: { kind: 'explicit_save', content: 'Dispatch through the merged path.' } });
+}
+
+function counts(path: string) {
+  const database = new Database(path, { readonly: true, fileMustExist: true });
+  try {
+    return Object.fromEntries([
+      'projects', 'project_merges', 'project_key_bindings', 'sessions', 'evidence', 'memories', 'memory_evidence', 'memory_fts',
+      'legacy_imports', 'legacy_project_mappings', 'legacy_import_rows', 'legacy_import_cohorts',
+    ].map((table) => [table, database.prepare(`SELECT count(*) FROM ${table}`).pluck().get()]));
+  } finally { database.close(); }
+}
+
+describe('legacy import merge boundary', () => {
+  it.each([
+    ['the merge target', target.key],
+    ['the physical merge source', source.key],
+    ['a merge binding with no physical project of its own', sourceGitKey],
+  ])('refuses to plan an import targeting %s', (_kind, selector) => {
+    const { plan, withService } = fixture(selector);
+    withService(mergeWithGitBinding);
+    expect(plan).toThrow(expect.objectContaining(refusal));
+  });
+
+  it.each([target.key, source.key, sourceGitKey])('refuses apply without writes when %s becomes a merge target or source after planning', async (selector) => {
+    const { root, targetPath, plan, withService } = fixture(selector);
+    const importPlan = plan();
+    withService(mergeWithGitBinding);
+    const before = counts(targetPath);
+    const files = readdirSync(root);
+    const bytes = readFileSync(targetPath);
+
+    await expect(applyLegacyImport({ plan: importPlan })).rejects.toMatchObject({
+      ...refusal, report: { committed: false, failure: refusal, receipts: { imports: 0, projects: 0, rows: 0 } },
+    });
+    expect(counts(targetPath)).toEqual(before);
+    expect(readFileSync(targetPath)).toEqual(bytes);
+    expect(readdirSync(root)).toEqual(files);
+  });
+
+  it('refuses replay after a previously imported project merges', async () => {
+    const { targetPath, plan, withService } = fixture(target.key);
+    const importPlan = plan();
+    expect(await applyLegacyImport({ plan: importPlan })).toMatchObject({ committed: true });
+    withService(merge);
+    const before = counts(targetPath);
+
+    await expect(applyLegacyImport({ plan: importPlan })).rejects.toMatchObject(refusal);
+    expect(counts(targetPath)).toEqual(before);
+  });
+
+  it('imports into an unmerged project without interpreting unrelated merge lineage', async () => {
+    const unmerged = { key: 'git:unmerged', name: 'Unmerged' };
+    const { plan, withService } = fixture(unmerged.key);
+    withService((service) => {
+      service.save({ project: unmerged, evidence: { kind: 'explicit_save', content: 'Initialize the unmerged project.' } });
+      const merged = merge(service);
+      expect(merged.collisions).toHaveLength(1);
+      service.retract({ id: merged.collisions[0]!.winnerId, evidence: { kind: 'explicit_save', content: 'Retract the merge winner.', capturedAt: merged.mergedAt! } });
     });
     const importPlan = plan();
-    expect(await applyLegacyImport({ plan: importPlan })).toMatchObject({ committed: true, integrity: { temporalLineage: true, baselinePreserved: true } });
-    expect(await applyLegacyImport({ plan: importPlan })).toMatchObject({ committed: true, duplicate: true, integrity: { temporalLineage: true } });
-    const reader = new MemoryService({ databasePath: targetPath, readonly: true });
-    try {
-      expect(reader.recall({ projectKey: target.key, query: topic }).items.map((item) => item.title)).toEqual(['Existing source winner']);
-      expect(reader.recall({ projectKey: target.key, query: topic, history: true }).items).toEqual(expect.arrayContaining([
-        expect.objectContaining({ title: 'Imported decision', status: 'historical' }),
-      ]));
-      expect(reader.recall({ projectKey: unrelated.key, query: topic, history: true }).items.map((item) => item.title)).toEqual(['Unrelated winner']);
-    } finally { reader.close(); }
+
+    expect(await applyLegacyImport({ plan: importPlan })).toMatchObject({
+      committed: true, dispositions: { observation: { imported: 1 } }, integrity: { temporalLineage: true, baselinePreserved: true },
+    });
+    expect(await applyLegacyImport({ plan: importPlan })).toMatchObject({ committed: true, duplicate: true });
   });
 
-  it('rejects a second current winner during committed replay verification', async () => {
-    const { targetPath, plan } = fixture((service) => {
-      save(service, source, 'Existing source winner');
-      service.save({ project: target, evidence: { kind: 'explicit_save', content: 'Initialize the target.' } });
-      merge(service);
-    });
+  it('refuses to write to a candidate that already contains a merge of the planned project', () => {
+    const { root, targetPath, plan, withService } = fixture(target.key);
     const importPlan = plan();
-    const report = await applyLegacyImport({ plan: importPlan });
-    const database = new Database(targetPath);
-    try {
-      database.prepare(`
-        UPDATE memories SET status='current',invalid_at=NULL
-        WHERE id=(SELECT memory_id FROM legacy_import_rows WHERE import_id=? AND source_entity='observation')
-      `).run(report.importId);
-    } finally { database.close(); }
-    await expect(applyLegacyImport({ plan: importPlan })).rejects.toMatchObject({ code: 'PLAN_STALE', message: expect.stringContaining('temporalLineage') });
+    withService(merge);
+    const candidatePath = join(root, 'candidate.sqlite');
+    copyFileSync(targetPath, candidatePath);
+    const before = counts(candidatePath);
+
+    expect(() => writeLegacyImportCandidate({ plan: importPlan, candidatePath, importedAt: newer })).toThrow(expect.objectContaining(refusal));
+    expect(counts(candidatePath)).toEqual(before);
   });
 
-  it('verifies an existing merge-resolved collision without rewriting its history', async () => {
-    const { plan } = fixture((service) => {
-      const loser = save(service, source, 'Older source decision');
-      const winner = save(service, target, 'Newer target decision', newer);
-      expect(merge(service).collisions).toEqual([{ topicKey: topic, winnerId: winner.id, supersededIds: [loser.id] }]);
-    });
-    expect(await applyLegacyImport({ plan: plan() })).toMatchObject({ committed: true, integrity: { temporalLineage: true, baselinePreserved: true } });
-  });
-
-  it('rejects an orphan supersession when the same-topic peer was retracted before a zero-collision merge', async () => {
-    const { plan } = fixture((service, targetPath) => {
-      const loser = save(service, source, 'Source decision');
-      const peer = save(service, target, 'Newer target decision', newer);
-      service.retract({ id: peer.id, evidence: { kind: 'explicit_save', content: 'Retract before merge.', capturedAt: '2024-03-01T00:00:00.000Z' } });
-      const merged = merge(service);
-      expect(merged.collisions).toEqual([]);
-      expect(service.get({ id: loser.id }).record).toMatchObject({ status: 'current', invalidAt: null });
-
-      const database = new Database(targetPath);
-      try {
-        database.prepare("UPDATE memories SET status='superseded',invalid_at=? WHERE id=?").run(merged.mergedAt!, loser.id);
-      } finally { database.close(); }
-    });
-    await expect(applyLegacyImport({ plan: plan() })).rejects.toMatchObject({ code: 'INTEGRITY_FAILED', message: expect.stringContaining('temporalLineage') });
-  });
-
-  it('verifies a merge collision when its winner was retracted after the merge', async () => {
-    const { plan } = fixture((service) => {
-      const loser = save(service, source, 'Older source decision');
-      const winner = save(service, target, 'Newer target decision', newer);
-      const merged = merge(service);
-      expect(merged.collisions).toEqual([{ topicKey: topic, winnerId: winner.id, supersededIds: [loser.id] }]);
-      const capturedAt = new Date(Date.parse(merged.mergedAt!) + 1).toISOString();
-      service.retract({ id: winner.id, evidence: { kind: 'explicit_save', content: 'Retract after merge.', capturedAt } });
-    });
+  it('refuses publication when a project merges after candidate preparation', async () => {
+    const { root, targetPath, plan, withService } = fixture(target.key);
     const importPlan = plan();
-    expect(await applyLegacyImport({ plan: importPlan })).toMatchObject({ committed: true, integrity: { temporalLineage: true, baselinePreserved: true } });
-    expect(await applyLegacyImport({ plan: importPlan })).toMatchObject({ committed: true, duplicate: true, integrity: { temporalLineage: true } });
-  });
+    const artifacts = allocateImportArtifacts(importPlan);
+    await createVerifiedTargetBackup(importPlan, artifacts);
+    cloneBackupToCandidate(artifacts);
+    writeLegacyImportCandidate({ plan: importPlan, candidatePath: artifacts.candidatePath, importedAt: newer });
+    closeCandidateForPublication(artifacts.candidatePath);
+    withService(merge);
+    const before = counts(targetPath);
+    const files = readdirSync(root);
 
-  it('verifies explicit supersession across members after a merge', async () => {
-    const { plan } = fixture((service) => {
-      const winner = save(service, source, 'Existing source winner');
-      service.save({ project: target, evidence: { kind: 'explicit_save', content: 'Initialize the target.' } });
-      const merged = merge(service);
-      const replacement = save(service, target, 'Replacement under target', merged.mergedAt!);
-      expect(replacement.supersedesId).toBe(winner.id);
-    });
-    expect(await applyLegacyImport({ plan: plan() })).toMatchObject({ committed: true, integrity: { temporalLineage: true, baselinePreserved: true } });
-  });
-
-  it.each(['unrelated successor', 'unrelated merge-time winner'])('does not accept a forged supersession with an %s', async (mode) => {
-    const { plan } = fixture((service, targetPath) => {
-      const loser = save(service, source, 'Forged loser');
-      service.save({ project: target, evidence: { kind: 'explicit_save', content: 'Initialize the target.' } });
-      const mergedAt = merge(service).mergedAt!;
-      const peer = save(service, unrelated, 'Unrelated winner', mergedAt);
-      const database = new Database(targetPath);
-      try {
-        database.prepare("UPDATE memories SET status='superseded',invalid_at=? WHERE id=?").run(mergedAt, loser.id);
-        if (mode === 'unrelated successor') database.prepare('UPDATE memories SET supersedes_id=? WHERE id=?').run(loser.id, peer.id);
-      } finally { database.close(); }
-    });
-    await expect(applyLegacyImport({ plan: plan() })).rejects.toMatchObject({ code: 'INTEGRITY_FAILED', message: expect.stringContaining('temporalLineage') });
-  });
-
-  it('writes to the canonical target when the exact legacy selector is a merged source alias', async () => {
-    let targetId: string;
-    const { targetPath, plan } = fixture((service) => {
-      service.save({ project: source, evidence: { kind: 'explicit_save', content: 'Initialize the source.' } });
-      targetId = service.save({ project: target, evidence: { kind: 'explicit_save', content: 'Initialize the target.' } }).projectId;
-      save(service, unrelated, 'Unrelated winner');
-      merge(service);
-    }, source.aliases[0]!);
-    expect(await applyLegacyImport({ plan: plan() })).toMatchObject({ committed: true, integrity: { temporalLineage: true } });
-    const reader = new MemoryService({ databasePath: targetPath, readonly: true });
-    try {
-      const [item] = reader.recall({ projectKey: target.key, query: topic }).items;
-      expect(item).toMatchObject({ title: 'Imported decision', status: 'current' });
-      expect(reader.get({ id: item!.id }).record).toMatchObject({ projectId: targetId! });
-    } finally { reader.close(); }
+    expect(() => publishCandidate(importPlan, artifacts)).toThrow(expect.objectContaining(refusal));
+    expect(counts(targetPath)).toEqual(before);
+    expect(readdirSync(root)).toEqual(files);
   });
 });

@@ -4,7 +4,7 @@ import Database from 'better-sqlite3';
 
 import type { MemoryKind, MemoryOutcome, MemoryStatus } from '../contracts.js';
 import { sanitizeLegacyImportContent } from '../privacy.js';
-import { hashContent, projectReadScope, stableUuid } from '../sqlite/ledger.js';
+import { hashContent, stableUuid } from '../sqlite/ledger.js';
 import { SQLITE_SCHEMA_REVISION } from '../sqlite/migrations.js';
 import {
   type EntityDispositionCounts,
@@ -20,6 +20,7 @@ import {
   parseImportPlan,
 } from './contracts.js';
 import { currentBaselineManifest, currentLogicalFingerprint, inspectLegacyForApply } from './inspect.js';
+import { assertUnmergedImportTargets } from './merge-boundary.js';
 
 const ENTITIES: LegacyEntity[] = ['session', 'prompt', 'session_summary', 'observation_version', 'observation'];
 
@@ -95,13 +96,16 @@ export function writeLegacyImportCandidate(options: WriteLegacyImportCandidateOp
   const database = new Database(candidatePath, { fileMustExist: true });
   try {
     database.pragma('foreign_keys = ON');
-    const revision = Number((database.prepare('SELECT max(version) AS value FROM schema_migrations').get() as { value: number | null }).value);
-    if (revision !== SQLITE_SCHEMA_REVISION) throw new Error('Import candidate schema revision is unsupported');
-    const candidateMatchesBase = plan.target.absent
-      ? Object.values(currentBaselineManifest(database)).every((rows) => rows.length === 0)
-      : currentLogicalFingerprint(database) === plan.target.logicalFingerprint;
-    if (!candidateMatchesBase) throw new Error('Import candidate does not match the target base');
-    return database.transaction(() => writeCandidateTransaction(database, plan, inspected.dataset, options.importedAt))();
+    return database.transaction(() => {
+      const revision = Number((database.prepare('SELECT max(version) AS value FROM schema_migrations').get() as { value: number | null }).value);
+      if (revision !== SQLITE_SCHEMA_REVISION) throw new Error('Import candidate schema revision is unsupported');
+      assertUnmergedImportTargets(database, plan.projectMappings);
+      const candidateMatchesBase = plan.target.absent
+        ? Object.values(currentBaselineManifest(database)).every((rows) => rows.length === 0)
+        : currentLogicalFingerprint(database) === plan.target.logicalFingerprint;
+      if (!candidateMatchesBase) throw new Error('Import candidate does not match the target base');
+      return writeCandidateTransaction(database, plan, inspected.dataset, options.importedAt);
+    }).immediate();
   } finally {
     database.close();
   }
@@ -120,15 +124,7 @@ function writeCandidateTransaction(
   const mappings = new Map(plan.projectMappings.map((mapping) => [mapping.sourceProject, mapping]));
   const sessionMappings = new Map<string, ProjectMapping | null>();
   const sessionIds = new Map<string, string>();
-  const targetCurrentTopics = new Map<string, Set<string>>();
-  for (const { resolvedProjectId: id, disposition } of plan.projectMappings) {
-    if (!id || disposition !== 'mapped' || targetCurrentTopics.has(id)) continue;
-    const scope = projectReadScope(database, id);
-    const topics = database.prepare(`
-      SELECT topic_key FROM memories WHERE ${scope.where('project_id')} AND status='current' AND topic_key IS NOT NULL
-    `).pluck().all(scope.parameter) as string[];
-    targetCurrentTopics.set(id, new Set(topics));
-  }
+  const targetCurrentTopics = new Set((database.prepare("SELECT project_id,topic_key FROM memories WHERE status='current' AND topic_key IS NOT NULL").all() as Array<{ project_id: string; topic_key: string }>).map((row) => `${row.project_id}\u0000${row.topic_key}`));
 
   for (const mapping of plan.projectMappings) {
     if (mapping.disposition !== 'isolated') continue;
@@ -323,9 +319,7 @@ function writeCandidateTransaction(
       || left.candidate.sourceKey.localeCompare(right.candidate.sourceKey)
       || left.candidate.entity.localeCompare(right.candidate.entity));
     const first = values[0]!;
-    // Existing winners remain authoritative; the imported chain is retained as history.
-    const { projectId, topicKey } = first.candidate;
-    const collides = topicKey !== null && targetCurrentTopics.get(projectId)?.has(topicKey);
+    const collides = first.candidate.topicKey !== null && targetCurrentTopics.has(`${first.candidate.projectId}\u0000${first.candidate.topicKey}`);
     let predecessorId: string | null = null;
     for (let index = 0; index < values.length; index++) {
       const value = values[index]!;
