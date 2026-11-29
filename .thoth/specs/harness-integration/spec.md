@@ -279,3 +279,13 @@ Shared thoth-mem skills and the Pi guideline MUST keep current-project recall as
 - **GIVEN** the packaged skills
 - **WHEN** their recall guidance is inspected
 - **THEN** every copy states the default, the named and all scopes with their triggers, and the reference-only caution identically
+
+### Requirement: Native Hosts MUST Pin the Workspace Project for Saves
+
+Pi and OpenCode MUST launch their MCP child with the locally resolved workspace project key in `THOTH_MEM_WORKSPACE_PROJECT_KEY`, remove it with a bounded diagnostic when local identity cannot be resolved, keep the pin equal to the key their lifecycle dispatches (OpenCode: re-resolve before each forwarded call and replace the child when it changes; Pi: bind it to the session run and change it only at the next session_start), surface `project_not_found`/`project_mismatch` as bounded non-retryable tool errors, and expose `project_intent` on forwarded `mem_save`; shared skills MUST direct agents to save into the verified current project and to use `project_intent` only for an explicit user request or a deliberately new project.
+
+#### Scenario: Native Hosts MUST Pin the Workspace Project for Saves
+
+- **GIVEN** a Pi session in a Git workspace with registered project A and another registered project B
+- **WHEN** the agent saves to A and then to B without `project_intent`
+- **THEN** the save to A succeeds and the save to B fails with `project_mismatch`
