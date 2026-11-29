@@ -19,6 +19,7 @@ Preceding question (verbatim): "De que se trataba la proteccion al guardar entre
 - Plan review round 2 (Oracle, REJECT, valid verdict): matrix and native error findings resolved. Remaining: per-call rotation contradicts Pi, whose lifecycle binds `state.project` at session_start for the whole run; rotating Pi's pin after a `git init` would reject saves to the verified run project, and redirecting its lifecycle could leave the original session unfinalized. Repaired: host-specific pin lifetimes — OpenCode keeps per-call re-resolution and child replacement (its lifecycle resolves at each dispatch); Pi pins the project verified at session_start for the whole run, replaces the child only at a new run's session_start when the pin changes, and reports in-run directory drift with a bounded diagnostic without changing the pin or lifecycle.
 - Plan review round 3 (Oracle, OKAY, valid verdict): Pi/OpenCode pin lifetimes resolved; no regressions.
 - S-1 done: optional `policy?: ProjectAdmissionPolicy` ({intent?, workspaceProjectKey?}) on save/submitObservation/reviewObservation/promoteObservation; `ProjectAdmissionError` with `code` project_not_found|project_mismatch (fixed messages, no key echo); 56 new tests; memory-core 552 passed.
+- S-2 done: `project_intent` closed enum; `THOTH_MEM_WORKSPACE_PROJECT_KEY` read once at startup, invalid value fails before storage opens; admission errors mapped to bounded non-retryable envelope; budgets MCP 11,726 -> 11,920 (+194), Pi direct 6,653 -> 6,716 (+63), OpenCode native 9,077 -> 9,271 (+194); tools/integration 404 passed, 1 skipped.
 
 ## Specs
 
@@ -81,7 +82,7 @@ Approach: add a read-only admission check to the service save operations (policy
   - Return milestone: memory-core tests green
   - Stop / reassessment: a branch cannot evaluate the policy before its first write without restructuring shared transaction helpers
   - Commit: d902210
-- [ ] S-2: MCP `project_intent`, env workspace pin, bounded rejections and re-pinned budgets
+- [x] S-2: MCP `project_intent`, env workspace pin, bounded rejections and re-pinned budgets
   - Outcome: `mem_save` handler always applies the policy; server reads and validates `THOTH_MEM_WORKSPACE_PROJECT_KEY`; tests updated
   - Known entrypoints: src/tools/index.ts (save branches ~143-155, ~389-419, ~485-499; error envelope ~254-255), src/server.ts (~16-50), tests/tools/mcp.test.ts, tests/tools/connection-session.test.ts, tests/tools/published-schema.test.ts, tests/tools/tool-budget.test.ts, tests/integration.test.ts, tests/integration/mcp-stdin-eof.test.ts, tests/integration/pi-tool-budget.test.ts, docs/agent/testing.md
   - SKILLS: tdd C:\Users\EremesNG\.pi\agent\skills\tdd\SKILL.md; simplify C:\Users\EremesNG\.pi\agent\skills\simplify\SKILL.md
@@ -94,7 +95,7 @@ Approach: add a read-only admission check to the service save operations (policy
   - Focused check and PASS evidence: `pnpm vitest run tests/tools tests/integration tests/integration.test.ts --exclude tests/integration/public-marketplace-smoke.test.ts --maxWorkers 3 --testTimeout 40000` passes with new pins
   - Return milestone: tool and integration tests green
   - Stop / reassessment: budget growth exceeds about 300 chars on any host, or the SDK pre-validation path cannot carry the new error codes
-  - Commit: PENDING
+  - Commit: 6d4c71c
 - [ ] S-3: Pi and OpenCode pin the workspace project on child launch
   - Outcome: both hosts set the env from local identity and expose `project_intent`
   - Known entrypoints: src/integration/mcp-child-client.ts (options env), src/integration/pi/mcp-client.ts, src/integration/pi/index.ts (~123-195), src/integration/pi/lifecycle.ts (~46-49), src/integration/pi/tool-surface.ts, src/integration/opencode/plugin.ts, src/integration/opencode/tools.ts, src/integration/opencode/lifecycle.ts, src/integration/project-identity.ts (resolveLocalProjectIdentity), tests/integration/pi-native-plugin.test.ts, tests/integration/opencode-native-plugin.test.ts, tests/integration/mcp-child-client.test.ts
