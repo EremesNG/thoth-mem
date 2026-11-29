@@ -213,30 +213,75 @@ Verdict: `PASS`; Reviewed record SHA-256: 64 lowercase hex characters hashing
 exact UTF-8 bytes before the case-sensitive `## Authorization` heading. Use
 exactly one SHA field line; put notes on separate lines below the fields.
 
-**Reviewer**: PENDING
-**Independent from implementer**: PENDING
-**Verdict**: PENDING
-**Reviewed record SHA-256**: PENDING
+**Reviewer**: oracle
+**Independent from implementer**: Yes
+**Verdict**: PASS
+**Reviewed record SHA-256**: bc268380d7cb0befa31d21b25a8f5d23764c3083c5b92dcb82b3ff3ebf802094
 
 **Oracle envelope**:
 
 ```thoth-result
-PENDING
+{
+  "schemaVersion": 1,
+  "role": "oracle",
+  "status": "complete",
+  "conclusion": "PASS. The round-4 counterexample is resolved: fresh planning and stale-plan apply refused merged targets without creating sidecars or changing any target-directory file. No blocking regression was found in the repair diff.",
+  "evidence": [
+    {
+      "id": "E1",
+      "kind": "record-binding",
+      "locator": "clone-identity-recovery at 7da5376d06e7e7389483315231373a9baa2feb38",
+      "claim": "The worktree was clean. SHA-256 of the 33,856 bytes before ## Authorization matched the assigned digest.",
+      "basis": "observed",
+      "uncertainty": ""
+    },
+    {
+      "id": "E2",
+      "kind": "independent-counterexample-rerun",
+      "locator": "Closed WAL target; merge source, merge target, bound Git key, and bound clone's path alias",
+      "claim": "Each selector was tested with both fresh planning and stale-plan apply. All eight calls returned PLAN_INVALID. Target filenames and every file's SHA-256 matched the pre-call snapshot; no WAL or SHM appeared.",
+      "basis": "observed",
+      "uncertainty": "The legacy source was outside the target directory; source-side WAL behavior was not assessed."
+    },
+    {
+      "id": "E3",
+      "kind": "focused-tests",
+      "locator": "tests/memory-core/import-merge.test.ts; tests/memory-core/importer.test.ts; tests/cli/import-legacy.test.ts",
+      "claim": "All 74 tests passed, including a committed merge visible only in the WAL, replay refusal, publication recheck, and successful unmerged imports.",
+      "basis": "observed",
+      "uncertainty": "The full suite was not independently rerun."
+    }
+  ],
+  "verification": [
+    {"check":"Record binding","method":"Hash exact record prefix","outcome":"pass","evidenceIds":["E1"],"reason":"Digest matched."},
+    {"check":"Amended S-6 zero-write refusal","method":"Compare target-directory names and hashes without opening SQLite before measurement","outcome":"pass","evidenceIds":["E2"],"reason":"All eight refusals left the closed target byte-identical."},
+    {"check":"Snapshot repair regressions","method":"Inspect repair diff and run three focused importer suites","outcome":"pass","evidenceIds":["E3"],"reason":"The snapshot saw WAL-resident merge state without changing live sidecars; admitted imports retained their publication checks."}
+  ],
+  "risks": [],
+  "openQuestions": [],
+  "nextAction": "Root → validate gate result and complete archive checks.",
+  "review": {
+    "kind": "final-verification",
+    "verdict": "PASS",
+    "reviewedRecord": ".thoth/changes/clone-identity-recovery.md",
+    "reviewedRecordSha256": "bc268380d7cb0befa31d21b25a8f5d23764c3083c5b92dcb82b3ff3ebf802094"
+  }
+}
 ```
 
 After PASS, root pastes the Oracle's unchanged final-verification envelope here.
 
-- S-1: PENDING | check | evidence
-- S-2: PENDING | check | evidence
-- S-3: PENDING | check | evidence
-- S-4: PENDING | check | evidence
-- S-5: PENDING | check | evidence
-- S-6: PENDING | check | evidence
-- S-7: PENDING | check | evidence
+- S-1: PASS | pnpm vitest run tests/integration/project-identity.test.ts | 32/32 incl. SSH/HTTPS/scp equivalence, fork owner, no-remote, shallow/multi-root (eb2682f)
+- S-2: PASS | pnpm vitest run tests/memory-core/schema-migration.test.ts | 74/74; 100k evidence/20k memories upgrade incl. backup 400.8 ms < 5 s (9454805)
+- S-3: PASS | tests/memory-core/project-identity + project-group + recovery | adoption, concurrent clone, group isolation, dispatch-key echo; cold lookup 7-16 ms < 50 ms (36c1f74, e10fcac, b0ca8cb)
+- S-4: PASS | tests/memory-core/project-identity + project-candidates | fork/ambiguous/disjoint/data-holding refused, read-only candidates (7b6bf57)
+- S-5: PASS | pnpm vitest run tests/integration tests/tools | Pi/OpenCode/lifecycle CLI first-start recovery, generic/name-spoof refusal, timeout cases (14dd8a7); packed smoke passed separately
+- S-6: PASS | tests/memory-core/project-merge + import-merge + cli | dry-run unchanged, backup, collisions, group writes/replay, summary materialization, merged-target import refusal zero-write (561bf46, f1490ff, e4f2897, 39317af)
+- S-7: PASS | pnpm run build; suite excl. packed smoke 1,153 passed / 2 skipped | README and docs/agent updated (c4b441f, d2bf311)
 - Source: .thoth/specs/store/spec.md | sha256:771c5490592717a56d0b4b38756586e1d6cbd6064410dd3edaaf12f00b4b1f37
 - Source: .thoth/specs/cli/spec.md | sha256:54377715a83c440190c0dd102e4c01972fd6945956e6923ae904060b8e027893
 - Source: .thoth/specs/harness-integration/spec.md | sha256:babfeb30a713cc23938170c9aa38c3a80e5bf123ae284286d8cc725f36123785
 
 Set Archive to `READY` after recording the final PASS and evidence for every S-n.
 
-**Archive**: PENDING
+**Archive**: READY
