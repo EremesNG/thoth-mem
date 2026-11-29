@@ -17,6 +17,7 @@ Preceding question (verbatim): "De que se trataba la proteccion al guardar entre
 - User decisions: (1) unregistered `project_key` on `mem_save` is rejected with zero side effects unless an explicit create opt-in is given; (2) where the host reliably knows its workspace, a save to a different canonical project is rejected unless an explicit foreign opt-in is given; merged/bound clones count as the same project; generic MCP cannot verify and this is documented; (3) Codex and Claude Code are included only if their server directory is verified to be the workspace — evidence shows it is not (Codex) or may drift (Claude Code), and the user chose to treat Claude Code like generic MCP in this change. Only Pi and OpenCode pin a workspace.
 - Plan review round 1 (Oracle, REJECT, valid verdict): all four save branches can run admission before their first write and rejection can be zero-row. Blockers: (1) the intent rules disagreed (the delta let `create` authorize an existing foreign project; Decisions exempted an unregistered pinned key, which would let an implicit first save on a fresh clone create evidence that later blocks fingerprint binding); (2) the production child client throws on MCP `isError` and OpenCode rewrites it as a retryable `tool_request_failed`, hiding the admission codes; (3) a static launch pin goes stale in the same directory (e.g., `git init` turns a path key into a Git key; an initially unresolved identity leaves the guard off after it resolves). Repaired: one existence × pin × intent matrix with no pinned-unregistered exception (unknown keys always need `create`; registered foreign needs `foreign`); S-3 surfaces the two admission errors as bounded non-retryable results on both hosts, verified through the production child client; hosts re-resolve local identity before each forwarded call and replace the child when the pin changes (including absent ↔ resolved), clearing any inherited pin.
 - Plan review round 2 (Oracle, REJECT, valid verdict): matrix and native error findings resolved. Remaining: per-call rotation contradicts Pi, whose lifecycle binds `state.project` at session_start for the whole run; rotating Pi's pin after a `git init` would reject saves to the verified run project, and redirecting its lifecycle could leave the original session unfinalized. Repaired: host-specific pin lifetimes — OpenCode keeps per-call re-resolution and child replacement (its lifecycle resolves at each dispatch); Pi pins the project verified at session_start for the whole run, replaces the child only at a new run's session_start when the pin changes, and reports in-run directory drift with a bounded diagnostic without changing the pin or lifecycle.
+- Plan review round 3 (Oracle, OKAY, valid verdict): Pi/OpenCode pin lifetimes resolved; no regressions.
 
 ## Specs
 
@@ -128,9 +129,9 @@ Accepted values: Plan review: `OKAY | SKIPPED`; Plan review selection:
 `EXPLICIT_REVIEW | EXPLICIT_SKIP | DEFAULT_REVIEW_AFTER_3`; Implementation:
 `AUTHORIZED`. Put notes on separate lines below the fields, never on field lines.
 
-**Plan review**: PENDING
-**Plan review selection**: PENDING
-**Implementation**: PENDING
+**Plan review**: OKAY
+**Plan review selection**: EXPLICIT_REVIEW
+**Implementation**: AUTHORIZED
 
 ## Verification
 
