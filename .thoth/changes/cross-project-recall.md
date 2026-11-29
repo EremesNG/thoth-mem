@@ -153,27 +153,72 @@ Verdict: `PASS`; Reviewed record SHA-256: 64 lowercase hex characters hashing
 exact UTF-8 bytes before the case-sensitive `## Authorization` heading. Use
 exactly one SHA field line; put notes on separate lines below the fields.
 
-**Reviewer**: PENDING
-**Independent from implementer**: PENDING
-**Verdict**: PENDING
-**Reviewed record SHA-256**: PENDING
+**Reviewer**: oracle
+**Independent from implementer**: Yes
+**Verdict**: PASS
+**Reviewed record SHA-256**: dad22e786a033243a0dffce3d12e64686859c9033aefec2bc4971f5fffcad139
 
 **Oracle envelope**:
 
 ```thoth-result
-PENDING
+{
+  "schemaVersion": 1,
+  "role": "oracle",
+  "status": "complete",
+  "conclusion": "PASS. F1 is resolved: adding a third current match no longer displaces a foreign result that fits its reserved quota. No regression was found in unscoped serialization, ordering, or budget accounting.",
+  "evidence": [
+    {
+      "id": "E1",
+      "kind": "record-binding",
+      "locator": ".thoth/changes/cross-project-recall.md at 864d212",
+      "claim": "Independently hashed the 21,207 bytes before ## Authorization. The digest matched, the verify-stage validator passed, and the worktree was clean.",
+      "basis": "observed",
+      "uncertainty": ""
+    },
+    {
+      "id": "E2",
+      "kind": "controlled-counterexample",
+      "locator": "MemoryService.recall and createToolHandlers().mem_recall; limit 4, budget 128",
+      "claim": "Before and after adding the third current hit, both interfaces returned C:5, C:5, F:63, F:54. The MCP sources matched the service IDs in order. Returned characters totaled 127; truncation and compression measurements matched that total.",
+      "basis": "observed",
+      "uncertainty": ""
+    },
+    {
+      "id": "E3",
+      "kind": "diff-and-tests",
+      "locator": "git diff b13e5e7..864d212 -- src tests; tests/{memory-core,tools}/scoped-recall.test.ts",
+      "claim": "The only production change is in the two-pool delivery branch: both pools can spend spare characters within their reserved quotas before either borrows item slots. All 21 focused tests passed, including mirrored contention, lending in both directions, and unscoped byte parity.",
+      "basis": "observed",
+      "uncertainty": "The full suite was not rerun for this repair-only retry."
+    }
+  ],
+  "verification": [
+    {"check":"Record binding","method":"SHA-256 of exact prefix bytes and verify-stage validation","outcome":"pass","evidenceIds":["E1"],"reason":"Digest matched the assignment."},
+    {"check":"F1 / R-1 reserved-slot backfill","method":"Reran the original E2 comparison through service and MCP","outcome":"pass","evidenceIds":["E2"],"reason":"Both foreign slots remained filled without exceeding the character budget."},
+    {"check":"Repair-diff regressions","method":"Inspected the production diff and ran both focused test files","outcome":"pass","evidenceIds":["E2","E3"],"reason":"Ordering, slot lending, delivered measurements, and unscoped parity held."}
+  ],
+  "risks": [],
+  "openQuestions": [],
+  "nextAction": "Root → archive-stage validation",
+  "review": {
+    "kind": "final-verification",
+    "verdict": "PASS",
+    "reviewedRecord": ".thoth/changes/cross-project-recall.md",
+    "reviewedRecordSha256": "dad22e786a033243a0dffce3d12e64686859c9033aefec2bc4971f5fffcad139"
+  }
+}
 ```
 
 After PASS, root pastes the Oracle's unchanged final-verification envelope here.
 
-- S-1: PENDING | check | evidence
-- S-2: PENDING | check | evidence
-- S-3: PENDING | check | evidence
-- S-4: PENDING | check | evidence
+- S-1: PASS | pnpm vitest run tests/memory-core (incl. scoped-recall, scoped-recall-latency) | independent pools, quotas with reserved-slot second pass, labels, unscoped snapshot parity; all-scope p95 21.68 ms < 250 ms (b94ed4f, 8d8ca2d)
+- S-2: PASS | pnpm vitest run tests/tools tests/integration | closed scope schema, exact-label envelope sizing, correlation bound, no telemetry on rejection; budgets MCP 11,726 / Pi 6,653 / OpenCode 9,077 (735e9fa)
+- S-3: PASS | packaging + Pi budget tests; pnpm run integration:verify | five identical SKILL.md copies matching distribution lock; Pi guideline 536 chars (81cded6)
+- S-4: PASS | pnpm run build; suite excl. packed smoke 1,176 passed / 2 skipped; packed smoke 20/20 with --maxWorkers 1 | README and persistence-retrieval docs (bd377d6)
 - Source: .thoth/specs/tools/spec.md | sha256:4a696eeeef6f8c255890cd6d9b259ac567bf6899569ce19af34ad79f5655f980
 - Source: .thoth/specs/harness-integration/spec.md | sha256:e785e13194b189dd503d430c916c48c84beeb6c2b983b4e095b784252927b70c
 - Source: .thoth/specs/retrieval/spec.md | sha256:37d95a2a3460bb505a97806501069891a3c30c8919527aa10347cda4bf5fc595
 
 Set Archive to `READY` after recording the final PASS and evidence for every S-n.
 
-**Archive**: PENDING
+**Archive**: READY
