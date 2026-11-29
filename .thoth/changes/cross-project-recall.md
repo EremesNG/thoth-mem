@@ -19,6 +19,9 @@ Follow-up (verbatim): "La busqueda global es justamente de forma explicita, pero
 - Change 1 (clone-identity-recovery) archived and merged locally (e363f02); this is change 2.
 - Exploration (master e363f02): mem_recall requires `project_key`, resolves it to one logical group (bindings/aliases/merges via projectReadScope), and applies the same `m.project_id` group predicate to exact/topic lookup, stable FTS, imported-cohort enumeration and alternate BM25 branches (src/memory-core/service.ts ~854-993; src/memory-core/sqlite/ledger.ts ~54-62, 134, 214-218). `memory_fts.project_id` is UNINDEXED. RecallItem has no project attribution (src/memory-core/contracts.ts ~380-397). Budget spends snippet length only; the MCP envelope limiter caps serialized output. `mem_project list` returns raw rows (key, name, aliases, shadowed) suitable for name → key discovery but names are not unique. MCP declaration budget: 11,460 of an 11,461-char cap (tests/tools/tool-budget.test.ts); Pi direct pinned at 6,434; OpenCode native pinned at 8,811. Five identical thoth-mem SKILL.md copies (plugin/ and integrations/*) hold recall guidance; Pi has a 416-char always-on guideline (src/integration/pi/tool-surface.ts). The server cannot distinguish a first save to a new current project from a mistyped foreign key, so save hardening needs caller-project attribution.
 - User decisions: named search = current + named projects; attribution = canonical project key and name, only on cross-project calls; broad search = current project first but capped at half the limit; raise the declaration budget minimally and re-pin it; cross-project save hardening deferred to a separate change.
+- Plan review round 1 (Oracle, REJECT, valid verdict): (1) the half-cap quota was undefined against the shared lexical cap of five and the snippet character budget - dominant current hits could consume all stable slots or the first snippet the whole budget; the tools delta omitted ceil/backfill; a retrieval delta was needed for per-pool exact/cohort precedence; (2) the generic MCP envelope limiter can clip opaque project keys, so attribution passthrough is unsafe; (3) `benchmark:fixture` runs stale dist and overwrites a tracked report, and the p95 gate lacked a pinned non-exact workload. Repaired: independent current/foreign pools with their own lexical caps, item quota and character-budget split with backfill and an explicit no-fit outcome; scoped envelope sizing before the generic limiter with whole-item drops and no label clipping; build-first benchmark with deterministic-field comparison and report restore; pinned broad FTS workload with warmups and samples.
+- Plan review round 2 (Oracle, REJECT, valid verdict): ranking, retrieval delta and timing workload resolved. Remaining: (1) a schema-valid correlation_id can exceed the envelope cap by itself, so whole-item drops cannot guarantee mandatory metadata fits and a clipped ID breaks the mem_get telemetry round-trip; (2) the benchmark runner overwrites the tracked fixture report outside S-1 ownership and the restore step could discard unstaged work. Repaired: scoped calls bound correlation_id and fail with a bounded error before recording telemetry when mandatory metadata cannot fit; the benchmark runner gains an explicit output-path option owned by S-1 and the check writes only to a temp path.
+- Plan review round 3 (Oracle, OKAY, valid verdict): both round-2 blockers resolved; no blocking risks.
 
 ## Specs
 
@@ -35,8 +38,8 @@ An agent can explicitly recall memories from named other projects or from all pr
 
 ### Acceptance
 
-- S-1: `MemoryService.recall` accepts an optional scope: omitted (current group only, byte-identical results to today), `{ projects: string[] }` (1 to 10 keys; current group plus each named key's canonical group, deduplicated; unknown named keys skipped with a `project_not_found:<key>` warning) or `'all'` (every canonical project). Exact ID/topic, FTS and cohort lanes apply the expanded scope. When the scope adds foreign groups, current-group items fill at most ceil(limit/2) positions first, foreign items fill the rest by existing rank order, and unused positions on either side are filled by the other; each item of a scoped call carries `project: { key, name }` of its canonical project; unscoped calls carry no project field. Unrelated projects never appear in unscoped results. `scope: 'all'` recall on a file-backed fixture of 20,000 memories across 50 projects completes in under 250 ms (p95 over repeated runs).
-- S-2: The `mem_recall` MCP tool exposes the optional `scope` input (closed schema, validated bounds) and returns the attribution field; MCP, Pi direct and OpenCode native declaration budgets are raised only by the measured growth and re-pinned; the six tool names are unchanged.
+- S-1: `MemoryService.recall` accepts an optional scope: omitted (current group only, byte-identical results to today), `{ projects: string[] }` (1 to 10 keys; current group plus each named key's canonical group, deduplicated; unknown named keys skipped with a `project_not_found:<key>` warning) or `'all'` (every canonical project). When the scope adds foreign groups, recall runs the existing lane pipeline (exact ID/topic, then stable FTS strict/relaxed with its lexical cap, then imported cohorts, with unchanged precedence) independently for a current pool (current group) and a foreign pool (union of foreign groups), each with its own lexical cap. Item quota: the current pool may deliver at most ceil(limit/2) items and the foreign pool the remaining floor(limit/2); unused quota on either side backfills the other. Character budget: each pool gets half of the snippet budget (current rounded up); characters left unused after a pool stops backfill the other; the existing per-snippet caps and the under-32-character stop rule apply per pool. Delivered order is current items then foreign items. If neither pool can deliver any item, the result is empty with a `budget_exhausted` warning. Each item of a scoped call carries `project: { key, name }` of its canonical project; unscoped calls run the single existing pool and serialize identically to the baseline on the same seeded rows with a fixed correlation ID. Unrelated projects never appear in unscoped results. Performance: on a file-backed fixture of 20,000 memories across 50 projects where a common non-exact query token occurs in at least 10% of memories spread across all projects, `scope: 'all'` recall has p95 under 250 ms over 30 measured runs after 5 warmups.
+- S-2: The `mem_recall` MCP tool exposes the optional `scope` input (closed schema, validated bounds) and returns the attribution field; for scoped calls the handler sizes the envelope before the generic limiter, dropping whole trailing items (with matching `sources` and delivered-character measurements) so project keys and names are never clipped, and returns zero items with an `envelope_no_fit` warning if no item fits with its exact label; scoped calls reject a `correlation_id` longer than 256 code points with a bounded `correlation_id_too_long` error, and fail with a bounded `envelope_no_fit` error when mandatory metadata (correlation, warnings, budget, telemetry) cannot fit even with zero items, in both cases before any telemetry is recorded; unscoped output and unscoped correlation handling are unchanged; correlation from a scoped call remains usable with `mem_get`; MCP, Pi direct and OpenCode native declaration budgets are raised only by the measured growth and re-pinned; the six tool names are unchanged.
 - S-3: All five thoth-mem SKILL.md copies (plugin/ and integrations/claude-code, codex, opencode, pi) and the Pi always-on guideline say: default recall is the current project; use `scope.projects` when the user names another project (find its key with `mem_project list`, ask when names are ambiguous); use `scope: 'all'` when a problem looks generic (library, tooling, configuration) and current-project recall found nothing useful; treat cross-project results as reference, not as truth about the current code; copies remain identical.
 - S-4: Agent docs (docs/agent/persistence-retrieval.md) and README describe scoped recall; canonical spec deltas are applied at archive.
 
@@ -44,7 +47,8 @@ An agent can explicitly recall memories from named other projects or from all pr
 
 - `project_key` remains the caller's current project and stays required; `scope` only widens eligibility.
 - Attribution uses the canonical project (after merges) key and display name; physical owner IDs are not exposed.
-- Ordering is applied before candidate caps and budget truncation so current-first and the foreign half survive truncation.
+- Ordering uses two independent pools (current, foreign), each with the existing lane pipeline and its own lexical cap, so dominant current hits cannot consume foreign capacity; item quota and snippet character budget are split current-first (ceil) with backfill.
+- Scoped MCP envelopes are sized before the generic limiter; labels are never clipped (whole items are dropped instead).
 - Exact topic-key matches in a scoped call span the scope but keep current-group precedence.
 - `mem_context` and recovery stay single-project.
 - No opt-out: the ledger is local and single-user; `scope: 'all'` covers every stored canonical project.
@@ -52,14 +56,16 @@ An agent can explicitly recall memories from named other projects or from all pr
 
 ## Risks
 
-- R-1: Scoped recall regresses default single-project behavior or mislabels/misorders results, leaking unrelated projects into unscoped recall or crowding out foreign results (S-1, S-2).
+- R-1: Scoped recall regresses default single-project behavior or mislabels/misorders results, leaking unrelated projects into unscoped recall, crowding out foreign results, or delivering clipped/noncanonical labels or inconsistent sources/measurements in the final MCP envelope (S-1, S-2).
 - R-2: `scope: 'all'` FTS queries over the shared UNINDEXED-project FTS table are too slow on large ledgers (S-1).
 - R-3: Raised declaration budgets or schema changes break host contracts or pinned budgets for MCP, Pi and OpenCode (S-2).
 
 ## Deltas
 
-- `ADDED tools` **mem_recall MUST Support Explicit Cross-Project Scope** — `mem_recall` MUST default to the caller's current project group and MAY accept an explicit `scope` of named project keys (current plus named canonical groups) or `all`; scoped results MUST rank current-group items first within at most half of the limit, label every item with its canonical project key and name, skip unknown named keys with a warning, and leave unscoped results unchanged.
+- `ADDED tools` **mem_recall MUST Support Explicit Cross-Project Scope** — `mem_recall` MUST default to the caller's current project group and MAY accept an explicit `scope` of named project keys (current plus named canonical groups) or `all`; scoped results MUST deliver current-group items first within at most ceil(limit/2) items and half of the snippet budget, backfill unused quota with the other side, label every item with its canonical project key and name, skip unknown named keys with a warning, and leave unscoped results unchanged.
   - GIVEN memories in the current project and in an unrelated project; WHEN `mem_recall` runs without scope and then with `scope: "all"`; THEN the unscoped result contains only current-project items without project labels and the scoped result contains labeled items from both projects with current items first.
+- `ADDED retrieval` **Scoped Recall MUST Rank Current and Foreign Pools Independently** — A scoped recall MUST run the existing exact, stable lexical and imported-cohort lanes separately for the current group and for the foreign groups, each with its own lexical cap and unchanged precedence, combine them current-first under the item and character quotas with backfill, and MUST leave unscoped recall on a single pool with unchanged results.
+  - GIVEN six current memories and two foreign memories matching the same query; WHEN recall runs with `scope: "all"` and limit 4; THEN two current items are followed by two foreign items, each pool in its own existing rank order.
 - `ADDED harness-integration` **Shared Skills MUST Guide Explicit Cross-Project Recall** — Shared thoth-mem skills and the Pi guideline MUST keep current-project recall as the default, direct agents to named-project scope when the user names a project and to `all` scope when a generic problem is not solved by current-project recall, and MUST state that cross-project results are reference rather than truth about the current code.
   - GIVEN the packaged skills; WHEN their recall guidance is inspected; THEN every copy states the default, the named and all scopes with their triggers, and the reference-only caution identically.
 
@@ -73,11 +79,11 @@ Approach: extend recall scope resolution in the service (reuse projectReadScope/
   - SKILLS: tdd C:\Users\EremesNG\.pi\agent\skills\tdd\SKILL.md; SQLite C:\DEV\Proyectos\Webstorm\thoth-mem\.agents\skills\sqlite\SKILL.md; simplify C:\Users\EremesNG\.pi\agent\skills\simplify\SKILL.md
   - Inputs: exploration evidence and user decisions in Log
   - Dependencies: none
-  - Output: scope-aware recall, ordering, attribution, tests (unscoped byte-identical to baseline, named dedup incl. merged groups, unknown named key warning, all scope, half-cap ordering with truncation, exact-topic precedence, unrelated-project isolation in unscoped calls), timing fixture
+  - Output: scope-aware recall with independent pools, quotas and backfill, attribution, tests (dominant current hits vs foreign strict/relaxed and imported-cohort hits, tiny character budget, both-sides no-fit `budget_exhausted`, unscoped serialized-identical to baseline with fixed correlation ID, named dedup incl. merged groups, unknown named key warning, all scope, half-cap ordering with truncation, exact-topic precedence, unrelated-project isolation in unscoped calls), timing fixture
   - Owner: thoth-worker
-  - Writes: src/memory-core/service.ts, src/memory-core/sqlite/ledger.ts, src/memory-core/sqlite/fts.ts, src/memory-core/retrieval/**, src/memory-core/contracts.ts, tests/memory-core/**
+  - Writes: src/memory-core/service.ts, src/memory-core/sqlite/ledger.ts, src/memory-core/sqlite/fts.ts, src/memory-core/retrieval/**, src/memory-core/contracts.ts, tests/memory-core/**, benchmarks/run.mjs (only an optional output-path argument; default path and report shape unchanged)
   - Interface boundaries: mem_context/recovery unchanged; RecallItem shape unchanged for unscoped calls; benchmark fixtures (benchmarks/) must stay green
-  - Focused check and PASS evidence: `pnpm vitest run tests/memory-core --maxWorkers 3 --testTimeout 40000` passes; `scope: 'all'` p95 under 250 ms on the 20,000-memory / 50-project file-backed fixture; `pnpm run benchmark:fixture` unchanged results
+  - Focused check and PASS evidence: `pnpm vitest run tests/memory-core --maxWorkers 3 --testTimeout 40000` passes; the pinned broad-workload timing test (S-1 workload, 5 warmups, 30 samples) reports p95 under 250 ms; `pnpm run build` then run the fixture benchmark with the new explicit output-path option writing to a temporary file outside the repository, and compare only deterministic result fields against `git show HEAD:benchmarks/results/fixture-report.json` (excluding measured timings); the tracked report is never written
   - Return milestone: memory-core tests green with measured timing
   - Stop / reassessment: all-scope timing cannot meet the budget without an index/schema change
   - Commit: PENDING
@@ -87,7 +93,7 @@ Approach: extend recall scope resolution in the service (reuse projectReadScope/
   - SKILLS: tdd C:\Users\EremesNG\.pi\agent\skills\tdd\SKILL.md; simplify C:\Users\EremesNG\.pi\agent\skills\simplify\SKILL.md
   - Inputs: accepted S-1 service API
   - Dependencies: S-1
-  - Output: schema + handler + updated budget pins with the measured growth recorded in the tests
+  - Output: schema + handler with scoped envelope pre-sizing (whole-item drops, `envelope_no_fit`), updated budget pins with the measured growth recorded in the tests; tests: oversized 4,096-char keys keep exact key/name on retained items, `sources` and delivered-character measurements match retained items, scoped correlation works with mem_get, scoped correlation_id of 257 code points rejected and of 256 accepted with no telemetry recorded on rejection, mandatory-metadata no-fit returns the bounded error without telemetry, unscoped envelope and long unscoped correlation_id behavior byte-identical
   - Owner: thoth-worker
   - Writes: src/tools/index.ts, tests/tools/**, tests/integration/pi-tool-budget.test.ts, the OpenCode budget test file, docs/agent/testing.md
   - Interface boundaries: six tool names; Pi codemode/deferred exposure; generic MCP schema consumers
@@ -130,8 +136,8 @@ Accepted values: Plan review: `OKAY | SKIPPED`; Plan review selection:
 `EXPLICIT_REVIEW | EXPLICIT_SKIP | DEFAULT_REVIEW_AFTER_3`; Implementation:
 `AUTHORIZED`. Put notes on separate lines below the fields, never on field lines.
 
-**Plan review**: PENDING
-**Plan review selection**: PENDING
+**Plan review**: OKAY
+**Plan review selection**: EXPLICIT_REVIEW
 **Implementation**: PENDING
 
 ## Verification
@@ -160,6 +166,7 @@ After PASS, root pastes the Oracle's unchanged final-verification envelope here.
 - S-4: PENDING | check | evidence
 - Source: .thoth/specs/tools/spec.md | sha256:4a696eeeef6f8c255890cd6d9b259ac567bf6899569ce19af34ad79f5655f980
 - Source: .thoth/specs/harness-integration/spec.md | sha256:e785e13194b189dd503d430c916c48c84beeb6c2b983b4e095b784252927b70c
+- Source: .thoth/specs/retrieval/spec.md | sha256:37d95a2a3460bb505a97806501069891a3c30c8919527aa10347cda4bf5fc595
 
 Set Archive to `READY` after recording the final PASS and evidence for every S-n.
 
