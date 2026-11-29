@@ -146,26 +146,84 @@ Verdict: `PASS`; Reviewed record SHA-256: 64 lowercase hex characters hashing
 exact UTF-8 bytes before the case-sensitive `## Authorization` heading. Use
 exactly one SHA field line; put notes on separate lines below the fields.
 
-**Reviewer**: PENDING
-**Independent from implementer**: PENDING
-**Verdict**: PENDING
-**Reviewed record SHA-256**: PENDING
+**Reviewer**: oracle
+**Independent from implementer**: Yes
+**Verdict**: PASS
+**Reviewed record SHA-256**: 9cd2ef42ad64ad65525d256f42db3eff8fcf6e9e4dc833b380167b964ed01944
 
 **Oracle envelope**:
 
 ```thoth-result
-PENDING
+{
+  "schemaVersion": 1,
+  "role": "oracle",
+  "status": "complete",
+  "conclusion": "PASS at f5aab33. Both prior counterexamples are closed: guarded saves cannot redirect through adoption metadata, and Pi retains its verified pin through recovery failure and shutdown.",
+  "evidence": [
+    {
+      "id": "F1",
+      "kind": "source-and-test",
+      "locator": "src/memory-core/sqlite/ledger.ts:86-95; tests/memory-core/save-admission.test.ts:84-99,168-185",
+      "claim": "All four operations rejected the foreign alias case without changing project identities, row counts, or SQLite data_version. Admission and persistence use the same key/name snapshot; callers without a policy still use the original path.",
+      "basis": "observed",
+      "uncertainty": ""
+    },
+    {
+      "id": "F2",
+      "kind": "production-child-test",
+      "locator": "src/integration/pi/index.ts:224-231; tests/integration/pi-native-plugin.test.ts:113-139",
+      "claim": "After getBranch() threw on reload, Pi rejected a foreign save, accepted a workspace save, and finalized the original session. The invalid-start-reason variant also passed.",
+      "basis": "observed",
+      "uncertainty": ""
+    },
+    {
+      "id": "T1",
+      "kind": "type-diagnostic",
+      "locator": "tests/tools/project-admission.test.ts:18; tsconfig.json",
+      "claim": "An independent TypeScript check reported TS2741: the test message map omits the newly added invalid_request member. The normal build excludes tests.",
+      "basis": "observed",
+      "uncertainty": ""
+    }
+  ],
+  "verification": [
+    {
+      "check": "F1, F2, and repair regressions",
+      "method": "Inspected git diff 7b1cdd3..f5aab33 and ran the save-admission, project-identity, Pi native plugin, and MCP project-admission suites.",
+      "outcome": "pass",
+      "evidenceIds": ["F1", "F2"],
+      "reason": "154 tests passed across four files. Both original counterexamples ran; unchanged packed smoke was not rerun."
+    }
+  ],
+  "risks": [
+    {
+      "description": "Test-only type drift: narrow the MCP test helper to the two admission codes it asserts, or complete its message map. This does not affect runtime admission or the configured build.",
+      "severity": "low",
+      "blocking": false,
+      "evidenceIds": ["T1"]
+    }
+  ],
+  "openQuestions": [],
+  "nextAction": "Root: archive-stage validation.",
+  "review": {
+    "kind": "final-verification",
+    "verdict": "PASS",
+    "reviewedRecord": ".thoth/changes/cross-project-save-guard.md",
+    "reviewedRecordSha256": "9cd2ef42ad64ad65525d256f42db3eff8fcf6e9e4dc833b380167b964ed01944"
+  }
+}
 ```
 
 After PASS, root pastes the Oracle's unchanged final-verification envelope here.
 
-- S-1: PENDING | check | evidence
-- S-2: PENDING | check | evidence
-- S-3: PENDING | check | evidence
-- S-4: PENDING | check | evidence
+- S-1: PASS | pnpm vitest run tests/memory-core | admission matrix (a)-(d) for all four save operations, zero-row rejections, canonical match via aliases/bindings/merges, adoption fields refused on guarded saves (d902210, 513f2b7)
+- S-2: PASS | pnpm vitest run tests/tools tests/integration | project_intent enum, startup-validated env pin, bounded non-retryable codes, no telemetry on rejection; budgets MCP 11,920 / Pi 6,716 / OpenCode 9,271 (6d4c71c)
+- S-3: PASS | pi-native-plugin, opencode-native-plugin, mcp-child-client via production child | Pi session-run pin incl. recovery-failure survival, OpenCode per-call replacement, inherited pin removal, admission-code passthrough (18ecafd, 43ae83c)
+- S-4: PASS | build; suite excl. packed smoke 1,265 passed / 2 skipped; packed smoke 20/20 --maxWorkers 1; integration:verify | five identical skills matching lock, Pi guideline, README and docs (6510116)
+Caution (nonblocking, Oracle T1): tests/tools/project-admission.test.ts message map omits invalid_request (test-only TS2741; build excludes tests).
+
 - Source: .thoth/specs/tools/spec.md | sha256:6176667640d1964f4153ad6ce30542688e9646932ee782f6de9eb5e1b967760f
 - Source: .thoth/specs/harness-integration/spec.md | sha256:90dc4e93324df308297de20aa1985cabd253c6961f39bd6d792021b29e118515
 
 Set Archive to `READY` after recording the final PASS and evidence for every S-n.
 
-**Archive**: PENDING
+**Archive**: READY
