@@ -29,19 +29,59 @@ function normalizePath(directory: string): string {
   return resolve(directory).replaceAll('\\', '/').replace(/\/$/u, '');
 }
 
-function runGit(directory: string, args: string[], allowNonRepository = false): string | null {
+function runGit(directory: string, args: string[], options: { allowNonRepository?: boolean; env?: NodeJS.ProcessEnv } = {}): string | null {
   const result = spawnSync('git', ['-C', directory, ...args], {
     encoding: 'utf8',
+    env: options.env,
     maxBuffer: 1024 * 1024,
     windowsHide: true,
   });
   if (result.error) throw new Error(`Git project identity is unavailable: ${result.error.message}`);
   if (result.status !== 0) {
     const diagnostic = `${result.stderr}\n${result.stdout}`;
-    if (allowNonRepository && /not a git repository|outside repository/iu.test(diagnostic)) return null;
+    if (options.allowNonRepository && /not a git repository|outside repository/iu.test(diagnostic)) return null;
     throw new Error(`Git project identity is unavailable: ${diagnostic.trim().slice(0, 300)}`);
   }
   return result.stdout;
+}
+
+export function normalizeGitRemote(remote: string): string | undefined {
+  if (/[\s\\?#\p{Cc}]/u.test(remote) || /^[a-z]:/iu.test(remote)) return undefined;
+  const scp = remote.includes('://') ? null : /^(?:[^@/:]+@)?(\[[^\]]+\]|[^@/:]+):\/?([^/:].*)$/u.exec(remote);
+  const remoteUrl = /^(https|ssh):\/\/([^/]+)\/(.+)$/iu.exec(scp ? `ssh://${scp[1]}/${scp[2]}` : remote);
+  if (!remoteUrl) return undefined;
+  const [, scheme, authority, rawPath] = remoteUrl;
+  // Parse only the authority so URL normalization cannot rewrite the repository path.
+  const address = URL.parse(`ssh://${authority}`);
+  if (!address?.hostname) return undefined;
+
+  const path = rawPath.replace(/\/+$/u, '').replace(/\.git$/u, '');
+  const segments = path.split('/');
+  if (segments.length < 2 || segments.some((segment) => !segment || segment === '.' || segment === '..')) return undefined;
+  const defaultPort = scheme.toLowerCase() === 'ssh' ? '22' : '443';
+  const port = address.port && address.port !== defaultPort ? `:${address.port}` : '';
+  return `${address.hostname.toLowerCase()}${port}/${path}`;
+}
+
+function readGitFingerprint(directory: string, args: string[]): string | undefined {
+  try {
+    // Keep the history walk offline even when a partial clone is missing objects.
+    const env = { ...process.env, GIT_NO_LAZY_FETCH: '1', GIT_ALLOW_PROTOCOL: '' };
+    return runGit(directory, args, { env })?.replace(/\r?\n$/u, '');
+  } catch {
+    return undefined;
+  }
+}
+
+function gitFingerprints(directory: string): ProjectIdentityInput['fingerprints'] {
+  const origin = readGitFingerprint(directory, ['remote', 'get-url', 'origin']);
+  const remote = origin && normalizeGitRemote(origin);
+  const roots = readGitFingerprint(directory, ['rev-list', '--max-parents=0', 'HEAD']);
+  if (!remote && !roots) return undefined;
+  return {
+    ...(remote ? { remote } : {}),
+    ...(roots ? { rootCommits: roots.split(/\r?\n/u).sort() } : {}),
+  };
 }
 
 function readMarker(markerPath: string): string {
@@ -102,7 +142,7 @@ export function resolveLocalProjectIdentity(directory: string, options: ProjectI
   // The native API also expands Windows 8.3 names to a stable long path.
   const root = realpathSync.native(resolve(directory));
   if (!statSync(root).isDirectory()) throw new Error('Project workspace must be a directory');
-  const insideWorktree = runGit(root, ['rev-parse', '--is-inside-work-tree'], true);
+  const insideWorktree = runGit(root, ['rev-parse', '--is-inside-work-tree'], { allowNonRepository: true });
   if (insideWorktree === null || insideWorktree.trim() !== 'true') {
     return { key: `path:${normalizePath(root)}`, name: basename(root), aliases: [], rootHint: root };
   }
@@ -119,10 +159,12 @@ export function resolveLocalProjectIdentity(directory: string, options: ProjectI
   const currentPath = normalizePath(root);
   const paths = orderedWorktrees.includes(currentPath) ? orderedWorktrees : [currentPath, ...orderedWorktrees];
   const mainWorktree = paths[0] ?? currentPath;
+  const fingerprints = gitFingerprints(root);
   return {
     key: `git:${uuid}`,
     name: basename(mainWorktree),
     aliases: paths.map((path) => `path:${path}`),
     rootHint: root,
+    ...(fingerprints ? { fingerprints } : {}),
   };
 }

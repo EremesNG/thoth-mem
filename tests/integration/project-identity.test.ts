@@ -5,9 +5,9 @@ import { basename, join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { promisify } from 'node:util';
 
-import { describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 
-import { PROJECT_ID_MARKER, resolveLocalProjectIdentity } from '../../src/integration/project-identity.js';
+import { normalizeGitRemote, PROJECT_ID_MARKER, resolveLocalProjectIdentity } from '../../src/integration/project-identity.js';
 
 const execFileAsync = promisify(execFile);
 
@@ -46,6 +46,93 @@ async function resolveInChild(directory: string): Promise<{ key: string }> {
   });
   return JSON.parse(stdout) as { key: string };
 }
+
+describe('Git remote normalization', () => {
+  it.each([
+    ['https://example.test/Team/Repo', 'example.test/Team/Repo'],
+    ['https://user:synthetic-token@EXAMPLE.test:443/Team/Repo.git/', 'example.test/Team/Repo'],
+    ['ssh://git@EXAMPLE.test:22/Team/Repo.git', 'example.test/Team/Repo'],
+    ['ssh://EXAMPLE.test/Team/Repo', 'example.test/Team/Repo'],
+    ['git@EXAMPLE.test:Team/Repo.git/', 'example.test/Team/Repo'],
+    ['EXAMPLE.test:/Team/Repo', 'example.test/Team/Repo'],
+    ['https://example.test/fork-owner/Team/Repo.git', 'example.test/fork-owner/Team/Repo'],
+    ['https://example.test/Fork/Repo.git', 'example.test/Fork/Repo'],
+    ['https://example.test/Team/repo.GIT', 'example.test/Team/repo.GIT'],
+    ['ssh://git@EXAMPLE.test:2222/Team/Repo.git', 'example.test:2222/Team/Repo'],
+    ['https://EXAMPLE.test:8443/Team/Repo.git', 'example.test:8443/Team/Repo'],
+    ['https://example.test/Team/../Fork/Repo', undefined],
+    ['https://example.test/Repo.git', undefined],
+    ['https:///Team/Repo.git', undefined],
+    ['file:///Team/Repo.git', undefined],
+    ['C:/Team/Repo.git', undefined],
+    ['ext::helper/Team/Repo.git', undefined],
+  ])('normalizes %s to %s', (remote, fingerprint) => {
+    expect(normalizeGitRemote(remote)).toBe(fingerprint);
+  });
+});
+
+describe('local Git fingerprints', () => {
+  let root: string;
+
+  beforeEach(() => { root = mkdtempSync(join(tmpdir(), 'thoth-project-fingerprints-')); });
+  afterEach(() => { rmSync(root, { recursive: true, force: true }); });
+
+  it('reports the origin fingerprint and root commit without changing the local key', () => {
+    const directory = repository(root, 'repository');
+    const key = resolveLocalProjectIdentity(directory).key;
+    git(directory, 'remote', 'add', 'origin', 'https://EXAMPLE.test/Team/Repo.git/');
+    const initialCommit = git(directory, 'rev-parse', 'HEAD');
+    git(directory, 'commit', '--quiet', '--allow-empty', '-m', 'second commit');
+
+    expect(resolveLocalProjectIdentity(directory)).toMatchObject({
+      key,
+      fingerprints: { remote: 'example.test/Team/Repo', rootCommits: [initialCommit] },
+    });
+  });
+
+  it('keeps the root commits when there is no origin', () => {
+    const directory = repository(root, 'repository');
+    git(directory, 'remote', 'add', 'upstream', 'https://example.test/Team/Repo.git');
+    expect(resolveLocalProjectIdentity(directory).fingerprints).toStrictEqual({
+      rootCommits: [git(directory, 'rev-parse', 'HEAD')],
+    });
+  });
+
+  it('omits fingerprints on an unborn branch with no origin and keeps the remote if added', () => {
+    git(root, 'init', '--quiet');
+    const identity = resolveLocalProjectIdentity(root);
+    expect(identity.key).toMatch(/^git:/u);
+    expect(identity).not.toHaveProperty('fingerprints');
+
+    git(root, 'remote', 'add', 'origin', 'https://example.test/Team/Repo.git');
+    const withOrigin = resolveLocalProjectIdentity(root);
+    expect(withOrigin.key).toBe(identity.key);
+    expect(withOrigin.fingerprints).toStrictEqual({ remote: 'example.test/Team/Repo' });
+  });
+
+  it('reports all locally visible roots in sorted order after unrelated histories merge', () => {
+    const directory = repository(root, 'repository');
+    const firstRoot = git(directory, 'rev-parse', 'HEAD');
+    const tree = git(directory, 'rev-parse', 'HEAD^{tree}');
+    const secondRoot = git(directory, 'commit-tree', tree, '-m', 'unrelated root');
+    const roots = [firstRoot, secondRoot].sort();
+    const merge = git(directory, 'commit-tree', tree, '-p', roots[1]!, '-p', roots[0]!, '-m', 'merge');
+    git(directory, 'update-ref', 'HEAD', merge);
+
+    expect(resolveLocalProjectIdentity(directory).fingerprints?.rootCommits).toEqual(roots);
+  });
+
+  it('reports the local shallow boundary as the visible root', () => {
+    const source = repository(root, 'source');
+    git(source, 'commit', '--quiet', '--allow-empty', '-m', 'shallow boundary');
+    const clone = join(root, 'shallow');
+    git(root, 'clone', '--quiet', '--no-local', '--depth=1', source, clone);
+
+    expect(resolveLocalProjectIdentity(clone).fingerprints).toStrictEqual({
+      rootCommits: [git(source, 'rev-parse', 'HEAD')],
+    });
+  });
+});
 
 describe('local project identity', () => {
   it('publishes exactly one complete marker during concurrent first use', async () => {
