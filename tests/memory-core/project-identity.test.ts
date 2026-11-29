@@ -252,18 +252,65 @@ describe('fingerprint admission and refusal', () => {
     } finally { memory.close(); }
   });
 
-  it('ignores unadmitted fingerprints and rolls back an admitted alias collision', () => {
+  it('ignores unadmitted fingerprints even without an alias collision', () => {
+    const path = fixturePath();
+    const memory = new MemoryService({ databasePath: path });
+    try {
+      const owner = recover(memory, gitProject('original'));
+      expect(recover(memory, gitProject('untrusted'), false).projectId).not.toBe(owner.projectId);
+      const inspect = new Database(path, { readonly: true });
+      try {
+        expect(inspect.prepare('SELECT DISTINCT project_id FROM project_fingerprints').pluck().all()).toEqual([owner.projectId]);
+        expect(inspect.prepare('SELECT binding_key FROM project_key_bindings').all()).toEqual([]);
+      } finally { inspect.close(); }
+    } finally { memory.close(); }
+  });
+
+  it('records a same-path re-clone as a fingerprint binding and refreshes all aliases', () => {
+    const path = fixturePath();
+    const memory = new MemoryService({ databasePath: path });
+    const aliases = ['path:C:/owned', 'path:C:/owned-worktree'];
+    const original = { ...gitProject('original'), aliases };
+    const clone = { ...gitProject('replacement'), aliases };
+    vi.useFakeTimers({ toFake: ['Date'] });
+    try {
+      const firstSeen = '2025-01-01T00:00:00.000Z';
+      const lastSeen = '2025-01-02T00:00:00.000Z';
+      vi.setSystemTime(new Date(firstSeen));
+      const owner = recover(memory, original);
+      vi.setSystemTime(new Date(lastSeen));
+      expect(recover(memory, clone).projectId).toBe(owner.projectId);
+      expect(memory.listProjects()).toEqual([expect.objectContaining({ id: owner.projectId, key: original.key, aliases })]);
+      const inspect = new Database(path, { readonly: true });
+      try {
+        expect(inspect.prepare('SELECT project_id,binding_kind FROM project_key_bindings WHERE binding_key=?').get(clone.key))
+          .toEqual({ project_id: owner.projectId, binding_kind: 'fingerprint' });
+        expect(inspect.prepare('SELECT alias_key,project_id,first_seen_at,last_seen_at FROM project_aliases ORDER BY alias_key').all())
+          .toEqual(aliases.map((alias) => ({ alias_key: alias, project_id: owner.projectId, first_seen_at: firstSeen, last_seen_at: lastSeen })));
+      } finally { inspect.close(); }
+    } finally { vi.useRealTimers(); memory.close(); }
+  });
+
+  it.each([
+    { scenario: 'fingerprints are not admitted', admitted: false, clone: gitProject('untrusted') },
+    { scenario: 'origin has no usable remote fingerprint', clone: { ...gitProject('missing-remote'), fingerprints: { rootCommits: ['root-a'] } } },
+    { scenario: 'the admitted remote does not match', clone: gitProject('different-remote', 'gitlab.com/other/project') },
+    { scenario: 'the roots are disjoint', clone: gitProject('disjoint', 'github.com/owner/repo', ['root-b']) },
+    { scenario: 'the remote is ambiguous despite the owned path', clone: gitProject('ambiguous'), competing: gitProject('second-owner', 'github.com/owner/repo', ['root-b']) },
+    { scenario: 'another project owns one of the aliases', clone: gitProject('conflict'), competing: { ...gitProject('other', 'gitlab.com/other/project'), aliases: ['path:C:/other'] } },
+  ])('fails closed on a same-path re-clone when $scenario', ({ admitted, clone, competing }) => {
     const path = fixturePath();
     const memory = new MemoryService({ databasePath: path });
     const original = { ...gitProject('original'), aliases: ['path:C:/owned'] };
     try {
       const owner = recover(memory, original);
-      const untrusted = gitProject('untrusted');
-      expect(recover(memory, untrusted, false).projectId).not.toBe(owner.projectId);
-      expect(() => recover(memory, { ...gitProject('collision'), aliases: original.aliases })).toThrow(/alias.*another project/i);
+      if (competing) expect(recover(memory, competing).projectId).not.toBe(owner.projectId);
+      const before = memory.listProjects();
+      const aliases = [...original.aliases, 'path:C:/unused', ...(competing?.aliases ?? [])];
+      expect(() => recover(memory, { ...clone, aliases }, admitted)).toThrow(/alias.*another project/i);
+      expect(memory.listProjects()).toEqual(before);
       const inspect = new Database(path, { readonly: true });
       try {
-        expect(inspect.prepare('SELECT DISTINCT project_id FROM project_fingerprints').pluck().all()).toEqual([owner.projectId]);
         expect(inspect.prepare('SELECT binding_key FROM project_key_bindings').all()).toEqual([]);
       } finally { inspect.close(); }
     } finally { memory.close(); }

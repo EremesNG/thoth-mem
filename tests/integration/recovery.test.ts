@@ -1,5 +1,5 @@
 import { execFileSync } from 'node:child_process';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdtempSync, mkdirSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
@@ -26,6 +26,46 @@ function resultFixture(withMemory = true): { result: LifecycleResult; cwd: strin
 }
 
 describe('shared native recovery validation', () => {
+  it('recovers the prior decision on the first Codex SessionStart after a same-path re-clone', () => {
+    const root = mkdtempSync(join(tmpdir(), 'thoth-native-same-path-clone-')); roots.push(root);
+    const source = join(root, 'source');
+    const cwd = join(root, 'checkout');
+    const git = (directory: string, ...args: string[]) => execFileSync('git', ['-C', directory, ...args], { stdio: 'pipe', windowsHide: true });
+    mkdirSync(source);
+    git(source, 'init', '--quiet');
+    git(source, '-c', 'user.name=Test', '-c', 'user.email=test@example.test', '-c', 'commit.gpgsign=false', 'commit', '--allow-empty', '-m', 'Shared root');
+    const clone = () => {
+      git(root, 'clone', '--quiet', source, cwd);
+      git(cwd, 'remote', 'set-url', 'origin', 'https://example.test/team/same-path.git');
+    };
+    const start = (sessionId: string) => JSON.parse(execFileSync(process.execPath, ['dist/index.js', 'lifecycle', '--harness', 'codex', '--data-dir', root], {
+      input: JSON.stringify({ cwd, hook_event_name: 'SessionStart', session_id: sessionId, source: 'startup' }),
+      encoding: 'utf8', stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true, timeout: 10_000,
+    })) as { identity: object; data: LifecycleResult };
+
+    clone();
+    const original = start('original-root').data;
+    const project = resolveLocalProjectIdentity(cwd);
+    const memory = new MemoryService({ databasePath: join(root, 'memory.sqlite') });
+    let memoryId: string;
+    try {
+      const prior = memory.save({ project, evidence: { kind: 'explicit_save', content: 'Keep the local registry.' }, memory: { kind: 'decision', title: 'Local registry', content: 'Keep the local registry.' } });
+      expect(prior.projectId).toBe(original.projectId);
+      memoryId = prior.memory!.id;
+    } finally { memory.close(); }
+
+    rmSync(cwd, { recursive: true, force: true });
+    clone();
+    const { identity, data } = start('reclone-root');
+    const reclone = resolveLocalProjectIdentity(cwd);
+    expect(reclone.key).not.toBe(project.key);
+    expect(reclone.aliases).toEqual(project.aliases);
+    expect(reclone.fingerprints).toEqual(project.fingerprints);
+    expect(identity).toEqual({ root_session_id: 'reclone-root', project_key: reclone.key, project_name: original.projectName });
+    expect(data).toMatchObject({ projectKey: reclone.key, projectId: original.projectId, recovery: { selectedMemoryIds: [memoryId] } });
+    expect(recoveryWithProvenance(data, 'reclone-root', cwd, 'codex')).toEqual({ source: 'verified', block: data.recovery!.context });
+  });
+
   it.each(['codex', 'claude'])('binds the native %s CLI session start and rejects a non-dispatch recovery key', (harness) => {
     const root = mkdtempSync(join(tmpdir(), 'thoth-native-cli-clone-')); roots.push(root);
     const { cwd, clone, original, canonicalId, memoryId } = seedCloneIdentity(root);

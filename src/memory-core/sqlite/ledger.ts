@@ -98,14 +98,15 @@ function bindAliases(database: Database.Database, projectId: string, aliases: st
   }
 }
 
-function legacyPathProject(database: Database.Database, key: string, aliases: string[]): StoredProjectIdentity | undefined {
+/** A null result defers a path alias owned by a different Git key to fingerprint matching. */
+function legacyPathProject(database: Database.Database, key: string, aliases: string[]): StoredProjectIdentity | null | undefined {
+  let project: StoredProjectIdentity | undefined;
   for (const alias of aliases) {
     const bound = projectByAlias(database, alias);
-    if (bound?.key.startsWith('git:') && bound.key !== key) throw new Error('Project alias is already bound to another project');
-    const project = bound ?? projectByKey(database, alias);
-    if (project) return project;
+    if (bound?.key.startsWith('git:') && bound.key !== key) return null;
+    project ??= bound ?? projectByKey(database, alias);
   }
-  return undefined;
+  return project;
 }
 
 function canBindExistingProject(database: Database.Database, id: string): boolean {
@@ -287,9 +288,11 @@ export function ensureProject(database: Database.Database, input: ProjectIdentit
     const candidate = fingerprintMatch(database, fingerprints.remote, fingerprints.rootCommits ?? [], canonicalId);
     if (candidate && (!found || canBindExistingProject(database, found.id))) {
       database.prepare("INSERT INTO project_key_bindings VALUES(?,?,'fingerprint',?)").run(key, candidate, at);
+      // Refuse any alias outside the candidate's canonical project in the same transaction.
       return finish(candidate);
     }
   }
+  if (pathProject === null) throw new Error('Project alias is already bound to another project');
   if (canonicalId) return finish(canonicalId);
 
   const id = stableUuid(`project:${key}`);
