@@ -12,8 +12,14 @@ export interface StoredProjectIdentity { id: string; key: string; name: string }
 
 const PROHIBITED_PROJECT_IDENTITY_CHARACTERS = /[\p{Cc}\p{Zl}\p{Zp}]/u;
 
+function projectKeyBinding(database: Database.Database, key: string): { project_id: string; binding_kind: 'fingerprint' | 'merge' } | undefined {
+  return database.prepare<[string], { project_id: string; binding_kind: 'fingerprint' | 'merge' }>(
+    'SELECT project_id,binding_kind FROM project_key_bindings WHERE binding_key=?',
+  ).get(key);
+}
+
 function keyBinding(database: Database.Database, key: string): string | undefined {
-  return (database.prepare('SELECT project_id FROM project_key_bindings WHERE binding_key=?').get(key) as { project_id: string } | undefined)?.project_id;
+  return projectKeyBinding(database, key)?.project_id;
 }
 
 function projectByAlias(database: Database.Database, key: string): StoredProjectIdentity | undefined {
@@ -53,6 +59,20 @@ export function resolveProjectIdentityKey(database: Database.Database, key: stri
   if (!project) return undefined;
   const id = alias ? canonicalAliasOwner(database, alias) : canonicalProjectId(database, project.id);
   return id === project.id ? project : projectIdentityFromId(database, id);
+}
+
+/** Unlike a dispatch key, a merge selector cannot name an already merged member. */
+export function resolveProjectMergeSelector(database: Database.Database, selector: string): StoredProjectIdentity {
+  let binding = projectKeyBinding(database, selector);
+  const alias = binding ? undefined : projectByAlias(database, selector);
+  if (alias) binding = projectKeyBinding(database, alias.key);
+  const id = binding?.project_id ?? alias?.id ?? projectByKey(database, selector)?.id;
+  if (!id) throw new Error('Project selector did not match a project');
+  const canonicalId = canonicalProjectId(database, id);
+  if (binding?.binding_kind === 'merge' || id !== canonicalId || (alias && canonicalProjectId(database, alias.id) !== alias.id)) {
+    throw new Error('Project selector names an already-merged project');
+  }
+  return projectIdentityFromId(database, id);
 }
 
 export function projectIdentityFromId(database: Database.Database, id: string): StoredProjectIdentity {
@@ -254,8 +274,13 @@ export function ensureProject(database: Database.Database, input: ProjectIdentit
   const canonicalId = found && canonicalProjectId(database, found.id);
   const pathProject = gitKey && !found ? legacyPathProject(database, key, aliases) : undefined;
   if (pathProject) {
+    const owner = canonicalProjectId(database, pathProject.id);
+    if (owner !== pathProject.id) {
+      database.prepare("INSERT INTO project_key_bindings VALUES(?,?,'merge',?)").run(key, owner, at);
+      return finish(owner);
+    }
     database.prepare('UPDATE projects SET identity_key=?,updated_at=? WHERE id=?').run(key, at, pathProject.id);
-    return finish(canonicalProjectId(database, pathProject.id));
+    return finish(owner);
   }
 
   if (fingerprints?.remote && (!found || canonicalId === found.id)) {

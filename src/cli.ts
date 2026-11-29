@@ -1,5 +1,5 @@
 import { createHash, randomUUID } from 'node:crypto';
-import { copyFileSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { copyFileSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
 import { isAbsolute, join, relative, resolve } from 'node:path';
 
@@ -8,13 +8,13 @@ import Database from 'better-sqlite3';
 import { loadRuntimeConfig } from './config/runtime.js';
 import { normalizeAdapterEvent, normalizeNativePayload, type AdapterEvent } from './integration/adapters/index.js';
 import { LegacyImportFailure, applyLegacyImport, findCommittedLegacyImport, parseImportPlan, parseMappingManifest, planLegacyImport } from './memory-core/import/legacy-v1.js';
-import { MemoryService, projectSelectorExists, validateProjectRenameInput } from './memory-core/service.js';
+import { MemoryService, projectSelectorExists, validateProjectRenameInput, validateProjectSelector } from './memory-core/service.js';
 import { SQLITE_SCHEMA_REVISION, type MigrationReport } from './memory-core/sqlite/migrations.js';
 import { setupNativeManager } from './setup/native-manager.js';
 import { setupOpenCode } from './setup/opencode.js';
 import { setupPi } from './setup/pi.js';
 
-const HELP = 'thoth-mem\n\nCommands:\n  setup <opencode|codex|claude|pi> [--plan] [--json] [--data-dir <dir>] [--local-package-root <dir>]\n    --force-version: Codex version override; Pi uses capability checks without a version allowlist.\n  migrate [--data-dir <dir>] [--json]\n  adoption --project <exact-key-or-alias> [--json] [--data-dir <dir>]\n  project rename --project <exact-key-or-alias> --name <display-name> [--data-dir <dir>]\n  import-legacy [--source <legacy.sqlite>] [--map <mapping.json>] [--data-dir <dir>] [--json]\n  import-legacy plan --source <legacy.sqlite> --target <memory.sqlite> --plan <plan.json> [--map <mapping.json>]\n  import-legacy apply --plan <plan.json> --report <report.json>\n  lifecycle --harness <opencode|codex|claude> [--data-dir <dir>]\n  mcp [--data-dir <dir>]\n';
+const HELP = 'thoth-mem\n\nCommands:\n  setup <opencode|codex|claude|pi> [--plan] [--json] [--data-dir <dir>] [--local-package-root <dir>]\n    --force-version: Codex version override; Pi uses capability checks without a version allowlist.\n  migrate [--data-dir <dir>] [--json]\n  adoption --project <exact-key-or-alias> [--json] [--data-dir <dir>]\n  project rename --project <exact-key-or-alias> --name <display-name> [--data-dir <dir>]\n  project merge --from <exact-key-or-alias> --into <exact-key-or-alias> [--dry-run] [--json] [--data-dir <dir>]\n  project candidates [--json] [--data-dir <dir>]\n  import-legacy [--source <legacy.sqlite>] [--map <mapping.json>] [--data-dir <dir>] [--json]\n  import-legacy plan --source <legacy.sqlite> --target <memory.sqlite> --plan <plan.json> [--map <mapping.json>]\n  import-legacy apply --plan <plan.json> --report <report.json>\n  lifecycle --harness <opencode|codex|claude> [--data-dir <dir>]\n  mcp [--data-dir <dir>]\n';
 
 function value(args: string[], name: string): string | undefined { const index = args.indexOf(name); if (index >= 0) return args[index + 1]; return args.find((arg) => arg.startsWith(`${name}=`))?.slice(name.length + 1); }
 
@@ -97,6 +97,106 @@ function projectRenameArguments(args: string[], commandIndex: number): { selecto
   }
   if (!parsed.selector || !parsed.name) return null;
   return { selector: parsed.selector, name: parsed.name, ...(parsed.dataDir ? { dataDir: parsed.dataDir } : {}) };
+}
+
+function projectIdentityArguments(args: string[], start: number, command: 'merge' | 'candidates'): Map<string, string> | null {
+  if (start !== 2) return null;
+  const values = new Set(command === 'merge' ? ['--data-dir', '--from', '--into'] : ['--data-dir']);
+  const flags = new Set(command === 'merge' ? ['--json', '--dry-run'] : ['--json']);
+  const parsed = new Map<string, string>();
+  for (let i = start; i < args.length; i += 1) {
+    const token = args[i]!;
+    const equals = token.indexOf('=');
+    const option = equals >= 0 ? token.slice(0, equals) : token;
+    if (parsed.has(option)) return null;
+    if (equals < 0 && flags.has(option)) { parsed.set(option, ''); continue; }
+    if (!values.has(option)) return null;
+    const optionValue = equals >= 0 ? token.slice(equals + 1) : args[++i];
+    if (!optionValue || (equals < 0 && optionValue.startsWith('--'))) return null;
+    if (option === '--data-dir' && (!optionValue.trim() || optionValue.includes('\0'))) return null;
+    parsed.set(option, optionValue);
+  }
+  return parsed;
+}
+
+function readProjectSnapshot<T>(databasePath: string, read: (service: MemoryService) => T): T {
+  // Opening a live WAL database, even read-only, can create or modify sidecars.
+  const root = mkdtempSync(join(tmpdir(), 'thoth-project-preview-'));
+  const snapshot = join(root, 'memory.sqlite');
+  const suffixes = ['', '-wal', '-journal'];
+  const signature = (path: string) => {
+    const stat = statSync(path, { bigint: true, throwIfNoEntry: false });
+    return stat && `${stat.ino}:${stat.size}:${stat.mtimeNs}:${stat.ctimeNs}`;
+  };
+  try {
+    const before = suffixes.map((suffix) => signature(databasePath + suffix));
+    if (!before[0]) throw new Error('Memory database does not exist');
+    for (const [index, suffix] of suffixes.entries()) {
+      if (before[index]) copyFileSync(databasePath + suffix, snapshot + suffix);
+    }
+    if (suffixes.some((suffix, index) => signature(databasePath + suffix) !== before[index])) {
+      throw new Error('Memory database changed while capturing the preview; retry the command');
+    }
+    const service = new MemoryService({ databasePath: snapshot, readonly: true, requireCurrent: true });
+    try { return read(service); }
+    finally { service.close(); }
+  } finally { rmSync(root, { recursive: true, force: true }); }
+}
+
+function runProjectIdentityCommand(args: string[], start: number, command: 'merge' | 'candidates'): number {
+  const parsed = projectIdentityArguments(args, start, command);
+  if (!parsed) { process.stderr.write(`Invalid project ${command} options\n`); return 2; }
+  let selection;
+  if (command === 'merge') {
+    try {
+      selection = { from: validateProjectSelector(parsed.get('--from') ?? ''), into: validateProjectSelector(parsed.get('--into') ?? '') };
+    } catch (error) {
+      process.stderr.write(`project merge requires exact --from and --into selectors: ${error instanceof Error ? error.message : String(error)}\n`);
+      return 2;
+    }
+  }
+  try {
+    const dataDir = loadRuntimeConfig({ explicitDataDir: parsed.get('--data-dir') }).dataDir;
+    const databasePath = join(dataDir, 'memory.sqlite');
+    const json = parsed.has('--json');
+    const writeJson = (data: unknown) => process.stdout.write(`${JSON.stringify({ schema: `thoth-mem.project.${command}.v1`, data })}\n`);
+    if (!selection) {
+      const candidates = readProjectSnapshot(databasePath, (service) => service.projectMergeCandidates());
+      if (json) writeJson(candidates);
+      else if (!candidates.length) process.stdout.write('No project merge candidates.\n');
+      else for (const { remote, reason, projectCount, projects } of candidates) {
+        process.stdout.write(`${remote}: ${reason} (${projectCount} projects)\n`);
+        for (const { key, name } of projects) process.stdout.write(`- ${key}: ${name}\n`);
+      }
+      return 0;
+    }
+
+    // Invalid selections never need a writable connection. Apply repeats the
+    // plan under its write reservation rather than relying on stale preflight data.
+    const merge = selection;
+    let report = readProjectSnapshot(databasePath, (service) => service.mergeProjects({ ...merge, dryRun: true }));
+    if (!parsed.has('--dry-run')) {
+      const writer = new MemoryService({ databasePath, requireCurrent: true });
+      try { report = writer.mergeProjects(merge); }
+      finally { writer.close(); }
+    }
+    if (json) writeJson(report);
+    else {
+      process.stdout.write(`${report.dryRun ? 'Merge preview' : 'Merged'}: ${report.from.key} -> ${report.into.key}\n`);
+      for (const side of [report.from, report.into]) {
+        process.stdout.write(`- ${side.key}: ${Object.entries(side.counts).map(([kind, count]) => `${kind}=${count}`).join(', ')}\n`);
+      }
+      process.stdout.write(`Current-topic collisions: ${report.collisions.length}\n`);
+      for (const { topicKey, winnerId, supersededIds } of report.collisions) {
+        process.stdout.write(`- ${topicKey}: keep ${winnerId}; supersede ${supersededIds.join(', ')}\n`);
+      }
+      if (!report.dryRun) process.stdout.write(`Verified backup: ${report.backup.path}\n`);
+    }
+    return 0;
+  } catch (error) {
+    process.stderr.write(`Project ${command} failed: ${(error instanceof Error ? error.message : String(error)).slice(0, 500)}\n`);
+    return 1;
+  }
 }
 
 function importPlanArguments(args: string[], commandIndex: number): { source: string; target: string; plan: string; map?: string } | null {
@@ -289,6 +389,7 @@ export async function runCli(args: string[]): Promise<number> {
   if (command === 'project') {
     const commandIndex = args.indexOf(command);
     const subcommand = args[commandIndex + 1];
+    if (subcommand === 'merge' || subcommand === 'candidates') return runProjectIdentityCommand(args, commandIndex + 2, subcommand);
     if (subcommand !== 'rename') { process.stderr.write(`Unknown project command: ${subcommand ?? ''}\n`); return 2; }
     const parsed = projectRenameArguments(args, commandIndex);
     if (!parsed) { process.stderr.write('project rename requires exact --project and --name values with no unknown options\n'); return 2; }

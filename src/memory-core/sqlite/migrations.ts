@@ -135,7 +135,7 @@ function verifyRevisionThreeBackup(path: string): void {
   }
 }
 
-function ensureBackup(database: Database.Database, backupPath: string, verify: (path: string) => void): MigrationBackup | null {
+export function ensureBackup(database: Database.Database, backupPath: string, verify: (path: string) => void): MigrationBackup | null {
   if (!database.name || database.name === ':memory:') return null;
   if (existsSync(backupPath)) {
     verify(backupPath);
