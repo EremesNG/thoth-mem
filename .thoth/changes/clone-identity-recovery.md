@@ -30,6 +30,8 @@ Follow-up (verbatim): "Justamente estaba pensando en clones, borré el proyecto 
 - Round 2 repairs: G1 b0ca8cb, G2 2aeb55b. Root checks: build OK; suite excluding the two packed smoke files 1,151 passed / 2 skipped.
 - Final verification round 3 (same Oracle, FAIL, valid, digest match): G1 resolved; G2 rejects a legitimate same-millisecond post-merge retraction (millisecond timestamps cannot order merge vs. retraction). Third consecutive FAIL; user chose (verbatim option): "Ajustar S-6: el importador rechaza proyectos que formen parte de una fusión". S-6 amended: legacy import refuses merge-group targets with zero writes; merge-lineage verification exceptions become unnecessary.
 - Amendment implemented: e4f2897 (import refuses merged targets; F2/G2 merge-group import logic removed) plus a docs note. Root checks: build OK; suite excluding the two packed smoke files 1,152 passed / 2 skipped.
+- Final verification round 4 (same Oracle, FAIL, valid, digest match): amended refusal holds, but plan/apply refusal opens the live WAL target and leaves new -wal/-shm sidecars (no ledger rows). User chose (verbatim option): "Corregir: comprobar sobre una copia privada antes de abrir la base real".
+- Round 4 repair: 39317af (merged-target refusal decided from a verified private target snapshot before opening the live target; transactional recheck retained). Known pre-existing limitation outside this change: reading a WAL-format legacy source can create sidecars beside that source. Root checks: build OK; suite excluding the two packed smoke files 1,153 passed / 2 skipped.
 
 ## Specs
 
