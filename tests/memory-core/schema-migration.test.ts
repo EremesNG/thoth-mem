@@ -11,8 +11,8 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { rebuildSessionSummaryProjection } from '../../src/memory-core/session-summaries.js';
 import { stableUuid } from '../../src/memory-core/sqlite/ledger.js';
 import { MemoryService } from '../../src/memory-core/service.js';
-import { migrateCurrentSchema, preV10BackupPath, preV11BackupPath, preV12BackupPath, preV4BackupPath, preV6BackupPath, preV7BackupPath, preV8BackupPath, preV9BackupPath, REVISION_ELEVEN_EMPTY_SESSIONS_SQL, SQLITE_SCHEMA_REVISION } from '../../src/memory-core/sqlite/migrations.js';
-import { CURRENT_SCHEMA_SQL, LEGACY_IMPORT_AUDIT_SCHEMA_SQL, LEGACY_IMPORT_COHORT_SCHEMA_SQL, PROJECT_ALIAS_SCHEMA_SQL, REVISION_FIVE_SCHEMA_SQL, REVISION_FOUR_SCHEMA_SQL, REVISION_SIX_SCHEMA_SQL, REVISION_THREE_SCHEMA_SQL } from '../../src/memory-core/sqlite/schema.js';
+import { migrateCurrentSchema, preV10BackupPath, preV11BackupPath, preV12BackupPath, preV13BackupPath, preV4BackupPath, preV6BackupPath, preV7BackupPath, preV8BackupPath, preV9BackupPath, REVISION_ELEVEN_EMPTY_SESSIONS_SQL, SQLITE_SCHEMA_REVISION } from '../../src/memory-core/sqlite/migrations.js';
+import { LEGACY_IMPORT_AUDIT_SCHEMA_SQL, LEGACY_IMPORT_COHORT_SCHEMA_SQL, PROJECT_ALIAS_SCHEMA_SQL, REVISION_FIVE_SCHEMA_SQL, REVISION_FOUR_SCHEMA_SQL, REVISION_SIX_SCHEMA_SQL, REVISION_THREE_SCHEMA_SQL, REVISION_TWELVE_SCHEMA_SQL } from '../../src/memory-core/sqlite/schema.js';
 
 // Freeze historical summary DDL independently of the current projection.
 function previousSummarySchema(sql: string): string {
@@ -24,7 +24,8 @@ function previousSummarySchema(sql: string): string {
     .replace('OR new.version IS NOT old.version', 'OR new.kind IS NOT old.kind OR new.version IS NOT old.version');
 }
 
-const REVISION_ELEVEN_SCHEMA_SQL = previousSummarySchema(CURRENT_SCHEMA_SQL.replace(/CREATE TABLE sessions\([^;]+;/u,
+const PROJECT_IDENTITY_TABLES = ['project_fingerprints', 'project_key_bindings', 'project_merges'] as const;
+const REVISION_ELEVEN_SCHEMA_SQL = previousSummarySchema(REVISION_TWELVE_SCHEMA_SQL.replace(/CREATE TABLE sessions\([^;]+;/u,
   "CREATE TABLE sessions(id TEXT PRIMARY KEY, project_id TEXT NOT NULL REFERENCES projects(id), root_session_key TEXT NOT NULL, harness TEXT NOT NULL CHECK(harness IN ('opencode','codex','claude','pi','mcp','cli','import')), state TEXT NOT NULL CHECK(state IN ('active','compacted','ended','degraded')), started_at TEXT NOT NULL, ended_at TEXT, next_event_sequence INTEGER NOT NULL DEFAULT 0 CHECK(next_event_sequence >= 0), UNIQUE(project_id, root_session_key, harness));"));
 
 // Only the filesystem boundary is intercepted; SQLite connections and backups remain real.
@@ -318,6 +319,33 @@ function createInterleavedSummaryFixture(path: string): string[] {
   } finally { database.close(); }
 }
 
+function createRevisionTwelveFixture(path: string, memoryCount = 1): void {
+  const database = new Database(path);
+  const at = '2026-10-20T00:00:00.000Z';
+  try {
+    database.pragma('foreign_keys = ON');
+    database.transaction(() => {
+      database.exec(REVISION_TWELVE_SCHEMA_SQL);
+      database.prepare('INSERT INTO schema_migrations VALUES(12,?)').run(at);
+      database.prepare("INSERT INTO projects VALUES('project-1','git:fixture','Fixture',NULL,?,?)").run(at, at);
+      // Generate data in SQL while preserving the real triggers and FTS index.
+      const sequence = 'WITH RECURSIVE rows(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM rows WHERE n<?)';
+      database.prepare(`${sequence}
+        INSERT INTO evidence
+        SELECT 'evidence-'||n,'project-1',NULL,'explicit_save','fixture evidence '||n,'hash-'||n,NULL,?,'{}' FROM rows
+      `).run(memoryCount * 5, at);
+      database.prepare(`${sequence}
+        INSERT INTO memories
+        SELECT 'memory-'||n,'project-1',NULL,'decision','Fixture title '||n,'fixture content '||n,'succeeded','current',?,NULL,NULL,? FROM rows
+      `).run(memoryCount, at, at);
+      database.exec(`
+        INSERT INTO memory_evidence
+        SELECT id,'evidence-'||substr(id,8),'supports' FROM memories;
+      `);
+    })();
+  } finally { database.close(); }
+}
+
 const revisionFixtures = {
   2: createRevisionThreeFixture,
   3: createRevisionThreeFixture,
@@ -329,10 +357,11 @@ const revisionFixtures = {
   9: createRevisionNineFixture,
   10: (path: string) => createEmptySessionFixture(path, 10),
   11: createRevisionElevenFixture,
+  12: createRevisionTwelveFixture,
 };
 const revisionBackupPaths = {
   3: preV4BackupPath, 5: preV6BackupPath, 6: preV7BackupPath, 7: preV8BackupPath,
-  8: preV9BackupPath, 9: preV10BackupPath, 10: preV11BackupPath, 11: preV12BackupPath,
+  8: preV9BackupPath, 9: preV10BackupPath, 10: preV11BackupPath, 11: preV12BackupPath, 12: preV13BackupPath,
 };
 
 afterEach(() => {
@@ -344,13 +373,107 @@ afterEach(() => {
 
 // File-backed backups and VACUUM INTO make these slower than the default timeout under full-suite load.
 describe('SQLite current schema migrations', { timeout: 30_000 }, () => {
+  it('creates project identity tables with scoped observations, exact Git bindings and merge links in revision 13', () => {
+    const database = new Database(':memory:');
+    const at = '2026-10-20T00:00:00.000Z';
+    try {
+      migrateCurrentSchema(database);
+      const project = database.prepare('INSERT INTO projects VALUES(?,?,?,?,?,?)');
+      project.run('one', 'git:one', 'One', null, at, at);
+      project.run('two', 'git:two', 'Two', null, at, at);
+
+      const observe = database.prepare('INSERT INTO project_fingerprints VALUES(?,?,?,?,?)');
+      const remote = 'git.example/owner/repo';
+      for (const id of ['one', 'two']) observe.run(id, 'remote', remote, at, at);
+      observe.run('one', 'root_commit', 'a'.repeat(40), at, at);
+      expect(database.prepare("SELECT project_id FROM project_fingerprints WHERE fingerprint_kind='remote' AND fingerprint_value=? ORDER BY project_id").all(remote)).toEqual([{ project_id: 'one' }, { project_id: 'two' }]);
+      expect(() => observe.run('one', 'remote', remote, at, at)).toThrow(/UNIQUE constraint/u);
+      expect(() => observe.run('one', 'unknown', remote, at, at)).toThrow(/CHECK constraint/u);
+      expect(() => observe.run('missing', 'remote', remote, at, at)).toThrow(/FOREIGN KEY constraint/u);
+      const lookup = database.prepare("EXPLAIN QUERY PLAN SELECT project_id FROM project_fingerprints WHERE fingerprint_kind='remote' AND fingerprint_value=?").get(remote);
+      expect(lookup).toMatchObject({ detail: expect.stringMatching(/USING INDEX .*\(fingerprint_kind=\? AND fingerprint_value=\?\)/u) });
+
+      const bind = database.prepare('INSERT INTO project_key_bindings VALUES(?,?,?,?)');
+      bind.run('git:clone', 'one', 'fingerprint', at);
+      bind.run('git:two', 'one', 'merge', at);
+      expect(() => bind.run('git:clone', 'two', 'merge', at)).toThrow(/UNIQUE constraint/u);
+      expect(() => bind.run('path:clone', 'one', 'fingerprint', at)).toThrow(/CHECK constraint/u);
+      expect(() => bind.run('git:other', 'one', 'alias', at)).toThrow(/CHECK constraint/u);
+      expect(() => bind.run('git:other', 'missing', 'merge', at)).toThrow(/FOREIGN KEY constraint/u);
+
+      const merge = database.prepare('INSERT INTO project_merges VALUES(?,?,?)');
+      merge.run('two', 'one', at);
+      expect(() => merge.run('two', 'one', at)).toThrow(/UNIQUE constraint/u);
+      expect(() => merge.run('one', 'one', at)).toThrow(/CHECK constraint/u);
+      expect(() => merge.run('one', 'missing', at)).toThrow(/FOREIGN KEY constraint/u);
+      expect(() => merge.run('missing', 'one', at)).toThrow(/FOREIGN KEY constraint/u);
+      expect(database.prepare('SELECT max(version) AS version FROM schema_migrations').get()).toEqual({ version: 13 });
+    } finally { database.close(); }
+  });
+
+  it('adds only empty project identity tables when upgrading, then leaves the file untouched on rerun', () => {
+    const path = fixturePath(); createRevisionTwelveFixture(path);
+    const database = new Database(path);
+    const fresh = new Database(':memory:');
+    const schema = (db: Database.Database) => db.prepare<[], { tbl_name: string }>(
+      'SELECT type,name,tbl_name,sql FROM sqlite_master ORDER BY name',
+    ).all();
+    const isIdentityObject = ({ tbl_name }: { tbl_name: string }) => PROJECT_IDENTITY_TABLES.some((table) => table === tbl_name);
+    try {
+      const before = exactLogicalRows(database, ['schema_migrations']);
+      const beforeSchema = schema(database);
+      const backupPath = `${path}.pre-v13.bak`;
+      expect(migrateCurrentSchema(database)).toEqual({
+        fromRevision: 12, toRevision: 13, backups: [{ path: backupPath, status: 'created' }], removedSessions: 0, removedReceipts: 0,
+      });
+      expect(schema(database).filter((object) => !isIdentityObject(object))).toEqual(beforeSchema);
+      expect(exactLogicalRows(database, ['schema_migrations', ...PROJECT_IDENTITY_TABLES])).toBe(before);
+      for (const table of PROJECT_IDENTITY_TABLES) {
+        expect(database.prepare(`SELECT count(*) AS count FROM ${table}`).get()).toEqual({ count: 0 });
+      }
+      migrateCurrentSchema(fresh);
+      expect(schema(database).filter(isIdentityObject)).toEqual(schema(fresh).filter(isIdentityObject));
+      const backup = new Database(backupPath, { readonly: true, fileMustExist: true });
+      try {
+        expect(backup.prepare('SELECT max(version) AS version FROM schema_migrations').get()).toEqual({ version: 12 });
+        expect(exactLogicalRows(backup, ['schema_migrations'])).toBe(before);
+      } finally { backup.close(); }
+      const migratedBytes = readFileSync(path);
+      const backupBytes = readFileSync(backupPath);
+      expect(migrateCurrentSchema(database)).toEqual({ fromRevision: 13, toRevision: 13, backups: [], removedSessions: 0, removedReceipts: 0 });
+      expect(readFileSync(path).equals(migratedBytes)).toBe(true);
+      expect(readFileSync(backupPath).equals(backupBytes)).toBe(true);
+    } finally { fresh.close(); database.close(); }
+  });
+
+  it('upgrades a file with 100,000 evidence rows and 20,000 memories in under five seconds including backup and verification', () => {
+    const path = fixturePath(); createRevisionTwelveFixture(path, 20_000);
+    const database = new Database(path);
+    try {
+      const started = performance.now();
+      const report = migrateCurrentSchema(database);
+      const elapsedMs = performance.now() - started;
+      console.info(`Revision 12->13 synthetic migration: ${elapsedMs.toFixed(1)} ms`);
+      expect(elapsedMs).toBeLessThan(5_000);
+      expect(report).toMatchObject({ fromRevision: 12, toRevision: 13, backups: [{ path: preV13BackupPath(path), status: 'created' }] });
+      const backup = new Database(preV13BackupPath(path), { readonly: true, fileMustExist: true });
+      try {
+        for (const db of [database, backup]) {
+          expect(db.prepare('SELECT count(*) AS count FROM evidence').get()).toEqual({ count: 100_000 });
+          expect(db.prepare('SELECT count(*) AS count FROM memories').get()).toEqual({ count: 20_000 });
+          expect(db.prepare("SELECT count(*) AS count FROM memory_fts WHERE memory_fts MATCH 'fixture'").get()).toEqual({ count: 20_000 });
+        }
+      } finally { backup.close(); }
+    } finally { database.close(); }
+  });
+
   it('unifies interleaved and equal-coverage summaries, preserves linked IDs and matches fresh DDL', () => {
     const path = fixturePath();
     const ids = createInterleavedSummaryFixture(path);
     const database = new Database(path);
     const fresh = new Database(':memory:');
     try {
-      const linkedRows = exactLogicalRows(database, ['sessions', 'session_summaries', 'schema_migrations']);
+      const linkedRows = exactLogicalRows(database, ['sessions', 'session_summaries', 'schema_migrations', ...PROJECT_IDENTITY_TABLES]);
       migrateCurrentSchema(database);
       expect(database.prepare('SELECT id,version,status,supersedes_id FROM session_summaries ORDER BY version').all()).toEqual([
         { id: ids[1], version: 1, status: 'superseded', supersedes_id: null },
@@ -358,14 +481,14 @@ describe('SQLite current schema migrations', { timeout: 30_000 }, () => {
         { id: ids[2], version: 3, status: 'superseded', supersedes_id: ids[0] },
         { id: ids[3], version: 4, status: 'current', supersedes_id: ids[2] },
       ]);
-      expect(exactLogicalRows(database, ['sessions', 'session_summaries', 'schema_migrations'])).toBe(linkedRows);
+      expect(exactLogicalRows(database, ['sessions', 'session_summaries', 'schema_migrations', ...PROJECT_IDENTITY_TABLES])).toBe(linkedRows);
       expect(database.pragma('foreign_key_check')).toEqual([]);
       migrateCurrentSchema(fresh);
       const ddl = (db: Database.Database) => db.prepare("SELECT type,name,sql FROM sqlite_master WHERE tbl_name='session_summaries' ORDER BY type,name").all();
       expect(ddl(database)).toEqual(ddl(fresh));
       expect(database.prepare("SELECT name FROM pragma_table_info('session_summaries') WHERE name='kind'").all()).toEqual([]);
       const after = exactLogicalRows(database);
-      expect(migrateCurrentSchema(database)).toMatchObject({ fromRevision: 12, toRevision: 12, backups: [] });
+      expect(migrateCurrentSchema(database)).toMatchObject({ fromRevision: 13, toRevision: 13, backups: [] });
       expect(exactLogicalRows(database)).toBe(after);
       expect(() => database.prepare('UPDATE session_summaries SET version=99 WHERE id=?').run(ids[3])).toThrow(/immutable/u);
       expect(() => database.prepare('DELETE FROM session_summaries WHERE id=?').run(ids[3])).toThrow(/immutable/u);
@@ -390,22 +513,22 @@ describe('SQLite current schema migrations', { timeout: 30_000 }, () => {
     const database = new Database(path);
     const fresh = new Database(':memory:');
     try {
-      const others = exactLogicalRows(database, ['sessions', 'schema_migrations']);
+      const others = exactLogicalRows(database, ['sessions', 'schema_migrations', ...PROJECT_IDENTITY_TABLES]);
       const sessions = database.prepare('SELECT id,project_id,root_session_key,harness,started_at,next_event_sequence FROM sessions ORDER BY id').all();
-      expect(migrateCurrentSchema(database)).toEqual({ fromRevision: 11, toRevision: 12, backups: [{ path: preV12BackupPath(path), status: 'created' }], removedSessions: 0, removedReceipts: 0 });
+      expect(migrateCurrentSchema(database)).toEqual({ fromRevision: 11, toRevision: 13, backups: [{ path: preV12BackupPath(path), status: 'created' }, { path: preV13BackupPath(path), status: 'created' }], removedSessions: 0, removedReceipts: 0 });
       expect(database.prepare("SELECT name FROM pragma_table_info('sessions')").all()).toEqual(['id', 'project_id', 'root_session_key', 'harness', 'started_at', 'next_event_sequence'].map((name) => ({ name })));
       expect(database.prepare('SELECT * FROM sessions ORDER BY id').all()).toEqual(sessions);
-      expect(exactLogicalRows(database, ['sessions', 'schema_migrations'])).toBe(others);
+      expect(exactLogicalRows(database, ['sessions', 'schema_migrations', ...PROJECT_IDENTITY_TABLES])).toBe(others);
       migrateCurrentSchema(fresh);
       const ddl = (db: Database.Database) => (db.prepare("SELECT sql FROM sqlite_master WHERE name='sessions'").get() as { sql: string }).sql;
       expect(ddl(database)).toBe(ddl(fresh));
       const after = exactLogicalRows(database);
-      expect(migrateCurrentSchema(database)).toEqual({ fromRevision: 12, toRevision: 12, backups: [], removedSessions: 0, removedReceipts: 0 });
+      expect(migrateCurrentSchema(database)).toEqual({ fromRevision: 13, toRevision: 13, backups: [], removedSessions: 0, removedReceipts: 0 });
       expect(exactLogicalRows(database)).toBe(after);
       const backup = new Database(preV12BackupPath(path), { readonly: true });
       try {
         expect(backup.prepare('SELECT max(version) AS version FROM schema_migrations').get()).toEqual({ version: 11 });
-        expect(exactLogicalRows(backup, ['sessions', 'schema_migrations'])).toBe(others);
+        expect(exactLogicalRows(backup, ['sessions', 'schema_migrations', ...PROJECT_IDENTITY_TABLES])).toBe(others);
       } finally { backup.close(); }
     } finally { fresh.close(); database.close(); }
   });
@@ -425,7 +548,7 @@ describe('SQLite current schema migrations', { timeout: 30_000 }, () => {
       expect(database.pragma('foreign_keys', { simple: true })).toBe(1);
       expect(existsSync(preV12BackupPath(path))).toBe(true);
       database.exec('DROP TRIGGER reject_revision_twelve');
-      expect(migrateCurrentSchema(database)).toMatchObject({ fromRevision: 11, toRevision: 12, backups: [{ path: preV12BackupPath(path), status: 'verified' }] });
+      expect(migrateCurrentSchema(database)).toMatchObject({ fromRevision: 11, toRevision: 13, backups: [{ path: preV12BackupPath(path), status: 'verified' }, { path: preV13BackupPath(path), status: 'created' }] });
     } finally { contender.close(); database.close(); }
   });
 
@@ -557,7 +680,7 @@ describe('SQLite current schema migrations', { timeout: 30_000 }, () => {
         expect(exactLogicalRows(database)).toBe(before);
       } else {
         expect(migrateCurrentSchema(database)).toMatchObject({
-          backups: [{ path: preV11BackupPath(path), status: 'verified' }, { path: preV12BackupPath(path), status: 'created' }], removedSessions: 3, removedReceipts: 9,
+          backups: [{ path: preV11BackupPath(path), status: 'verified' }, { path: preV12BackupPath(path), status: 'created' }, { path: preV13BackupPath(path), status: 'created' }], removedSessions: 3, removedReceipts: 9,
         });
       }
       expect(readFileSync(preV11BackupPath(path))).toEqual(winnerBytes);
@@ -585,17 +708,17 @@ describe('SQLite current schema migrations', { timeout: 30_000 }, () => {
     try {
       let winnerApplied = false;
       const report = migrateCurrentSchema(database, { afterRevisionNineBackupVerified: () => {
-        expect(migrateCurrentSchema(winner)).toMatchObject({ fromRevision: 9, toRevision: 12, removedSessions: 2, removedReceipts: 6 });
+        expect(migrateCurrentSchema(winner)).toMatchObject({ fromRevision: 9, toRevision: 13, removedSessions: 2, removedReceipts: 6 });
         winnerApplied = true;
       } });
       expect(winnerApplied).toBe(true);
-      expect(report).toMatchObject({ fromRevision: 9, toRevision: 12, removedSessions: 0, removedReceipts: 0 });
-      expect(database.prepare('SELECT version FROM schema_migrations WHERE version>=9 ORDER BY version').all()).toEqual([{ version: 9 }, { version: 10 }, { version: 11 }, { version: 12 }]);
+      expect(report).toMatchObject({ fromRevision: 9, toRevision: 13, removedSessions: 0, removedReceipts: 0 });
+      expect(database.prepare('SELECT version FROM schema_migrations WHERE version>=9 ORDER BY version').all()).toEqual([{ version: 9 }, { version: 10 }, { version: 11 }, { version: 12 }, { version: 13 }]);
       expect(database.pragma('foreign_key_check')).toEqual([]);
     } finally { winner.close(); database.close(); }
   });
 
-  it.each([3, 5, 6, 7, 8, 9, 10, 11] as const)('reuses the winner when revision %i advances after the absent-backup check but before VACUUM', async (revision) => {
+  it.each([3, 5, 6, 7, 8, 9, 10, 11, 12] as const)('reuses the winner when revision %i advances after the absent-backup check but before VACUUM', async (revision) => {
     const path = fixturePath();
     revisionFixtures[revision](path);
     const database = new Database(path);
@@ -614,10 +737,10 @@ describe('SQLite current schema migrations', { timeout: 30_000 }, () => {
     });
     try {
       expect(migrateCurrentSchema(database)).toEqual({
-        fromRevision: revision, toRevision: 12, backups: [{ path: backupPath, status: 'verified' }], removedSessions: 0, removedReceipts: 0,
+        fromRevision: revision, toRevision: 13, backups: [{ path: backupPath, status: 'verified' }], removedSessions: 0, removedReceipts: 0,
       });
       expect(winnerApplied).toBe(true);
-      expect(database.prepare('SELECT max(version) AS version FROM schema_migrations').get()).toEqual({ version: 12 });
+      expect(database.prepare('SELECT max(version) AS version FROM schema_migrations').get()).toEqual({ version: 13 });
       const backup = new Database(backupPath, { readonly: true, fileMustExist: true });
       try {
         expect(backup.prepare('SELECT max(version) AS version FROM schema_migrations').get()).toEqual({ version: revision });
@@ -628,18 +751,19 @@ describe('SQLite current schema migrations', { timeout: 30_000 }, () => {
     } finally { winner.close(); database.close(); }
   });
 
-  it.each([2, 3, 4, 5, 6, 7, 8, 9, 10, 11] as const)('rechecks revision %i under the immediate lock and continues after a winner applies the next revision', (revision) => {
+  it.each([2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12] as const)('rechecks revision %i under the immediate lock and continues after a winner applies the next revision', (revision) => {
     const path = fixturePath();
     revisionFixtures[revision](path);
     const winner = new Database(path);
     if (revision === 2) winner.prepare('UPDATE schema_migrations SET version=2 WHERE version=3').run();
     const previousRevisions = winner.prepare('SELECT version FROM schema_migrations ORDER BY version').all();
-    if (revision < 11) winner.exec(`CREATE TRIGGER pause_winner BEFORE INSERT ON schema_migrations WHEN new.version=${revision + 2} BEGIN SELECT RAISE(ABORT, 'pause winner'); END;`);
+    const hasLaterStep = revision + 1 < SQLITE_SCHEMA_REVISION;
+    if (hasLaterStep) winner.exec(`CREATE TRIGGER pause_winner BEFORE INSERT ON schema_migrations WHEN new.version=${revision + 2} BEGIN SELECT RAISE(ABORT, 'pause winner'); END;`);
     let winnerApplied = false;
     const database = new Database(path, { verbose: (sql) => {
       if (sql !== 'BEGIN IMMEDIATE' || winnerApplied) return;
       winnerApplied = true;
-      if (revision < 11) {
+      if (hasLaterStep) {
         expect(() => migrateCurrentSchema(winner)).toThrow(/pause winner/u);
         winner.exec('DROP TRIGGER pause_winner');
       } else {
@@ -650,8 +774,8 @@ describe('SQLite current schema migrations', { timeout: 30_000 }, () => {
     try {
       const report = migrateCurrentSchema(database);
       expect(winnerApplied).toBe(true);
-      expect(report).toMatchObject({ fromRevision: revision, toRevision: 12, ...(revision === 10 ? { removedSessions: 0, removedReceipts: 0 } : {}) });
-      expect(database.prepare('SELECT version FROM schema_migrations ORDER BY version').all()).toEqual([...previousRevisions, ...Array.from({ length: 12 - revision }, (_, index) => ({ version: revision + index + 1 }))]);
+      expect(report).toMatchObject({ fromRevision: revision, toRevision: 13, ...(revision === 10 ? { removedSessions: 0, removedReceipts: 0 } : {}) });
+      expect(database.prepare('SELECT version FROM schema_migrations ORDER BY version').all()).toEqual([...previousRevisions, ...Array.from({ length: SQLITE_SCHEMA_REVISION - revision }, (_, index) => ({ version: revision + index + 1 }))]);
       expect(database.pragma('foreign_keys', { simple: true })).toBe(1);
       expect(database.pragma('foreign_key_check')).toEqual([]);
     } finally { winner.close(); database.close(); }
@@ -706,7 +830,7 @@ describe('SQLite current schema migrations', { timeout: 30_000 }, () => {
           expect(outcome.error.code).toMatch(/^SQLITE_BUSY/u);
           expect(outcome.error.message).toMatch(/busy|locked/iu);
           expect(outcome.error.message.length).toBeLessThan(300);
-        } else expect(outcome.report?.toRevision).toBe(12);
+        } else expect(outcome.report?.toRevision).toBe(13);
       }
       const database = new Database(path);
       const backup = new Database(preV11BackupPath(path), { readonly: true, fileMustExist: true });
@@ -733,16 +857,17 @@ describe('SQLite current schema migrations', { timeout: 30_000 }, () => {
     try {
       expect(migrateCurrentSchema(database)).toEqual({
         fromRevision: revision,
-        toRevision: 12,
+        toRevision: 13,
         backups: [
           ...(revision === 9 ? [{ path: preV10BackupPath(path), status: 'created' }] : []),
           { path: preV11BackupPath(path), status: 'created' },
           { path: preV12BackupPath(path), status: 'created' },
+          { path: preV13BackupPath(path), status: 'created' },
         ],
         removedSessions: revision === 9 ? 2 : 3,
         removedReceipts: revision === 9 ? 6 : 9,
       });
-      expect(migrateCurrentSchema(database)).toEqual({ fromRevision: 12, toRevision: 12, backups: [], removedSessions: 0, removedReceipts: 0 });
+      expect(migrateCurrentSchema(database)).toEqual({ fromRevision: 13, toRevision: 13, backups: [], removedSessions: 0, removedReceipts: 0 });
     } finally { database.close(); }
   });
 
@@ -752,12 +877,12 @@ describe('SQLite current schema migrations', { timeout: 30_000 }, () => {
     const migrated = new MemoryService({ databasePath: path });
     try {
       expect(migrated.migrationReport).toEqual({
-        fromRevision: 10, toRevision: 12,
-        backups: [{ path: preV11BackupPath(path), status: 'verified' }, { path: preV12BackupPath(path), status: 'created' }],
+        fromRevision: 10, toRevision: 13,
+        backups: [{ path: preV11BackupPath(path), status: 'verified' }, { path: preV12BackupPath(path), status: 'created' }, { path: preV13BackupPath(path), status: 'created' }],
         removedSessions: 3, removedReceipts: 9,
       });
     } finally { migrated.close(); }
-    const noOp = { fromRevision: 12, toRevision: 12, backups: [], removedSessions: 0, removedReceipts: 0 };
+    const noOp = { fromRevision: 13, toRevision: 13, backups: [], removedSessions: 0, removedReceipts: 0 };
     for (const databasePath of [path, fixturePath(), ':memory:']) {
       const service = new MemoryService({ databasePath });
       try { expect(service.migrationReport).toEqual(noOp); }
@@ -790,7 +915,7 @@ describe('SQLite current schema migrations', { timeout: 30_000 }, () => {
   it.each([9, 10] as const)('removes only unreferenced non-import sessions from revision %i with an exact backup and idempotent reopen', (revision) => {
     const path = fixturePath(); createEmptySessionFixture(path, revision);
     const database = new Database(path);
-    const beforeOtherRows = exactLogicalRows(database, ['schema_migrations', 'sessions', 'lifecycle_receipts']);
+    const beforeOtherRows = exactLogicalRows(database, ['schema_migrations', 'sessions', 'lifecycle_receipts', ...PROJECT_IDENTITY_TABLES]);
     const emptyIds = ['empty-codex', 'empty-opencode', 'empty-pi'];
     const beforeSessions = database.prepare('SELECT * FROM sessions ORDER BY id').all() as Array<{ id: string; state: string; ended_at: string | null }>;
     const beforeReceipts = database.prepare('SELECT * FROM lifecycle_receipts ORDER BY harness,project_id,root_session_key,event_key,operation').all() as Array<{ root_session_key: string; harness: string; project_id: string }>;
@@ -799,8 +924,8 @@ describe('SQLite current schema migrations', { timeout: 30_000 }, () => {
       migrateCurrentSchema(database);
       expect(database.prepare('SELECT * FROM sessions ORDER BY id').all()).toEqual(beforeSessions.filter((row) => !emptyIds.includes(row.id)).map(({ state, ended_at, ...row }) => row));
       expect(database.prepare('SELECT * FROM lifecycle_receipts ORDER BY harness,project_id,root_session_key,event_key,operation').all()).toEqual(beforeReceipts.filter((row) => !removedRoots.has(`${row.harness}:${row.project_id}:${row.root_session_key}`)));
-      expect(exactLogicalRows(database, ['schema_migrations', 'sessions', 'lifecycle_receipts'])).toBe(beforeOtherRows);
-      expect(database.prepare('SELECT version FROM schema_migrations WHERE version>=9 ORDER BY version').all()).toEqual([{ version: 9 }, { version: 10 }, { version: 11 }, { version: 12 }].filter((row) => row.version >= revision));
+      expect(exactLogicalRows(database, ['schema_migrations', 'sessions', 'lifecycle_receipts', ...PROJECT_IDENTITY_TABLES])).toBe(beforeOtherRows);
+      expect(database.prepare('SELECT version FROM schema_migrations WHERE version>=9 ORDER BY version').all()).toEqual([{ version: 9 }, { version: 10 }, { version: 11 }, { version: 12 }, { version: 13 }].filter((row) => row.version >= revision));
       expect(database.prepare("SELECT memory_id FROM memory_fts WHERE memory_fts MATCH 'search*'").all()).toEqual([{ memory_id: 'memory-1' }]);
       expect(database.pragma('foreign_key_check')).toEqual([]);
       expect(database.pragma('integrity_check')).toEqual([{ integrity_check: 'ok' }]);
@@ -813,7 +938,7 @@ describe('SQLite current schema migrations', { timeout: 30_000 }, () => {
       expect(backup.prepare('SELECT max(version) AS version FROM schema_migrations').get()).toEqual({ version: 10 });
       expect(backup.prepare('SELECT * FROM sessions ORDER BY id').all()).toEqual(beforeSessions);
       expect(backup.prepare('SELECT * FROM lifecycle_receipts ORDER BY harness,project_id,root_session_key,event_key,operation').all()).toEqual(beforeReceipts);
-      expect(exactLogicalRows(backup, ['schema_migrations', 'sessions', 'lifecycle_receipts'])).toBe(beforeOtherRows);
+      expect(exactLogicalRows(backup, ['schema_migrations', 'sessions', 'lifecycle_receipts', ...PROJECT_IDENTITY_TABLES])).toBe(beforeOtherRows);
       expect(backup.pragma('integrity_check')).toEqual([{ integrity_check: 'ok' }]);
     } finally { backup.close(); }
   });
@@ -840,7 +965,7 @@ describe('SQLite current schema migrations', { timeout: 30_000 }, () => {
       expect(database.prepare('SELECT count(*) AS count FROM evidence').get()).toEqual({ count: 25_100 });
       expect(database.prepare('SELECT count(*) AS count FROM legacy_import_rows').get()).toEqual({ count: 30_000 });
       expect(database.pragma('foreign_key_check')).toEqual([]);
-      expect(database.prepare('SELECT max(version) AS version FROM schema_migrations').get()).toEqual({ version: 12 });
+      expect(database.prepare('SELECT max(version) AS version FROM schema_migrations').get()).toEqual({ version: 13 });
       expect(existsSync(preV11BackupPath(path))).toBe(true);
     } finally { database.close(); }
   });
@@ -849,19 +974,19 @@ describe('SQLite current schema migrations', { timeout: 30_000 }, () => {
     const path = fixturePath(); createScaleSessionFixture(path, 11);
     const database = new Database(path);
     try {
-      const others = exactLogicalRows(database, ['sessions', 'schema_migrations']);
+      const others = exactLogicalRows(database, ['sessions', 'schema_migrations', ...PROJECT_IDENTITY_TABLES]);
       const sessions = database.prepare('SELECT id,project_id,root_session_key,harness,started_at,next_event_sequence FROM sessions ORDER BY id').all();
       expect(database.prepare('SELECT DISTINCT state FROM sessions').all()).toHaveLength(4);
       const started = performance.now();
       const report = migrateCurrentSchema(database);
       const elapsedMs = performance.now() - started;
-      console.info(`Revision 11->12 synthetic migration: ${elapsedMs.toFixed(1)} ms`);
+      console.info(`Revision 11->13 synthetic migration: ${elapsedMs.toFixed(1)} ms`);
       expect(elapsedMs).toBeLessThan(15_000);
-      expect(report).toMatchObject({ fromRevision: 11, toRevision: 12, backups: [{ path: preV12BackupPath(path), status: 'created' }], removedSessions: 0, removedReceipts: 0 });
+      expect(report).toMatchObject({ fromRevision: 11, toRevision: 13, backups: [{ path: preV12BackupPath(path), status: 'created' }, { path: preV13BackupPath(path), status: 'created' }], removedSessions: 0, removedReceipts: 0 });
       expect(database.prepare('SELECT * FROM sessions ORDER BY id').all()).toEqual(sessions);
       expect(sessions).toHaveLength(8_000);
       expect(database.prepare("SELECT count(*) AS count FROM session_summaries WHERE version=1 AND status='current'").get()).toEqual({ count: 100 });
-      expect(exactLogicalRows(database, ['sessions', 'schema_migrations'])).toBe(others);
+      expect(exactLogicalRows(database, ['sessions', 'schema_migrations', ...PROJECT_IDENTITY_TABLES])).toBe(others);
       expect(database.pragma('integrity_check')).toEqual([{ integrity_check: 'ok' }]);
       expect(database.pragma('foreign_key_check')).toEqual([]);
     } finally { database.close(); }
@@ -908,7 +1033,7 @@ describe('SQLite current schema migrations', { timeout: 30_000 }, () => {
       expect(existsSync(preV11BackupPath(path))).toBe(true);
       database.exec('DROP TRIGGER reject_revision_eleven');
       migrateCurrentSchema(database);
-      expect(database.prepare('SELECT max(version) AS version FROM schema_migrations').get()).toEqual({ version: 12 });
+      expect(database.prepare('SELECT max(version) AS version FROM schema_migrations').get()).toEqual({ version: 13 });
     } finally { database.close(); }
   });
 
@@ -950,15 +1075,15 @@ describe('SQLite current schema migrations', { timeout: 30_000 }, () => {
     const database = new Database(path);
     const contender = new Database(path); contender.pragma('busy_timeout = 1');
     const beforeAllRows = exactLogicalRows(database);
-    const beforeAuthoritativeRows = exactLogicalRows(database, ['schema_migrations', 'sessions']);
+    const beforeAuthoritativeRows = exactLogicalRows(database, ['schema_migrations', 'sessions', ...PROJECT_IDENTITY_TABLES]);
     try {
       const before = database.prepare('SELECT id,project_id,root_session_key,harness,started_at,next_event_sequence FROM sessions ORDER BY id').all();
       migrateCurrentSchema(database, { afterRevisionNineTableRebuilt: () => {
         expect(() => contender.prepare('INSERT INTO projects VALUES(?,?,?,?,?,?)').run('concurrent', 'concurrent', 'Concurrent', null, '2026-09-03T00:00:00.000Z', '2026-09-03T00:00:00.000Z')).toThrow(/locked|busy/iu);
       } });
       expect(database.prepare('SELECT * FROM sessions ORDER BY id').all()).toEqual(before);
-      expect(exactLogicalRows(database, ['schema_migrations', 'sessions'])).toBe(beforeAuthoritativeRows);
-      expect(database.prepare('SELECT max(version) AS version FROM schema_migrations').get()).toEqual({ version: 12 });
+      expect(exactLogicalRows(database, ['schema_migrations', 'sessions', ...PROJECT_IDENTITY_TABLES])).toBe(beforeAuthoritativeRows);
+      expect(database.prepare('SELECT max(version) AS version FROM schema_migrations').get()).toEqual({ version: 13 });
       expect(() => database.prepare('INSERT INTO sessions VALUES(?,?,?,?,?,?)').run('pi-session', 'project-1', 'pi-root', 'pi', '2026-09-03T00:00:00.000Z', 0)).not.toThrow();
       expect(database.pragma('foreign_key_check')).toEqual([]);
       expect(() => migrateCurrentSchema(database)).not.toThrow();
@@ -1028,7 +1153,7 @@ describe('SQLite current schema migrations', { timeout: 30_000 }, () => {
     const database = new Database(path);
     try {
       migrateCurrentSchema(database);
-      expect(SQLITE_SCHEMA_REVISION).toBe(12);
+      expect(SQLITE_SCHEMA_REVISION).toBe(13);
       expect(database.prepare('SELECT import_id,cohort_sequence FROM legacy_import_cohorts ORDER BY cohort_sequence').all()).toEqual([
         { import_id: 'import-a', cohort_sequence: 1 },
         { import_id: 'import-z', cohort_sequence: 2 },
@@ -1045,8 +1170,8 @@ describe('SQLite current schema migrations', { timeout: 30_000 }, () => {
     const database = new Database(path);
     try {
       migrateCurrentSchema(database);
-      expect(SQLITE_SCHEMA_REVISION).toBe(12);
-      expect(database.prepare('SELECT version FROM schema_migrations ORDER BY version').all()).toEqual([{ version: 5 }, { version: 6 }, { version: 7 }, { version: 8 }, { version: 9 }, { version: 10 }, { version: 11 }, { version: 12 }]);
+      expect(SQLITE_SCHEMA_REVISION).toBe(13);
+      expect(database.prepare('SELECT version FROM schema_migrations ORDER BY version').all()).toEqual([{ version: 5 }, { version: 6 }, { version: 7 }, { version: 8 }, { version: 9 }, { version: 10 }, { version: 11 }, { version: 12 }, { version: 13 }]);
       expect(database.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name IN ('observations','observation_facets','observation_supports','observation_reviews','observation_review_supports','observation_promotions','observation_receipts') ORDER BY name").all()).toHaveLength(7);
       for (const table of ['observations', 'observation_facets', 'observation_supports', 'observation_reviews', 'observation_review_supports', 'observation_promotions', 'observation_receipts']) {
         expect(database.prepare(`SELECT count(*) AS count FROM ${table}`).get()).toEqual({ count: 0 });
@@ -1084,14 +1209,14 @@ describe('SQLite current schema migrations', { timeout: 30_000 }, () => {
     } finally { source.close(); }
     expect(existsSync(preV6BackupPath(path))).toBe(true);
   });
-  it('creates revision 12 directly with aliases, observation projections, import audit state, and shared prefix indexes', () => {
+  it('creates revision 13 directly with aliases, observation projections, import audit state, and shared prefix indexes', () => {
     const path = fixturePath();
     for (const target of [path, ':memory:']) {
       const database = new Database(target);
       try {
         migrateCurrentSchema(database);
-        expect(SQLITE_SCHEMA_REVISION).toBe(12);
-        expect(database.prepare('SELECT max(version) AS version FROM schema_migrations').get()).toEqual({ version: 12 });
+        expect(SQLITE_SCHEMA_REVISION).toBe(13);
+        expect(database.prepare('SELECT max(version) AS version FROM schema_migrations').get()).toEqual({ version: 13 });
         expect(database.prepare("SELECT count(*) AS count FROM sqlite_master WHERE type='table' AND name='project_aliases'").get()).toEqual({ count: 1 });
         expect(database.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name IN ('legacy_imports','legacy_project_mappings','legacy_import_rows') ORDER BY name").all()).toHaveLength(3);
         expect(database.prepare("SELECT count(*) AS count FROM sqlite_master WHERE type='table' AND name='legacy_import_cohorts'").get()).toEqual({ count: 1 });
@@ -1116,7 +1241,7 @@ describe('SQLite current schema migrations', { timeout: 30_000 }, () => {
     const database = new Database(path);
     try {
       migrateCurrentSchema(database);
-      expect(database.prepare('SELECT version FROM schema_migrations ORDER BY version').all()).toEqual([{ version: 3 }, { version: 4 }, { version: 5 }, { version: 6 }, { version: 7 }, { version: 8 }, { version: 9 }, { version: 10 }, { version: 11 }, { version: 12 }]);
+      expect(database.prepare('SELECT version FROM schema_migrations ORDER BY version').all()).toEqual([{ version: 3 }, { version: 4 }, { version: 5 }, { version: 6 }, { version: 7 }, { version: 8 }, { version: 9 }, { version: 10 }, { version: 11 }, { version: 12 }, { version: 13 }]);
       expect(database.prepare('SELECT next_event_sequence FROM sessions WHERE id=?').get('session-1')).toEqual({ next_event_sequence: 0 });
       expect(database.prepare('SELECT count(*) AS count FROM session_events').get()).toEqual({ count: 0 });
       expect(database.prepare('SELECT count(*) AS count FROM session_summaries').get()).toEqual({ count: 0 });
@@ -1140,7 +1265,7 @@ describe('SQLite current schema migrations', { timeout: 30_000 }, () => {
     const database = new Database(path);
     try {
       migrateCurrentSchema(database);
-      expect(database.prepare('SELECT version FROM schema_migrations ORDER BY version').all()).toEqual([{ version: 4 }, { version: 5 }, { version: 6 }, { version: 7 }, { version: 8 }, { version: 9 }, { version: 10 }, { version: 11 }, { version: 12 }]);
+      expect(database.prepare('SELECT version FROM schema_migrations ORDER BY version').all()).toEqual([{ version: 4 }, { version: 5 }, { version: 6 }, { version: 7 }, { version: 8 }, { version: 9 }, { version: 10 }, { version: 11 }, { version: 12 }, { version: 13 }]);
       expect(database.prepare('SELECT id,content FROM memories').get()).toEqual({ id: 'memory-1', content: 'searchable migration marker café' });
       expect(database.prepare("SELECT memory_id FROM memory_fts WHERE memory_fts MATCH 'migra*'").all()).toEqual([{ memory_id: 'memory-1' }]);
       expect(database.prepare("SELECT sql FROM sqlite_master WHERE type='table' AND name='memory_fts'").get()).toMatchObject({ sql: expect.stringContaining("prefix='2 3 4 5 6 7 8 9 10 11 12'") });
@@ -1236,7 +1361,7 @@ describe('SQLite current schema migrations', { timeout: 30_000 }, () => {
     const database = new Database(path);
     try {
       migrateCurrentSchema(database);
-      expect(database.prepare('SELECT version FROM schema_migrations ORDER BY version').all()).toEqual([{ version: 6 }, { version: 7 }, { version: 8 }, { version: 9 }, { version: 10 }, { version: 11 }, { version: 12 }]);
+      expect(database.prepare('SELECT version FROM schema_migrations ORDER BY version').all()).toEqual([{ version: 6 }, { version: 7 }, { version: 8 }, { version: 9 }, { version: 10 }, { version: 11 }, { version: 12 }, { version: 13 }]);
       expect(database.prepare("SELECT sql FROM sqlite_master WHERE type='table' AND name='project_aliases'").get()).toMatchObject({ sql: expect.stringContaining('alias_key TEXT PRIMARY KEY') });
       expect(database.prepare('SELECT count(*) AS count FROM project_aliases').get()).toEqual({ count: 0 });
       expect(database.prepare("SELECT memory_id FROM memory_fts WHERE memory_fts MATCH 'revision'").all()).toEqual([{ memory_id: 'memory-1' }]);
@@ -1279,7 +1404,7 @@ describe('SQLite current schema migrations', { timeout: 30_000 }, () => {
     const database = new Database(path);
     try {
       migrateCurrentSchema(database);
-      expect(database.prepare('SELECT version FROM schema_migrations ORDER BY version').all()).toEqual([{ version: 7 }, { version: 8 }, { version: 9 }, { version: 10 }, { version: 11 }, { version: 12 }]);
+      expect(database.prepare('SELECT version FROM schema_migrations ORDER BY version').all()).toEqual([{ version: 7 }, { version: 8 }, { version: 9 }, { version: 10 }, { version: 11 }, { version: 12 }, { version: 13 }]);
       expect(database.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name IN ('legacy_imports','legacy_project_mappings','legacy_import_rows') ORDER BY name").all()).toEqual([
         { name: 'legacy_import_rows' }, { name: 'legacy_imports' }, { name: 'legacy_project_mappings' },
       ]);
@@ -1326,7 +1451,7 @@ describe('SQLite current schema migrations', { timeout: 30_000 }, () => {
     try {
       retry.exec('DROP TRIGGER reject_revision_eight');
       expect(() => migrateCurrentSchema(retry)).not.toThrow();
-      expect(retry.prepare('SELECT max(version) AS version FROM schema_migrations').get()).toEqual({ version: 12 });
+      expect(retry.prepare('SELECT max(version) AS version FROM schema_migrations').get()).toEqual({ version: 13 });
     } finally { retry.close(); }
   });
 
