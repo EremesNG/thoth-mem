@@ -24,6 +24,7 @@ import {
   type ListObservationsResult,
   type ObservationRecord,
   type ObservationSupportMetadata,
+  type ProjectAdmissionPolicy,
   type PromoteObservationInput,
   type PromoteObservationResult,
   type RecallItem,
@@ -50,7 +51,7 @@ import { sanitizePrivateContent } from './privacy.js';
 import { canonicalizeSessionSummary, insertSessionSummaryProjection, sessionSummaryFromId } from './session-summaries.js';
 import { buildDerivedSessionSummary, deriveSessionSummary, parseHostCompactionClaims } from './session-summary-derivation.js';
 import { DEFAULT_LEXICAL_QUERY_STRATEGY, STABLE_LEXICAL_QUERY_STRATEGY, buildFtsQueryPlan, surgicalSnippet, surgicalSnippetWithMetrics, type LexicalQueryPlan, type LexicalQueryStrategyId } from './sqlite/fts.js';
-import { appendSessionEvent, canonicalProjectId, ensureProject, ensureSession, eventForEvidence, evidenceFromRow, hashContent, hydrateMemoryRows, listProjectMergeCandidates, memoryFromRow, now, previousSessionByActivity, projectGroupIds, projectIdReadScope, projectIdentityFromId, projectReadScope, projectSessionFilter, resolveProjectIdentityKey, resolveProjectMergeSelector, resolveSession, sessionActivityWatermark, stableUuid, type ProjectMergeCandidate, type StoredProjectIdentity } from './sqlite/ledger.js';
+import { appendSessionEvent, canonicalProjectId, ensureProject, ensureSaveProject, ensureSession, eventForEvidence, evidenceFromRow, hashContent, hydrateMemoryRows, listProjectMergeCandidates, memoryFromRow, now, previousSessionByActivity, projectGroupIds, projectIdReadScope, projectIdentityFromId, projectReadScope, projectSessionFilter, resolveProjectIdentityKey, resolveProjectMergeSelector, resolveSession, sessionActivityWatermark, stableUuid, type ProjectMergeCandidate, type StoredProjectIdentity } from './sqlite/ledger.js';
 import { ensureBackup, migrateCurrentSchema, MigrationError, SQLITE_SCHEMA_REVISION, type MigrationBackup, type MigrationReport } from './sqlite/migrations.js';
 import { fuseLexicalRanks } from './retrieval/rank-fusion.js';
 import { ProjectionRegistry } from './retrieval/projections.js';
@@ -589,7 +590,7 @@ export class MemoryService {
     })();
   }
 
-  save(input: SaveMemoryInput): SaveMemoryResult {
+  save(input: SaveMemoryInput, policy?: ProjectAdmissionPolicy): SaveMemoryResult {
     validateSaveTaxonomy(input);
     const hasStructuredSupport = input.evidence.metadata !== undefined
       && (Object.hasOwn(input.evidence.metadata, 'observation_validation') || Object.hasOwn(input.evidence.metadata, 'observation_review_attestation'));
@@ -601,7 +602,7 @@ export class MemoryService {
       throw new Error('Structured observation support requires verified session identity, event key, and evidence without memory');
     }
     return this.database.transaction((): SaveMemoryResult => {
-      const projectId = ensureProject(this.database, input.project);
+      const projectId = ensureSaveProject(this.database, input.project, policy);
       const evidenceContent = sanitizePrivateContent(input.evidence.content);
       const filteredMemory = input.memory ? {
         ...input.memory,
@@ -654,13 +655,13 @@ export class MemoryService {
     }).immediate();
   }
 
-  submitObservation(input: SubmitObservationInput): SubmitObservationResult {
+  submitObservation(input: SubmitObservationInput, policy?: ProjectAdmissionPolicy): SubmitObservationResult {
     const canonical = canonicalizeObservation(input.observation);
     if (!input.eventKey.trim()) throw new Error('Observation event key is required');
     if (canonical.input.scope === 'session' && !input.session) throw new Error('Session-scoped observation requires verified session identity');
     if (input.session?.harness === 'import') throw new Error('Import sessions cannot submit observations');
     return this.database.transaction((): SubmitObservationResult => {
-      const projectId = ensureProject(this.database, input.project);
+      const projectId = ensureSaveProject(this.database, input.project, policy);
       const payloadHash = hashContent(canonical.canonicalJson);
       const receipt = findObservationReceipt(this.database, projectId, 'candidate', input.eventKey);
       if (receipt) {
@@ -745,12 +746,12 @@ export class MemoryService {
     return page();
   }
 
-  reviewObservation(input: ReviewObservationInput): ReviewObservationResult {
+  reviewObservation(input: ReviewObservationInput, policy?: ProjectAdmissionPolicy): ReviewObservationResult {
     const canonical = canonicalizeObservationReview(input.review);
     if (!input.eventKey.trim()) throw new Error('Observation review event key is required');
     if (input.session.harness === 'import') throw new Error('Import sessions cannot review observations');
     return this.database.transaction((): ReviewObservationResult => {
-      const projectId = ensureProject(this.database, input.project);
+      const projectId = ensureSaveProject(this.database, input.project, policy);
       const payloadHash = hashContent(canonical.canonicalJson);
       const receipt = findObservationReceipt(this.database, projectId, 'review', input.eventKey);
       if (receipt) {
@@ -783,11 +784,11 @@ export class MemoryService {
     }).immediate();
   }
 
-  promoteObservation(input: PromoteObservationInput): PromoteObservationResult {
+  promoteObservation(input: PromoteObservationInput, policy?: ProjectAdmissionPolicy): PromoteObservationResult {
     if (!input.eventKey.trim() || !input.observationId.trim()) throw new Error('Observation promotion requires event and observation IDs');
     if (input.session.harness === 'import') throw new Error('Import sessions cannot promote observations');
     return this.database.transaction((): PromoteObservationResult => {
-      const projectId = ensureProject(this.database, input.project);
+      const projectId = ensureSaveProject(this.database, input.project, policy);
       const payloadHash = hashContent(JSON.stringify({ observationId: input.observationId }));
       const receipt = findObservationReceipt(this.database, projectId, 'promotion', input.eventKey);
       if (receipt) {

@@ -4,6 +4,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
+import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
 import { describe, expect, it, vi } from 'vitest';
 
 import { createMcpChildClient, type McpChildConnection as PiMcpConnection } from '../../src/integration/mcp-child-client.js';
@@ -201,6 +202,31 @@ describe('shared owned MCP client', () => {
     controller.abort();
     await expect(pending).rejects.toThrow(/aborted/u);
     expect(close).toHaveBeenCalledTimes(1);
+  });
+
+  it('keeps a real child connected after a bounded mem_save admission rejection', async () => {
+    const directory = await mkdtemp(join(tmpdir(), 'thoth-mcp-admission-'));
+    const client = createMcpChildClient({
+      command: process.execPath, args: [join(process.cwd(), 'dist', 'index.js'), 'mcp', '--data-dir', directory, '--no-http'],
+      clientIdentity: { name: 'test-host', version: '1' }, nativeHost: 'pi',
+      label: 'test MCP', errorPrefix: 'test bridge failed', diagnosticPrefix: 'test_mcp',
+    });
+    const envelope = { schema: 'thoth-mem.mcp.error', error: {
+      code: 'project_not_found', message: 'Target project is not registered.', retryable: false,
+    } };
+    const start = vi.spyOn(StdioClientTransport.prototype, 'start');
+    try {
+      const rejected = await client.callTool('mem_save', { project_key: 'missing', project_name: 'Fixture', evidence: { kind: 'explicit_save', content: 'Test admission.' } });
+      expect(rejected).toEqual({ isError: true, structuredContent: envelope, content: [{ type: 'text', text: JSON.stringify(envelope) }] });
+      await expect(client.callTool('mem_project', { action: 'list' })).resolves.toMatchObject({ structuredContent: { data: { projects: [] } } });
+      expect(start).toHaveBeenCalledTimes(1);
+      // Missing mem_get still rejects via the ordinary MCP failure path.
+      await expect(client.callTool('mem_get', { id: 'missing' })).rejects.toThrow(/^test bridge failed:/u);
+    } finally {
+      start.mockRestore();
+      await client.close();
+      await rm(directory, { recursive: true, force: true });
+    }
   });
 
   it('bounds launch, protocol, and MCP error failures and reconnects after each', async () => {

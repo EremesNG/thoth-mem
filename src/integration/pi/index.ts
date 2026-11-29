@@ -2,6 +2,8 @@ import type { LifecycleResult } from '../../memory-core/contracts.js';
 import { TOOL_OUTPUT_MAX_CHARS } from '../../tools/bounded-json.js';
 import type { MemoryToolName } from '../../tools/index.js';
 import { parsePiExposure, resolvePiExposure, PI_MEMORY_GUIDELINE, PI_TOOL_CATALOG, PI_TOOL_NAMESPACE, type PiToolName, type PiToolExposure } from './tool-surface.js';
+import { createWorkspaceMcpClient, projectAdmissionEnvelope, type WorkspaceMcpClient } from '../mcp-child-client.js';
+import { resolveLocalProjectIdentity } from '../project-identity.js';
 import { recoveryWithProvenance, type RecoveryBlock } from '../recovery.js';
 import { createPiMcpClient, PiMcpStartupTimeoutError, type PiMcpClient, type PiMcpClientOptions } from './mcp-client.js';
 import { createToolRenderers } from './render.js';
@@ -114,13 +116,31 @@ export function createPiExtension(options: PiExtensionOptions = {}): (pi: PiExte
       const message = `thoth-mem degraded: ${code}${startupTimeout ? ' — the memory server did not start in time; if memory stays unavailable, run `thoth-mem migrate`' : ''}`;
       try { context?.ui?.notify(message, 'warning'); } catch { /* UI is optional */ }
     };
-    const client = options.client ?? createPiMcpClient({ ...options, onDiagnostic: (code) => report(code) });
+    const createBridge = (): WorkspaceMcpClient => {
+      const client = options.client;
+      return client
+        ? { callTool: (_projectKey, ...request) => client.callTool(...request), close: () => client.close() }
+        : createWorkspaceMcpClient((projectKey) => createPiMcpClient({ ...options, onDiagnostic: (code) => report(code) }, projectKey));
+    };
+    let bridge = createBridge();
     let state: PiLifecycleState | undefined;
     let delivery: { recovery: RecoveryBlock; fallbackDelivered: boolean } | undefined;
     let retryAttempt = 0;
+    let workspaceWarned = false;
 
-    const dispatch = async (input: ReturnType<typeof piSessionStartInput>, context?: PiExtensionContext): Promise<LifecycleResult | undefined> => {
-      try { return lifecycleResult(await client.callTool('mem_session', lifecycleArguments(input))); }
+    const checkWorkspace = (context?: PiExtensionContext): void => {
+      if (workspaceWarned || options.client) return;
+      if (state) {
+        let currentKey: string | undefined;
+        try { currentKey = resolveLocalProjectIdentity(context?.cwd ?? state.directory).key; } catch { /* Unresolved is also drift. */ }
+        if (currentKey === state.project.key) return;
+      }
+      workspaceWarned = true;
+      report(state ? 'pi_workspace_project_drift' : 'pi_workspace_project_unresolved', context);
+    };
+
+    const dispatch = async (input: ReturnType<typeof piSessionStartInput>, context?: PiExtensionContext, target = bridge): Promise<LifecycleResult | undefined> => {
+      try { return lifecycleResult(await target.callTool(input.project.key, 'mem_session', lifecycleArguments(input))); }
       catch (error) { report(error instanceof PiMcpStartupTimeoutError ? 'pi_mcp_startup_timeout' : 'pi_lifecycle_request_failed', context); return undefined; }
     };
 
@@ -136,9 +156,10 @@ export function createPiExtension(options: PiExtensionOptions = {}): (pi: PiExte
         defaultActive: exposure === 'direct',
         ...createToolRenderers(tool.name),
         async execute(_toolCallId, params, signal, _onUpdate, context) {
+          checkWorkspace(context);
+          let result: Record<string, unknown>;
           try {
-            const result = await client.callTool(tool.name, params, signal);
-            return { content: textContent(result, tool.name), details: result.structuredContent as Record<string, unknown> | undefined };
+            result = await bridge.callTool(state?.project.key, tool.name, params, signal);
           } catch (error) {
             if (error instanceof PiMcpStartupTimeoutError) report('pi_mcp_startup_timeout', context);
             else report('pi_tool_request_failed');
@@ -146,6 +167,9 @@ export function createPiExtension(options: PiExtensionOptions = {}): (pi: PiExte
             // Pi derives tool-result error status from execute rejection.
             throw new Error(Array.from(message).slice(0, 500).join(''));
           }
+          const admission = tool.name === 'mem_save' ? projectAdmissionEnvelope(result) : undefined;
+          if (admission) throw new Error(JSON.stringify(admission));
+          return { content: textContent(result, tool.name), details: result.structuredContent as Record<string, unknown> | undefined };
         },
       });
       exposures.set(tool.name, exposure);
@@ -178,21 +202,33 @@ export function createPiExtension(options: PiExtensionOptions = {}): (pi: PiExte
 
     pi.on('session_start', async (event, context) => {
       exposureWarned = false;
+      workspaceWarned = false;
       reconcileExposure(context);
+      const previousRun = state;
+      let run: PiLifecycleState | undefined;
       try {
-        const nextState = createPiLifecycleState(context, options.createRunNonce);
-        if (nextState.rootSessionKey !== state?.rootSessionKey) startupTimeoutWarned = false;
-        state = nextState;
+        run = createPiLifecycleState(context, options.createRunNonce);
+        if (run.rootSessionKey !== previousRun?.rootSessionKey) startupTimeoutWarned = false;
+        state = run;
         delivery = undefined;
         retryAttempt = 0;
         const reason = typeof event.reason === 'string' ? event.reason : 'startup';
-        await dispatch(piSessionStartInput(state, reason), context);
-        const recovered = await dispatch(piRecoveryInput(state, 'start'), context);
+        await dispatch(piSessionStartInput(run, reason), context);
+        if (state !== run) return;
+        const recovered = await dispatch(piRecoveryInput(run, 'start'), context);
+        if (state !== run) return;
         const recovery = reason === 'reload' && hasRecoverySinceCompaction(context)
           ? undefined
-          : recoveryWithProvenance(recovered, state.rootSessionKey, state.project, 'pi');
+          : recoveryWithProvenance(recovered, run.rootSessionKey, run.project, 'pi');
         delivery = recovery ? { recovery, fallbackDelivered: false } : undefined;
-      } catch { state = undefined; delivery = undefined; report('pi_session_start_failed', context); }
+      } catch {
+        if (state === (run ?? previousRun)) {
+          // Once verified, the run owns the workspace pin and shutdown even if recovery fails.
+          if (!run) state = undefined;
+          delivery = undefined;
+        }
+        report('pi_session_start_failed', context);
+      }
     });
     pi.on('input', async (event, context) => {
       if (!state) return { action: 'continue' };
@@ -237,26 +273,34 @@ export function createPiExtension(options: PiExtensionOptions = {}): (pi: PiExte
       } catch { report('pi_pre_compact_failed', context); }
     });
     pi.on('session_compact', async (event, context) => {
-      if (!state) return;
+      const run = state;
+      if (!run) return;
       delivery = undefined;
       try {
         const entry = asRecord(event.compactionEntry) ?? {};
-        const guidance = piPostCompactInput(state, { compactionEntryId: typeof entry.id === 'string' ? entry.id : undefined, summary: typeof entry.summary === 'string' ? entry.summary : undefined, reason: typeof event.reason === 'string' ? event.reason : 'manual', isRetry: event.willRetry === true });
+        const guidance = piPostCompactInput(run, { compactionEntryId: typeof entry.id === 'string' ? entry.id : undefined, summary: typeof entry.summary === 'string' ? entry.summary : undefined, reason: typeof event.reason === 'string' ? event.reason : 'manual', isRetry: event.willRetry === true });
         const result = await dispatch(guidance, context);
-        const recovery = recoveryWithProvenance(result, state.rootSessionKey, state.project, 'pi');
+        if (state !== run) return;
+        const recovery = recoveryWithProvenance(result, run.rootSessionKey, run.project, 'pi');
         delivery = recovery ? { recovery, fallbackDelivered: false } : undefined;
       } catch { report('pi_post_compact_failed', context); }
     });
     pi.on('session_compact_failed', (_event, context) => { report('pi_compact_failed', context); });
     pi.on('agent_settled', () => undefined);
     pi.on('session_shutdown', async (event, context) => {
+      const run = state;
+      const stoppingBridge = bridge;
+      // Finalization and teardown belong to the stopped run, not a later start.
+      state = undefined;
+      delivery = undefined;
+      bridge = createBridge();
       try {
-        if (state) {
-          const mapped = piShutdownInput(state, { reason: typeof event.reason === 'string' ? event.reason : 'quit', sessionFile: typeof event.targetSessionFile === 'string' ? event.targetSessionFile : undefined });
-          if (mapped) await dispatch(mapped, context);
+        if (run) {
+          const mapped = piShutdownInput(run, { reason: typeof event.reason === 'string' ? event.reason : 'quit', sessionFile: typeof event.targetSessionFile === 'string' ? event.targetSessionFile : undefined });
+          if (mapped) await dispatch(mapped, context, stoppingBridge);
         }
       } catch { report('pi_shutdown_finalize_failed', context); }
-      finally { await client.close().catch(() => report('pi_shutdown_close_failed', context)); state = undefined; delivery = undefined; }
+      finally { await stoppingBridge.close().catch(() => report('pi_shutdown_close_failed', context)); }
     });
   };
 }

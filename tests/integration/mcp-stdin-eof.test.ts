@@ -39,7 +39,7 @@ describe('MCP stdio process shutdown', () => {
       await request(1, 'initialize', { protocolVersion: LATEST_PROTOCOL_VERSION, capabilities: {}, clientInfo: { name: 'generic-eof-test', version: '1' } });
       child.stdin.write(`${JSON.stringify({ jsonrpc: '2.0', method: 'notifications/initialized' })}\n`);
       const result = await request(2, 'tools/call', { name: 'mem_save', arguments: {
-        project_key: 'repo:eof', project_name: 'EOF',
+        project_key: 'repo:eof', project_name: 'EOF', project_intent: 'create',
         evidence: { kind: 'explicit_save', content: 'SQLite keeps local storage self-contained.' },
         memory: { kind: 'decision', title: 'Local storage', content: 'Use SQLite for local storage.' },
       } });

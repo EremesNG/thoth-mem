@@ -22,12 +22,13 @@ it('keeps the six listed MCP definitions within their model-facing budget', asyn
       name, description, inputSchema,
     }).length, 0);
 
-    // Recall scope adds 266 chars: 11,460 → 11,726; effective cap 11,461 → 11,727.
-    // Preserve the original compactness guard for the pre-scope declarations.
+    // Recall scope added 266 chars; project intent adds 194: 11,726 → 11,920 (effective cap 11,921).
+    // Preserve the original compactness guard for the baseline declarations.
     const recallScopeGrowth = 266;
-    expect(size).toBe(11_460 + recallScopeGrowth);
-    expect(size).toBeLessThanOrEqual(11_899);
-    expect(size - recallScopeGrowth).toBeLessThanOrEqual(Math.floor(14_327 * 0.8));
+    const projectIntentGrowth = 194;
+    expect(size).toBe(11_460 + recallScopeGrowth + projectIntentGrowth);
+    expect(size).toBeLessThanOrEqual(11_899 + projectIntentGrowth);
+    expect(size - recallScopeGrowth - projectIntentGrowth).toBeLessThanOrEqual(Math.floor(14_327 * 0.8));
   } finally {
     await client.close();
     await built.server.close();

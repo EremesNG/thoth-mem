@@ -1,8 +1,10 @@
-import { mkdtempSync, rmSync } from 'node:fs';
+import { execFileSync } from 'node:child_process';
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
+import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
 import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
 import Database from 'better-sqlite3';
 import { afterEach, describe, expect, it, vi } from 'vitest';
@@ -24,7 +26,131 @@ const STARTUP_TIMEOUT_WARNING = 'thoth-mem degraded: pi_mcp_startup_timeout — 
 const roots: string[] = [];
 afterEach(() => { for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true }); });
 
+function nativePi(cwd: string, dataDir: string, env: NodeJS.ProcessEnv = process.env) {
+  const handlers = new Map<string, Parameters<PiApi['on']>[1]>();
+  const tools = new Map<string, PiToolDefinition>();
+  const diagnostic = vi.fn();
+  const context = { cwd, sessionManager: { getSessionId: () => 'workspace-run', getLeafId: () => 'leaf', getBranch: () => [] } };
+  createPiExtension({ env: { ...env, THOTH_MEM_DATA_DIR: dataDir }, onDiagnostic: diagnostic })({
+    registerTool: (tool) => tools.set(tool.name, tool), on: (name, handler) => handlers.set(name, handler),
+  });
+  return {
+    context, diagnostic, tools,
+    event: (name: string, event: Record<string, unknown> = {}) => handlers.get(name)!(event, context),
+    save: (project_key: string, project_intent?: 'foreign', signal?: AbortSignal) => tools.get('mem_save')!.execute('save', {
+      project_key, project_name: 'Fixture', evidence: { kind: 'explicit_save', content: 'Verified workspace result.' }, ...(project_intent ? { project_intent } : {}),
+    }, signal, undefined, context),
+  };
+}
+
+const admissionError = (code: string, message: string) => ({ message: JSON.stringify({
+  schema: 'thoth-mem.mcp.error', error: { code, message, retryable: false },
+}) });
+const mismatch = admissionError('project_mismatch', 'Target project does not match the pinned workspace project.');
+
+function registerPiFixtureProject(databasePath: string, key: string) {
+  const service = new MemoryService({ databasePath });
+  try { service.lifecycle({ operation: 'enroll', harness: 'codex', project: { key, name: 'Fixture' }, rootSessionKey: 'seed', eventKey: 'seed' }); }
+  finally { service.close(); }
+}
+
 describe('Pi native extension', () => {
+  it('guards native saves while admitting both the workspace clone key and its canonical key', async () => {
+    const root = mkdtempSync(join(tmpdir(), 'thoth-pi-save-pin-')); roots.push(root);
+    const { cwd, clone, original, databasePath } = seedCloneIdentity(root);
+    registerPiFixtureProject(databasePath, 'foreign');
+    const pi = nativePi(cwd, root, { ...process.env, THOTH_MEM_WORKSPACE_PROJECT_KEY: 'foreign' });
+    try {
+      expect(pi.tools.get('mem_save')?.parameters).toMatchObject({ properties: { project_intent: { enum: ['create', 'foreign'] } } });
+      await pi.event('session_start');
+      expect(await pi.event('before_agent_start')).toMatchObject({ message: { content: expect.stringContaining(`project_key=${clone.key};`) } });
+      await expect(pi.save(clone.key)).resolves.toMatchObject({ details: { data: { evidence: expect.anything() } } });
+      await expect(pi.save(original.key)).resolves.toMatchObject({ details: { data: { evidence: expect.anything() } } });
+      await expect(pi.save('foreign')).rejects.toMatchObject(mismatch);
+      await expect(pi.save('foreign', 'foreign')).resolves.toMatchObject({ details: { data: { evidence: expect.anything() } } });
+      await expect(pi.save('missing')).rejects.toMatchObject(admissionError('project_not_found', 'Target project is not registered.'));
+      await expect(pi.save(clone.key, undefined, AbortSignal.abort('internal transport details'))).rejects.toThrow('thoth-mem Pi bridge failed: request aborted');
+    } finally { await pi.event('session_shutdown', { reason: 'reload' }); }
+  });
+
+  it('keeps the captured path project pinned through Git drift and finalization, then pins Git at the next start', async () => {
+    const cwd = mkdtempSync(join(tmpdir(), 'thoth-pi-drift-')); roots.push(cwd);
+    const path = resolveLocalProjectIdentity(cwd).key;
+    const pi = nativePi(cwd, cwd);
+    const databasePath = join(cwd, 'memory.sqlite');
+    const start = vi.spyOn(StdioClientTransport.prototype, 'start');
+    try {
+      await pi.event('session_start');
+      await pi.event('session_start', { reason: 'resume' });
+      expect(start).toHaveBeenCalledTimes(1);
+      await pi.event('input', { source: 'interactive', text: 'Capture verified path workspace state before Git initialization.' });
+      execFileSync('git', ['-C', cwd, 'init'], { stdio: 'pipe', windowsHide: true });
+      const git = resolveLocalProjectIdentity(cwd).key;
+      expect(git).toMatch(/^git:/u);
+      registerPiFixtureProject(databasePath, git);
+      await expect(pi.save(path)).resolves.toMatchObject({ details: { data: { evidence: expect.anything() } } });
+      await expect(pi.save(git)).rejects.toMatchObject(mismatch);
+      expect(pi.diagnostic.mock.calls).toEqual([['pi_workspace_project_drift']]);
+      expect(start).toHaveBeenCalledTimes(1);
+      await pi.event('session_shutdown', { reason: 'quit', targetSessionFile: 'session.jsonl' });
+      const service = new MemoryService({ databasePath });
+      try {
+        expect(service.projectSummaries({ projectKey: path, rootSessionKey: 'workspace-run', harness: 'pi', budgetChars: 4_000 }).items)
+          .toEqual([expect.objectContaining({ version: 1, status: 'current' })]);
+      }
+      finally { service.close(); }
+      await pi.event('session_start', { reason: 'new' });
+      expect(await pi.event('before_agent_start')).toMatchObject({ message: { content: expect.stringContaining(`project_key=${git};`) } });
+      await expect(pi.save(git)).resolves.toMatchObject({ details: { data: { evidence: expect.anything() } } });
+      await expect(pi.save(path)).rejects.toMatchObject(mismatch);
+      expect(start).toHaveBeenCalledTimes(2);
+    } finally {
+      await pi.event('session_shutdown', { reason: 'reload' });
+      start.mockRestore();
+    }
+  });
+
+  it.each([
+    { failure: 'reload recovery deduplication', reason: 'reload' },
+    { failure: 'start reason validation', reason: '' },
+  ])('keeps the verified run pinned for saves and shutdown when $failure fails', async ({ reason }) => {
+    const cwd = mkdtempSync(join(tmpdir(), 'thoth-pi-start-failure-')); roots.push(cwd);
+    const workspaceKey = resolveLocalProjectIdentity(cwd).key;
+    const databasePath = join(cwd, 'memory.sqlite');
+    registerPiFixtureProject(databasePath, 'foreign');
+    // Invalid reasons prevent enrollment, so seed the workspace separately in that case.
+    if (reason !== 'reload') registerPiFixtureProject(databasePath, workspaceKey);
+    const pi = nativePi(cwd, cwd);
+    if (reason === 'reload') pi.context.sessionManager.getBranch = () => { throw new Error('branch unavailable'); };
+    try {
+      await pi.event('session_start', { reason });
+      expect(pi.diagnostic.mock.calls).toEqual([['pi_session_start_failed']]);
+      expect(await pi.event('before_agent_start')).toBeUndefined();
+      await expect.soft(pi.save('foreign')).rejects.toMatchObject(mismatch);
+      await expect(pi.save(workspaceKey)).resolves.toMatchObject({ details: { data: { evidence: expect.anything() } } });
+      await pi.event('input', { source: 'interactive', text: 'Capture verified workspace state after a failed start step.' });
+      await pi.event('session_shutdown', { reason: 'quit', targetSessionFile: 'session.jsonl' });
+      const service = new MemoryService({ databasePath });
+      try {
+        expect(service.projectSummaries({ projectKey: workspaceKey, rootSessionKey: 'workspace-run', harness: 'pi', budgetChars: 4_000 }).items)
+          .toEqual([expect.objectContaining({ version: 1, status: 'current' })]);
+      } finally { service.close(); }
+    } finally { await pi.event('session_shutdown', { reason: 'reload' }); }
+  });
+
+  it('clears the inherited pin when the run workspace is unresolved', async () => {
+    const root = mkdtempSync(join(tmpdir(), 'thoth-pi-unresolved-')); roots.push(root);
+    const cwd = join(root, 'not-a-directory');
+    writeFileSync(cwd, '');
+    registerPiFixtureProject(join(root, 'memory.sqlite'), 'registered');
+    const pi = nativePi(cwd, root, { ...process.env, THOTH_MEM_WORKSPACE_PROJECT_KEY: ' invalid inherited pin ' });
+    try {
+      await pi.event('session_start');
+      await expect(pi.save('registered')).resolves.toMatchObject({ details: { data: { evidence: expect.anything() } } });
+      expect(pi.diagnostic).toHaveBeenCalledWith('pi_workspace_project_unresolved');
+    } finally { await pi.event('session_shutdown', { reason: 'reload' }); }
+  });
+
   it('delivers the prior project’s memory through the native MCP child on the first clone start', async () => {
     const root = mkdtempSync(join(tmpdir(), 'thoth-pi-clone-')); roots.push(root);
     const { cwd, clone, original, canonicalId, memoryId, databasePath } = seedCloneIdentity(root);

@@ -327,3 +327,13 @@ Server instructions, the relevant tool descriptions, and the shared Skill MUST d
 - **GIVEN** memories in the current project and in an unrelated project
 - **WHEN** `mem_recall` runs without scope and then with `scope: "all"`
 - **THEN** the unscoped result contains only current-project items without project labels and the scoped result contains labeled items from both projects with current items first
+
+### Requirement: mem_save MUST Guard Project Admission
+
+`mem_save` MUST reject, with zero side effects and a bounded non-retryable error, a target `project_key` that resolves to no registered project (`project_not_found`) unless `project_intent` is `create`, and, when the server has a pinned workspace key, a registered target whose canonical project differs from the workspace's canonical project (`project_mismatch`) unless `project_intent` is `foreign`; `create` never admits an existing foreign project and `foreign` never creates; merged and bound projects compare by canonical project; saves to the current project need no opt-in.
+
+#### Scenario: mem_save MUST Guard Project Admission
+
+- **GIVEN** a server pinned to workspace project A and registered project B
+- **WHEN** `mem_save` targets B without `project_intent`, then B with `project_intent: "foreign"`, then unregistered C without `project_intent`
+- **THEN** the first and third calls fail with `project_mismatch` and `project_not_found` without writing any rows and the second call persists into B; B with `project_intent: "create"` also fails with `project_mismatch`, and C with `project_intent: "create"` persists into a new project C

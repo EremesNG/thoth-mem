@@ -104,6 +104,27 @@ describe('compact publication and strict validation', () => {
     });
   });
 
+  it('publishes a closed, optional project_intent and rejects invalid intents in MCP pre-validation', async () => {
+    await withClient(async (client) => {
+      const tool = (await client.listTools()).tools.find(({ name }) => name === 'mem_save')!;
+      expect(tool.inputSchema.required).not.toContain('project_intent');
+      expect(tool.inputSchema.properties?.project_intent).toMatchObject({ type: 'string', enum: ['create', 'foreign'] });
+      const published = z.fromJSONSchema(tool.inputSchema);
+      const input = { ...identity, evidence: { kind: 'explicit_save', content: 'Verified project intent.' } };
+      expect(published.safeParse(input).success).toBe(true);
+      for (const project_intent of ['create', 'foreign']) {
+        expect(published.safeParse({ ...input, project_intent }).success).toBe(true);
+      }
+      for (const project_intent of ['CREATE', '', 'other', null, true, {}]) {
+        const args = { ...input, project_intent };
+        expect(published.safeParse(args).success).toBe(false);
+        const result = await client.callTool({ name: 'mem_save', arguments: args });
+        expect(result).toMatchObject({ isError: true, content: [{ type: 'text', text: expect.stringMatching(/Input validation error[\s\S]*project_intent/u) }] });
+        expect(result.structuredContent).toBeUndefined();
+      }
+    });
+  });
+
   it('publishes and enforces the same closed, optional recall scope in MCP', async () => {
     await withClient(async (client) => {
       const tool = (await client.listTools()).tools.find(({ name }) => name === 'mem_recall')!;
@@ -158,7 +179,7 @@ describe('compact publication and strict validation', () => {
         expect(result.isError, JSON.stringify(result)).not.toBe(true);
         return (result.structuredContent as { data: Record<string, unknown> }).data;
       };
-      const source = await call('mem_save', { ...identity, event_key: 'source', evidence: { kind: 'explicit_save', content: 'Verified strict validation.', source_ref: 'src/tools/index.ts' } });
+      const source = await call('mem_save', { ...identity, project_intent: 'create', event_key: 'source', evidence: { kind: 'explicit_save', content: 'Verified strict validation.', source_ref: 'src/tools/index.ts' } });
       const supportId = (source.evidence as { id: string }).id;
       const memory = await call('mem_save', { ...identity, event_key: 'memory', evidence: { kind: 'explicit_save', content: 'Verified convention.' }, memory: observation.proposed_memory });
       const memoryId = (memory.memory as { id: string }).id;

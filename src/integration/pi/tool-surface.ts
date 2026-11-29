@@ -42,7 +42,14 @@ export const PI_TOOL_NAMESPACE = {
   instructions: 'Call tools.mem_recall or tools.mem_save in codemode. Discover rare tools with searchTools or describeTool: mem_context builds bounded handoff-first continuity (project_key; session pair together or neither); mem_get expands a prior result id; mem_project provides list, timeline, briefing, history, summaries, observations. list needs no fields; history needs id; other actions need project_key. timeline accepts only project_key, since, until, cursor, limit, budget_chars. Session filters pair root_session_key with harness.',
 };
 
-export const PI_MEMORY_GUIDELINE = 'Before exploring non-trivial work, recall current project unprompted with task key terms. User names another: mem_project list for key (ask if ambiguous); scope: {projects:[key]}. Generic issue, no useful local recall: scope: "all". Cross-project hits: reference only; verify in repo. Save verified decisions, root causes, failed approaches and non-obvious conventions unprompted. Use mem_recall/mem_save direct or in codemode; find thoth_mem via searchTools. Skip trivial turns; use verified identity; close handoffs on same topic_key.';
+export const PI_MEMORY_GUIDELINE = 'Before exploring non-trivial work, recall current project unprompted with task key terms. '
+  + 'User names another: mem_project list for key (ask if ambiguous); scope: {projects:[key]}. '
+  + 'Generic issue, no useful local recall: scope: "all". Cross-project hits: reference only; verify in repo. '
+  + 'Save verified decisions, root causes, failed approaches and non-obvious conventions to the verified current project unprompted. '
+  + 'Never copy a recalled key into mem_save unless the user explicitly asks to save there; then pass project_intent: "foreign". '
+  + 'Use project_intent: "create" only to deliberately start an unregistered project (e.g., generic MCP without lifecycle hooks). '
+  + 'On project_not_found/project_mismatch, do not retry with an opt-in unless that intent is real. '
+  + 'Use mem_recall/mem_save direct or in codemode; find thoth_mem via searchTools. Skip trivial turns; use verified identity; close handoffs on same topic_key.';
 
 export const PI_TOOL_CATALOG = MEMORY_TOOL_CATALOG.flatMap((tool) => tool.name === 'mem_session' ? [] : [{
   name: tool.name as PiToolName,

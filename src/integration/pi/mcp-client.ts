@@ -30,9 +30,10 @@ function defaultRuntimeEntry(): string {
     : resolve(moduleDirectory, '../../../dist/index.js');
 }
 
-export function createPiMcpClient(options: PiMcpClientOptions = {}): PiMcpClient {
+export function createPiMcpClient(options: PiMcpClientOptions = {}, workspaceProjectKey?: string): PiMcpClient {
   return createMcpChildClient({
     ...options,
+    workspaceProjectKey,
     command: options.nodeCommand ?? process.execPath,
     args: [resolve(options.runtimeEntry ?? defaultRuntimeEntry()), 'mcp', '--no-http'],
     clientIdentity: { name: 'thoth-mem-pi', version: '1' },

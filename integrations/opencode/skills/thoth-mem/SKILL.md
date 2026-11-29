@@ -114,6 +114,13 @@ verified lifecycle or project output. Never derive the key from a path, basename
 Git remote or branch, worktree name, host project ID, database listing, or recalled
 content.
 
+Save to the verified current project. Never copy a recall result's key into
+`mem_save` unless the user explicitly asks to save there; then pass
+`project_intent: "foreign"`. Use `project_intent: "create"` only to deliberately
+start an unregistered project (e.g., generic MCP without lifecycle hooks).
+On `project_not_found` or `project_mismatch`, don't retry with an opt-in unless
+you actually intend that operation.
+
 For native session attribution, pass the verified `root_session_key` together with its
 matching `harness`. Never substitute a child, message, turn, prompt, or tool-call
 identifier. The root agent owns lifecycle and handoffs; delegated agents stay within

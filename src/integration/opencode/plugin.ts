@@ -5,7 +5,8 @@ import type { Plugin } from '@opencode/plugin';
 
 import { loadRuntimeConfig, type RuntimeConfigOptions } from '../../config/runtime.js';
 import { VERSION } from '../../version.js';
-import { createMcpChildClient, type McpChildClient } from '../mcp-child-client.js';
+import { createMcpChildClient, createWorkspaceMcpClient, type McpChildClient, type WorkspaceMcpClient } from '../mcp-child-client.js';
+import { resolveLocalProjectIdentity } from '../project-identity.js';
 import { resolveMcpRuntime } from '../runtime-resolver.js';
 import { createNativeTools } from './tools.js';
 import { loadPackagedSkill } from './skills.js';
@@ -42,14 +43,29 @@ export function createThothMemPlugin(options: ThothMemPluginOptions = {}) {
       const reportDiagnostic = (code: string): void => {
         console.error(`[thoth-mem] OpenCode bridge degraded: ${code.slice(0, 100)}`);
       };
-      // The shared client owns one lazy, reconnecting child; constructing it never spawns.
-      const client = options.client ?? createMcpChildClient({
-        ...runtime, env,
-        clientIdentity: { name: 'thoth-mem-opencode', version: VERSION },
-        nativeHost: 'opencode', label: 'OpenCode MCP',
-        errorPrefix: 'thoth-mem OpenCode bridge failed', diagnosticPrefix: 'opencode_mcp',
-        onDiagnostic: reportDiagnostic,
+      const bridge = createWorkspaceMcpClient((workspaceProjectKey) => {
+        if (workspaceProjectKey === undefined) reportDiagnostic('opencode_workspace_project_unresolved');
+        return createMcpChildClient({
+          ...runtime, env, workspaceProjectKey,
+          clientIdentity: { name: 'thoth-mem-opencode', version: VERSION },
+          nativeHost: 'opencode', label: 'OpenCode MCP',
+          errorPrefix: 'thoth-mem OpenCode bridge failed', diagnosticPrefix: 'opencode_mcp',
+          onDiagnostic: reportDiagnostic,
+        });
       });
+      const client: McpChildClient = options.client ?? {
+        callTool(...request) {
+          let projectKey: string | undefined;
+          try { projectKey = resolveLocalProjectIdentity(ctx.location.directory).key; } catch { /* Launch without a pin. */ }
+          return bridge.callTool(projectKey, ...request);
+        },
+        close: bridge.close,
+      };
+      // Lifecycle already resolved the key for these exact arguments. Never infer
+      // the child pin from model-facing tool input.
+      const callLifecycle: WorkspaceMcpClient['callTool'] = options.client
+        ? (_projectKey, ...request) => client.callTool(...request)
+        : bridge.callTool;
       const subscription = new AbortController();
       const registrations: { dispose(): Promise<void> }[] = [];
 
@@ -69,7 +85,7 @@ export function createThothMemPlugin(options: ThothMemPluginOptions = {}) {
         reportDiagnostic('packaged_skill_registration_failed');
       }
       try {
-        await registerLifecycle(ctx, client, subscription.signal, registrations, reportDiagnostic);
+        await registerLifecycle(ctx, callLifecycle, subscription.signal, registrations, reportDiagnostic);
       } catch {
         reportDiagnostic('lifecycle_registration_failed');
       }

@@ -50,14 +50,14 @@ pnpm exec vitest run tests/setup/pi.test.ts tests/integration/pi-lifecycle.test.
 Tool-contract size guards assert exact names and aggregate
 `JSON.stringify(...).length` character budgets:
 
-| Surface | Measured with recall scope | Ceiling | Test |
+| Surface | Measured (growth from project intent) | Ceiling | Test |
 | --- | ---: | ---: | --- |
-| MCP (six definitions) | 11,726 (+266) | 11,727 effective (+266) | `tests/tools/tool-budget.test.ts` |
-| Pi direct (five trimmed definitions) | 6,653 (+219) | 6,975 (+219) | `tests/integration/pi-tool-budget.test.ts` |
-| OpenCode native (six definitions, including identity) | 9,077 (+266) | 9,077 (+266) | `tests/integration/pi-tool-budget.test.ts` |
+| MCP (six definitions) | 11,920 (+194) | 11,921 effective | `tests/tools/tool-budget.test.ts` |
+| Pi direct (five trimmed definitions) | 6,716 (+63) | 7,038 | `tests/integration/pi-tool-budget.test.ts` |
+| OpenCode native (six definitions, including identity) | 9,271 (+194) | 9,271 | `tests/integration/pi-tool-budget.test.ts` |
 
 Pi still saves at least 20% from 9,478; the MCP guard preserves 20% savings
-from 14,327 for the pre-scope declarations. Increasing a budget requires a
+from 14,327 for the baseline declarations before recall scope and project intent. Increasing a budget requires a
 deliberate definition change. Tool descriptions remain 1,574 chars (ceiling
 1,653). Pi omits `$schema` and keeps `mem_session` hook-only, while MCP lists
 all six tools. `tests/integration/pi-tool-exposure.test.ts` covers Pi
