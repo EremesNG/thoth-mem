@@ -1,0 +1,160 @@
+# Change: cross-project-save-guard
+
+**Classification**: substantial
+**Scope**: coordinated
+**Uncertainty**: medium
+**Risk**: medium
+
+## Log
+
+Verbatim request (after the root explained the deferred save hardening): "A si, adelante, ataquemos eso primero"
+
+Preceding question (verbatim): "De que se trataba la proteccion al guardar entre proyectos?"
+
+- Origin: deferred from cross-project-recall (archived 2026-11-29, merged locally to master 27e0ae7). Branch `cross-project-save-guard` from master.
+- Exploration (master 27e0ae7): direct `mem_save` trusts the caller's exact project selector; all four branches call `ensureProject` inside immediate transactions (src/memory-core/service.ts ~604, 663, 753, 790) and `ensureProject` inserts a project for an unresolved key (src/memory-core/sqlite/ledger.ts ~269-315, insert ~314). Only the ordinary evidence branch can commit a new project: structured evidence, observations (project or session scope), reviews and promotions already require same-project evidence or candidates and roll back otherwise. `resolveProjectIdentityKey` (ledger.ts ~54-62) is a read-only exact binding → alias → stored key → canonical merge resolver returning `undefined` on miss. The MCP server has no workspace identity: src/server.ts uses only the DB location and `THOTH_MEM_NATIVE_HOST`; generic MCP accepts several projects over one connection. Pi and OpenCode tools forward arguments to an MCP child client (src/integration/pi/index.ts ~140; src/integration/opencode/tools.ts ~28; child launch options in src/integration/mcp-child-client.ts with `env` and `nativeHost`); Pi caches local identity at session_start (pi/lifecycle.ts ~46-49), OpenCode resolves it on demand (opencode/tools.ts ~49-54, opencode/lifecycle.ts ~59,103). Lifecycle (`mem_session` → `service.lifecycle`), import writer and CLI lifecycle/import do not go through the `mem_save` tool handler. About 20 tool-layer test cases across tests/tools/mcp.test.ts, tests/tools/connection-session.test.ts, tests/tools/published-schema.test.ts, tests/integration.test.ts and tests/integration/mcp-stdin-eof.test.ts rely on `mem_save` auto-creating projects. Declaration budgets (whole surface): MCP 11,726, Pi 6,653, OpenCode 9,077.
+- External evidence (librarian): Codex with plugin `cwd: "."` starts the server in the plugin root, advertises no MCP roots and injects no workspace env; app-server can share one process across chats. Claude Code sets `CLAUDE_PROJECT_DIR` (since 2.1.139) to the starting project and answers `roots/list`, but may keep plugin connections across `/cd`, so the starting project is not necessarily current.
+- User decisions: (1) unregistered `project_key` on `mem_save` is rejected with zero side effects unless an explicit create opt-in is given; (2) where the host reliably knows its workspace, a save to a different canonical project is rejected unless an explicit foreign opt-in is given; merged/bound clones count as the same project; generic MCP cannot verify and this is documented; (3) Codex and Claude Code are included only if their server directory is verified to be the workspace — evidence shows it is not (Codex) or may drift (Claude Code), and the user chose to treat Claude Code like generic MCP in this change. Only Pi and OpenCode pin a workspace.
+
+## Specs
+
+### Intent
+
+`mem_save` stops silently creating projects from unregistered keys and, on hosts that reliably know their workspace (Pi, OpenCode), stops writing into another project unless the agent explicitly declares that intent; saves into the current project, native lifecycle capture, import and CLI administration keep working unchanged.
+
+### Non-goals
+
+- Workspace pinning for Codex, Claude Code or generic MCP (documented as unverifiable).
+- Changes to lifecycle admission, fingerprint adoption, legacy import, `project link`/`project merge`, or `mem_recall` scope.
+- Per-project ACLs, authentication or multi-user policy.
+- New MCP tools (the six tool names stay).
+
+### Acceptance
+
+- S-1: `MemoryService` offers a project admission policy for the four `mem_save` operations (direct save, observation submission, review, promotion), evaluated inside the same write transaction before any insert: given `intent?: 'create' | 'foreign'` and an optional pinned workspace key, the target key is resolved read-only to its canonical project; if it is unregistered and `intent !== 'create'` and the target is not exactly the pinned workspace key, the call fails with `project_not_found` and zero side effects; if a workspace key is pinned, the target resolves to a registered canonical project different from the workspace's canonical project (an unresolved workspace key compares by exact key) and `intent` is absent, the call fails with `project_mismatch` and zero side effects; `intent: 'create'` admits an unregistered target, `intent: 'foreign'` admits a registered non-workspace target and still rejects unregistered targets. Merged groups and fingerprint/merge bindings compare by canonical project. Internal callers without a policy (lifecycle summaries/checkpoints/root prompts, import writer, benchmarks, CLI) behave exactly as today.
+- S-2: The `mem_save` MCP tool exposes an optional closed `project_intent` enum (`create`, `foreign`) and always applies the S-1 policy, using a workspace key pinned only from the server process environment variable `THOTH_MEM_WORKSPACE_PROJECT_KEY` (validated bounded identity; invalid values fail server startup closed rather than disable the guard); rejections return the existing bounded error envelope with codes `project_not_found` / `project_mismatch`, `retryable: false`, and record no evidence, memory, project, session or telemetry rows; saves to registered projects without a pin behave as today; affected tool-layer tests are updated to register projects first or pass `project_intent: "create"`; MCP, Pi and OpenCode declaration budgets are raised only by the measured growth and re-pinned; the six tool names are unchanged.
+- S-3: Pi and OpenCode launch their MCP child with `THOTH_MEM_WORKSPACE_PROJECT_KEY` set to the local workspace key resolved by `resolveLocalProjectIdentity` for the host's directory (the same key their lifecycle dispatches); if the local identity cannot be resolved the variable is omitted (generic behavior) and a bounded diagnostic is emitted; their forwarded `mem_save` exposes `project_intent`; a save from Pi/OpenCode to the current workspace key (including after a clone binding or merge into another canonical key) succeeds, while a save to another registered project fails with `project_mismatch` unless `project_intent: "foreign"`.
+- S-4: All five thoth-mem SKILL.md copies and the Pi always-on guideline say: save to the verified current project; never copy a project key from recall results into `mem_save` unless the user explicitly asks to save into that project, then pass `project_intent: "foreign"`; pass `project_intent: "create"` only when deliberately starting a project that does not exist yet (e.g., generic MCP without lifecycle hooks); on `project_not_found`/`project_mismatch` do not retry with an opt-in unless that intent is real; copies remain identical and the distribution lock matches. README and docs/agent/persistence-retrieval.md describe the guard and the hosts where foreign-project checks are unavailable (Codex, Claude Code, generic MCP).
+
+## Decisions
+
+- The guard lives at the `mem_save` tool boundary via an explicit service policy evaluated inside the write transaction; service callers without a policy are unchanged (lifecycle, import, benchmarks, CLI administration).
+- One opt-in field `project_intent: 'create' | 'foreign'`; `create` implies the target is new (and therefore not the workspace), `foreign` only admits registered targets.
+- The workspace pin is a server-process environment variable set by in-process native hosts (Pi, OpenCode) at child launch; per-call arguments cannot set or override it.
+- A pinned workspace key that is itself unregistered may be created without `project_intent` (the host's own project, e.g., before lifecycle admission succeeded).
+- Codex, Claude Code and generic MCP get only the unregistered-key guard in this change.
+
+## Risks
+
+- R-1: The guard is bypassable or leaves side effects, or it breaks saves that must keep working: some `mem_save` branch skips the check, a rejection still writes project/session/evidence/telemetry rows, the canonical comparison misjudges merged or clone-bound projects, or lifecycle/import/CLI paths start failing (S-1, S-2).
+- R-2: The workspace pin is wrong or stale on Pi/OpenCode, causing false `project_mismatch` rejections for the current project or silently disabling the foreign guard (S-3).
+- R-3: Schema/declaration growth breaks host contracts, pinned budgets or the packaged skill distribution (S-2, S-4).
+
+## Deltas
+
+- `ADDED tools` **mem_save MUST Guard Project Admission** — `mem_save` MUST reject, with zero side effects and a bounded non-retryable error, a target `project_key` that resolves to no registered project (`project_not_found`) unless `project_intent` is `create` or the key equals the server's pinned workspace key, and, when the server has a pinned workspace key, a target whose canonical project differs from the workspace's canonical project (`project_mismatch`) unless `project_intent` is `create` or `foreign`; merged and bound projects compare by canonical project; saves to the current project need no opt-in.
+  - GIVEN a server pinned to workspace project A and registered project B; WHEN `mem_save` targets B without `project_intent`, then B with `project_intent: "foreign"`, then unregistered C without `project_intent`; THEN the first and third calls fail with `project_mismatch` and `project_not_found` without writing any rows and the second call persists into B.
+- `ADDED harness-integration` **Native Hosts MUST Pin the Workspace Project for Saves** — Pi and OpenCode MUST launch their MCP child with the locally resolved workspace project key in `THOTH_MEM_WORKSPACE_PROJECT_KEY`, omit it with a bounded diagnostic when local identity cannot be resolved, and expose `project_intent` on forwarded `mem_save`; shared skills MUST direct agents to save into the verified current project and to use `project_intent` only for an explicit user request or a deliberately new project.
+  - GIVEN a Pi session in a Git workspace with registered project A and another registered project B; WHEN the agent saves to A and then to B without `project_intent`; THEN the save to A succeeds and the save to B fails with `project_mismatch`.
+
+## Plan
+
+Approach: add a read-only admission check to the service save operations (policy object passed explicitly; absent policy = current behavior), evaluated inside each transaction before `ensureProject`; wire the MCP handler to always pass the policy with `project_intent` and the env-pinned workspace key, validating the env at server startup; have Pi and OpenCode set the env on child launch from their resolved local identity; then guidance and docs. TDD per unit, then `simplify`. Broader checks: `pnpm run build`, suite excluding the two packed smoke files, packed smoke separately with `--maxWorkers 1`, `pnpm run integration:verify`.
+
+- [ ] S-1: Service-level project admission policy for save operations
+  - Outcome: four save operations honor an explicit admission policy per S-1 with zero side effects on rejection
+  - Known entrypoints: src/memory-core/service.ts (save ~592-654, submitObservation ~663, reviewObservation ~753, promoteObservation ~786-810), src/memory-core/sqlite/ledger.ts (resolveProjectIdentityKey ~54-62, ensureProject ~269-315), src/memory-core/contracts.ts (save input types), tests/memory-core/project-identity.test.ts, tests/memory-core/project-merge.test.ts
+  - SKILLS: tdd C:\Users\EremesNG\.pi\agent\skills\tdd\SKILL.md; SQLite C:\DEV\Proyectos\Webstorm\thoth-mem\.agents\skills\sqlite\SKILL.md; simplify C:\Users\EremesNG\.pi\agent\skills\simplify\SKILL.md
+  - Inputs: exploration evidence and user decisions in Log
+  - Dependencies: none
+  - Output: policy type and checks; tests: unregistered target rejected without rows (projects, sessions, evidence, memories, observations, FTS) for every operation; `create` admits; pinned workspace match by exact key, by alias/fingerprint binding and by merge into canonical; mismatch rejected; `foreign` admits registered and rejects unregistered; unregistered pinned workspace key admitted without intent; no-policy callers unchanged (existing suites)
+  - Owner: thoth-worker
+  - Writes: src/memory-core/service.ts, src/memory-core/sqlite/ledger.ts, src/memory-core/contracts.ts, tests/memory-core/**
+  - Interface boundaries: lifecycle, import writer, benchmarks and CLI call the service without a policy and stay unchanged
+  - Focused check and PASS evidence: `pnpm vitest run tests/memory-core --maxWorkers 3 --testTimeout 40000` passes
+  - Return milestone: memory-core tests green
+  - Stop / reassessment: a branch cannot evaluate the policy before its first write without restructuring shared transaction helpers
+  - Commit: PENDING
+- [ ] S-2: MCP `project_intent`, env workspace pin, bounded rejections and re-pinned budgets
+  - Outcome: `mem_save` handler always applies the policy; server reads and validates `THOTH_MEM_WORKSPACE_PROJECT_KEY`; tests updated
+  - Known entrypoints: src/tools/index.ts (save branches ~143-155, ~389-419, ~485-499; error envelope ~254-255), src/server.ts (~16-50), tests/tools/mcp.test.ts, tests/tools/connection-session.test.ts, tests/tools/published-schema.test.ts, tests/tools/tool-budget.test.ts, tests/integration.test.ts, tests/integration/mcp-stdin-eof.test.ts, tests/integration/pi-tool-budget.test.ts, docs/agent/testing.md
+  - SKILLS: tdd C:\Users\EremesNG\.pi\agent\skills\tdd\SKILL.md; simplify C:\Users\EremesNG\.pi\agent\skills\simplify\SKILL.md
+  - Inputs: accepted S-1 service API
+  - Dependencies: S-1
+  - Output: closed enum field, env pin with startup validation, error codes, tests (MCP-level reject/admit matrix with row counts and no telemetry on rejection; invalid env fails startup; unpinned saves to registered projects unchanged; auto-create-dependent fixtures updated), re-pinned budgets with the measured growth recorded
+  - Owner: thoth-worker
+  - Writes: src/tools/index.ts, src/server.ts, tests/tools/**, tests/integration.test.ts, tests/integration/mcp-stdin-eof.test.ts, tests/integration/pi-tool-budget.test.ts, the OpenCode budget test file, docs/agent/testing.md
+  - Interface boundaries: six tool names; Pi/OpenCode forwarded schemas; generic MCP consumers; `mem_session` lifecycle path untouched
+  - Focused check and PASS evidence: `pnpm vitest run tests/tools tests/integration tests/integration.test.ts --exclude tests/integration/public-marketplace-smoke.test.ts --maxWorkers 3 --testTimeout 40000` passes with new pins
+  - Return milestone: tool and integration tests green
+  - Stop / reassessment: budget growth exceeds about 300 chars on any host, or the SDK pre-validation path cannot carry the new error codes
+  - Commit: PENDING
+- [ ] S-3: Pi and OpenCode pin the workspace project on child launch
+  - Outcome: both hosts set the env from local identity and expose `project_intent`
+  - Known entrypoints: src/integration/mcp-child-client.ts (options env), src/integration/pi/mcp-client.ts, src/integration/pi/index.ts (~123-195), src/integration/pi/lifecycle.ts (~46-49), src/integration/pi/tool-surface.ts, src/integration/opencode/plugin.ts, src/integration/opencode/tools.ts, src/integration/opencode/lifecycle.ts, src/integration/project-identity.ts (resolveLocalProjectIdentity), tests/integration/pi-native-plugin.test.ts, tests/integration/opencode-native-plugin.test.ts, tests/integration/mcp-child-client.test.ts
+  - SKILLS: tdd C:\Users\EremesNG\.pi\agent\skills\tdd\SKILL.md; simplify C:\Users\EremesNG\.pi\agent\skills\simplify\SKILL.md
+  - Inputs: accepted S-2 env name and schema
+  - Dependencies: S-2
+  - Output: env wiring with unresolved-identity omission and bounded diagnostic; tests: child env carries the same key as lifecycle dispatch; save to current workspace succeeds (also after merge/clone binding); save to another registered project rejected unless `foreign`; unresolved identity omits the pin
+  - Owner: thoth-worker
+  - Writes: src/integration/mcp-child-client.ts, src/integration/pi/**, src/integration/opencode/**, tests/integration/pi-native-plugin.test.ts, tests/integration/opencode-native-plugin.test.ts, tests/integration/mcp-child-client.test.ts
+  - Interface boundaries: lifecycle dispatch key and recovery echo unchanged; child spawn timing (the pin must be the same directory the lifecycle uses; if the child is launched before identity is known or reused across directories, return for reassessment)
+  - Focused check and PASS evidence: `pnpm vitest run tests/integration --exclude tests/integration/public-marketplace-smoke.test.ts --maxWorkers 3 --testTimeout 40000` passes
+  - Return milestone: integration tests green
+  - Stop / reassessment: child lifetime spans several workspace directories or launches before local identity is resolvable
+  - Commit: PENDING
+- [ ] S-4: Shared skills, Pi guideline and docs describe the save guard
+  - Outcome: identical guidance across five SKILL.md copies plus Pi guideline; README and docs/agent/persistence-retrieval.md updated; distribution lock updated
+  - Known entrypoints: plugin/skills/thoth-mem/SKILL.md, integrations/{claude-code,codex,opencode,pi}/skills/thoth-mem/SKILL.md, src/integration/pi/tool-surface.ts (guideline), plugin/distribution-lock.json, README.md, docs/agent/persistence-retrieval.md
+  - SKILLS: none
+  - Inputs: accepted S-2/S-3 names and behavior
+  - Dependencies: S-3
+  - Output: guidance text, docs, pinned size updates
+  - Owner: thoth-worker
+  - Writes: the five SKILL.md copies, src/integration/pi/tool-surface.ts, plugin/distribution-lock.json, README.md, docs/agent/persistence-retrieval.md, related tests under tests/packaging/** or tests/integration/** only for pinned sizes
+  - Interface boundaries: packaging inventory and canonical-product contract tests
+  - Focused check and PASS evidence: `pnpm run build`; suite excluding the two packed smoke files passes; packed smoke files pass with `--maxWorkers 1`; `pnpm run integration:verify` passes; copies byte-identical
+  - Return milestone: full verification green
+  - Stop / reassessment: skill growth pushes a host past a pinned limit that cannot be re-pinned minimally
+  - Commit: PENDING
+
+## Authorization
+
+Accepted values: Plan review: `OKAY | SKIPPED`; Plan review selection:
+`EXPLICIT_REVIEW | EXPLICIT_SKIP | DEFAULT_REVIEW_AFTER_3`; Implementation:
+`AUTHORIZED`. Put notes on separate lines below the fields, never on field lines.
+
+**Plan review**: PENDING
+**Plan review selection**: PENDING
+**Implementation**: PENDING
+
+## Verification
+
+Accepted values: Reviewer: `oracle`; Independent from implementer: `Yes`;
+Verdict: `PASS`; Reviewed record SHA-256: 64 lowercase hex characters hashing
+exact UTF-8 bytes before the case-sensitive `## Authorization` heading. Use
+exactly one SHA field line; put notes on separate lines below the fields.
+
+**Reviewer**: PENDING
+**Independent from implementer**: PENDING
+**Verdict**: PENDING
+**Reviewed record SHA-256**: PENDING
+
+**Oracle envelope**:
+
+```thoth-result
+PENDING
+```
+
+After PASS, root pastes the Oracle's unchanged final-verification envelope here.
+
+- S-1: PENDING | check | evidence
+- S-2: PENDING | check | evidence
+- S-3: PENDING | check | evidence
+- S-4: PENDING | check | evidence
+- Source: .thoth/specs/tools/spec.md | sha256:6176667640d1964f4153ad6ce30542688e9646932ee782f6de9eb5e1b967760f
+- Source: .thoth/specs/harness-integration/spec.md | sha256:90dc4e93324df308297de20aa1985cabd253c6961f39bd6d792021b29e118515
+
+Set Archive to `READY` after recording the final PASS and evidence for every S-n.
+
+**Archive**: PENDING
