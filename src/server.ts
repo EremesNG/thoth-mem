@@ -19,8 +19,9 @@ export function createServer(options: ServerOptions = {}): { server: McpServer; 
   const databasePath = options.databasePath ?? join(dataDir, 'memory.sqlite');
   const service = new MemoryService({ databasePath });
   const server = new McpServer({ name: 'thoth-mem', version: VERSION }, { instructions: SERVER_INSTRUCTIONS });
-  // Launch metadata affects attribution only; it never supplies root authority.
-  const nativeHost = ['opencode', 'codex', 'claude', 'pi'].includes(process.env.THOTH_MEM_NATIVE_HOST?.trim() ?? '');
+  // Only the launch marker can admit fingerprints. Client info is attribution-only.
+  const launchHost = process.env.THOTH_MEM_NATIVE_HOST?.trim();
+  const nativeHarness = (['opencode', 'codex', 'claude', 'pi'] as const).find((host) => host === launchHost);
   let nativeClient: boolean | undefined;
   let rootSessionKey: string | undefined;
   let finalized = false;
@@ -40,9 +41,10 @@ export function createServer(options: ServerOptions = {}): { server: McpServer; 
   };
   server.server.onclose = finalizeConnectionSessions;
   registerTools(server, service, {
+    nativeHarness,
     connectionSession: () => {
       if (finalized) throw new Error('MCP connection is closed');
-      nativeClient ??= nativeHost || server.server.getClientVersion()?.name === 'thoth-mem-pi';
+      nativeClient ??= nativeHarness !== undefined || server.server.getClientVersion()?.name === 'thoth-mem-pi';
       return nativeClient ? undefined : { rootSessionKey: rootSessionKey ??= `${MCP_CONNECTION_SESSION_PREFIX}${randomUUID()}`, harness: 'mcp' };
     },
   });

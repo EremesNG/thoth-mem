@@ -113,8 +113,9 @@ export function createMcpChildClient(options: McpChildClientOptions): McpChildCl
     try { await target.close(); } catch { report(`${options.diagnosticPrefix}_close_failed`); }
   };
 
-  const connect = async (expectedGeneration: number): Promise<McpChildConnection> => {
+  const connect = async (expectedGeneration: number, signal?: AbortSignal): Promise<McpChildConnection> => {
     await disposing;
+    if (signal?.aborted) throw new Error('request aborted');
     if (closed) throw new Error(`${options.label} client is closed`);
     if (expectedGeneration !== generation) throw new Error(`${options.label} connection attempt is stale`);
     if (connection) return connection;
@@ -164,10 +165,12 @@ export function createMcpChildClient(options: McpChildClientOptions): McpChildCl
 
   return {
     async callTool(name, arguments_, signal) {
+      if (signal?.aborted) throw boundedError(new Error('request aborted'), options);
       let active: McpChildConnection | undefined;
       const callGeneration = generation;
       try {
-        active = await timed(connect(callGeneration), signal, options.startupTimeoutError?.() ?? new McpChildStartupTimeoutError(), startupTimeoutMs);
+        active = await timed(connect(callGeneration, signal), signal, options.startupTimeoutError?.() ?? new McpChildStartupTimeoutError(), startupTimeoutMs);
+        if (signal?.aborted) throw new Error('request aborted');
         const value = await timed(active.callTool(name, arguments_, signal), signal);
         const serialized = JSON.stringify(value);
         if (Buffer.byteLength(serialized, 'utf8') > maxOutputBytes) throw new Error('response exceeded output limit');

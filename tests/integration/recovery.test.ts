@@ -1,3 +1,4 @@
+import { execFileSync } from 'node:child_process';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -8,6 +9,7 @@ import type { LifecycleResult } from '../../src/memory-core/contracts.js';
 import { MemoryService } from '../../src/memory-core/service.js';
 import { identityOnlyRecovery, recoveryWithProvenance, verifiedRecovery } from '../../src/integration/recovery.js';
 import { resolveLocalProjectIdentity } from '../../src/integration/project-identity.js';
+import { seedCloneIdentity } from './fixtures/clone-identity.js';
 
 const roots: string[] = [];
 afterEach(() => { for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true }); });
@@ -24,6 +26,41 @@ function resultFixture(withMemory = true): { result: LifecycleResult; cwd: strin
 }
 
 describe('shared native recovery validation', () => {
+  it.each(['codex', 'claude'])('binds the native %s CLI session start and rejects a non-dispatch recovery key', (harness) => {
+    const root = mkdtempSync(join(tmpdir(), 'thoth-native-cli-clone-')); roots.push(root);
+    const { cwd, clone, original, canonicalId, memoryId } = seedCloneIdentity(root);
+    const stdout = execFileSync(process.execPath, ['dist/index.js', 'lifecycle', '--harness', harness, '--data-dir', root], {
+      input: JSON.stringify({ cwd, hook_event_name: 'SessionStart', session_id: 'clone-root', source: 'startup' }),
+      encoding: 'utf8', windowsHide: true, timeout: 10_000,
+    });
+    const { identity, data } = JSON.parse(stdout) as { identity: object; data: LifecycleResult };
+    expect(identity).toEqual({ root_session_id: 'clone-root', project_key: clone.key, project_name: original.name });
+    expect(data).toMatchObject({ projectKey: clone.key, projectId: canonicalId, recovery: { selectedMemoryIds: [memoryId] } });
+    expect(recoveryWithProvenance(data, 'clone-root', cwd, harness)).toEqual({ source: 'verified', block: data.recovery!.context });
+    const wrong = structuredClone(data);
+    wrong.projectKey = original.key;
+    wrong.recovery!.context = wrong.recovery!.context.replace(clone.key, original.key);
+    expect(recoveryWithProvenance(wrong, 'clone-root', cwd, harness)).toMatchObject({ source: 'fallback' });
+    const wrongHeader = structuredClone(data);
+    wrongHeader.recovery!.context = wrong.recovery!.context.replace(clone.key, original.key);
+    expect(recoveryWithProvenance(wrongHeader, 'clone-root', cwd, harness)).toMatchObject({ source: 'fallback' });
+  });
+
+  it('does not admit a non-native lifecycle CLI selector or caller-supplied fingerprints', () => {
+    const root = mkdtempSync(join(tmpdir(), 'thoth-cli-untrusted-clone-')); roots.push(root);
+    const { cwd, clone, databasePath } = seedCloneIdentity(root);
+    const run = (args: string[], event: object) => execFileSync(process.execPath, ['dist/index.js', 'lifecycle', '--data-dir', root, ...args], {
+      input: JSON.stringify(event), encoding: 'utf8', stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true, timeout: 10_000,
+    });
+    expect(() => run(['--harness', 'mcp'], { cwd, hook_event_name: 'SessionStart', session_id: 'clone-root', source: 'startup' })).toThrow(/Unsupported native lifecycle harness/u);
+    expect(() => run([], {
+      version: 3, harness: 'pi', intent: 'session.enroll', projectKey: clone.key, projectName: clone.name, rootSessionKey: 'clone-root', eventKey: 'start', fingerprints: clone.fingerprints,
+    })).toThrow(/fingerprints.*native/iu);
+    const service = new MemoryService({ databasePath });
+    try { expect(service.listProjects().map(({ key }) => key)).not.toContain(clone.key); }
+    finally { service.close(); }
+  });
+
   it('accepts one exact bounded source-attributed block and renders identity fallback', () => {
     const { result, cwd } = resultFixture();
     expect(verifiedRecovery(result, 'session-1', cwd, 'pi')).toBe(result.recovery!.context);

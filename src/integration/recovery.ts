@@ -1,7 +1,7 @@
 import { createHash } from 'node:crypto';
 import { basename } from 'node:path';
 
-import { MEMORY_KIND_VALUES, type ContextItem, type Harness, type LifecycleResult, type SummaryContextItem } from '../memory-core/contracts.js';
+import { MEMORY_KIND_VALUES, type ContextItem, type Harness, type LifecycleResult, type ProjectIdentityInput, type SummaryContextItem } from '../memory-core/contracts.js';
 import { EMPTY_RECOVERY_NOTICE, MAX_HOST_OUTPUT_CODE_POINTS, RECOVERY_TAG_END, RECOVERY_TAG_START, UNAVAILABLE_RECOVERY_NOTICE, renderContinuation } from '../memory-core/continuation.js';
 import { resolveLocalProjectIdentity } from './project-identity.js';
 
@@ -29,13 +29,22 @@ export function isOwnedRecoveryBlock(value: string): boolean {
   return value.startsWith(`${RECOVERY_TAG_START}\n`) && value.endsWith(`\n${RECOVERY_TAG_END}`);
 }
 
+type RecoveryProject = Pick<ProjectIdentityInput, 'key' | 'name'>;
+
+function resolveRecoveryProject(directory: string): RecoveryProject {
+  const project = resolveLocalProjectIdentity(directory);
+  return { key: project.key, name: project.name || basename(directory) };
+}
+
+function renderIdentityOnly(rootSessionKey: string, project: RecoveryProject): string {
+  return renderContinuation({ rootSessionKey, projectKey: project.key, projectName: project.name, items: [] }).context
+    .replace(`\n${EMPTY_RECOVERY_NOTICE}\n`, `\n${UNAVAILABLE_RECOVERY_NOTICE}\n`);
+}
+
 export function identityOnlyRecovery(rootSessionKey: string, directory: string): string | undefined {
   if (!boundedIdentifier(rootSessionKey)) return undefined;
-  try {
-    const project = resolveLocalProjectIdentity(directory);
-    return renderContinuation({ rootSessionKey, projectKey: project.key, projectName: project.name || basename(directory), items: [] }).context
-      .replace(`\n${EMPTY_RECOVERY_NOTICE}\n`, `\n${UNAVAILABLE_RECOVERY_NOTICE}\n`);
-  } catch { return undefined; }
+  try { return renderIdentityOnly(rootSessionKey, resolveRecoveryProject(directory)); }
+  catch { return undefined; }
 }
 
 export interface RecoveryBlock {
@@ -47,14 +56,18 @@ export function verifiedRecovery(result: LifecycleResult | undefined, rootSessio
   return recoveryWithProvenance(result, rootSessionKey, directory, harness)?.block;
 }
 
-export function recoveryWithProvenance(result: LifecycleResult | undefined, rootSessionKey: string, directory: string, harness?: Harness): RecoveryBlock | undefined {
-  const fallbackBlock = identityOnlyRecovery(rootSessionKey, directory);
-  const fallback: RecoveryBlock | undefined = fallbackBlock ? { block: fallbackBlock, source: 'fallback' } : undefined;
-  let localProject;
-  try { localProject = resolveLocalProjectIdentity(directory); } catch { return fallback; }
+export function recoveryWithProvenance(result: LifecycleResult | undefined, rootSessionKey: string, dispatch: string | RecoveryProject, harness?: Harness): RecoveryBlock | undefined {
+  if (!boundedIdentifier(rootSessionKey)) return undefined;
+  let project: RecoveryProject;
+  let fallback: RecoveryBlock;
+  try {
+    project = typeof dispatch === 'string' ? resolveRecoveryProject(dispatch) : dispatch;
+    fallback = { block: renderIdentityOnly(rootSessionKey, project), source: 'fallback' };
+  } catch { return undefined; }
   const recovery = result?.recovery;
-  const expectedSessionId = result && harness ? stableSessionId(result.projectId, harness, rootSessionKey) : result?.sessionId;
-  if (!fallback || !recovery || result.projectKey !== localProject.key || result.sessionId !== expectedSessionId || !safeProjectName(result.projectName)) return fallback;
+  if (!recovery || result.projectKey !== project.key || !safeProjectName(result.projectName)) return fallback;
+  // The returned key is the local dispatch key, but the returned project ID owns the session.
+  if (harness && result.sessionId !== stableSessionId(result.projectId, harness, rootSessionKey)) return fallback;
   const context = recovery.context;
   const codePointLength = Array.from(context).length;
   const selectedIds = recovery.items.map((item) => item.id);

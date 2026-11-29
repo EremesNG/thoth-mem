@@ -271,13 +271,16 @@ export async function runCli(args: string[]): Promise<number> {
   }
   if (command === 'lifecycle') {
     try {
-      const event = JSON.parse(readFileSync(0, 'utf8')) as AdapterEvent; const nativeHarness = value(args, '--harness') as 'opencode' | 'codex' | 'claude' | undefined;
+      const event = JSON.parse(readFileSync(0, 'utf8')) as AdapterEvent;
+      const nativeHarness = value(args, '--harness');
+      if (nativeHarness !== undefined && nativeHarness !== 'opencode' && nativeHarness !== 'codex' && nativeHarness !== 'claude') throw new Error('Unsupported native lifecycle harness');
       const dataDir = loadRuntimeConfig({ explicitDataDir: value(args, '--data-dir') }).dataDir;
       mkdirSync(dataDir, { recursive: true });
       const service = new MemoryService({ databasePath: join(dataDir, 'memory.sqlite') });
       try {
         const normalized = nativeHarness ? normalizeNativePayload(nativeHarness, event) : normalizeAdapterEvent(event);
-        const data = service.lifecycle(normalized);
+        // Only native adapters resolve fingerprints locally; protocol-v3 events are not admitted.
+        const data = service.lifecycle(normalized, nativeHarness !== undefined);
         process.stdout.write(`${JSON.stringify({ schema: 'thoth-mem.lifecycle', identity: { root_session_id: normalized.rootSessionKey, project_key: data.projectKey, project_name: data.projectName }, data })}\n`);
       } finally { service.close(); }
       return 0;

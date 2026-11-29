@@ -108,7 +108,8 @@ describe('MCP boundary', () => {
       expect(sessionTool?.description).toContain('Record verified root lifecycle events, never ordinary saves.');
       expect(sessionTool?.description).toContain('guide_post_compact content carries host compaction text.');
       expect(sessionTool?.inputSchema).toMatchObject({ properties: {
-        event_key: { description: 'Stable lifecycle key; retries must resend identical content/summary.' },
+        event_key: { description: 'Stable lifecycle key; resend identical content/summary on retry.' },
+        fingerprints: { type: 'object', properties: { remote: { type: 'string' }, rootCommits: { type: 'array', items: { type: 'string' } } } },
         summary: {
           description: 'Session summary.',
           required: ['coverage', 'generator', 'claims'],
@@ -130,6 +131,7 @@ describe('MCP boundary', () => {
           },
         },
       } });
+      expect(sessionTool?.inputSchema.required).not.toContain('fingerprints');
       const summarySchema = (sessionTool?.inputSchema.properties as Record<string, { properties: Record<string, unknown> }>).summary!;
       expect(Object.keys(summarySchema.properties)).toEqual(['coverage', 'generator', 'claims']);
     } finally {
