@@ -259,3 +259,13 @@ Pi and OpenCode MUST NOT place recovery, identity, or any other database-derived
 - **GIVEN** a Pi root session and an OpenCode root session with a delegated child, the memory server being unavailable when each root starts
 - **WHEN** each root sends several prompts while the server becomes reachable, a memory is saved, the Pi extension reloads, and the OpenCode root is compacted and resumed after OpenCode restarts
 - **THEN** no Pi system prompt and no prompt text or request transform carries thoth-mem content, the Pi first prompt carries the identity-only block and exactly one later Pi prompt the verified block, the reloaded Pi run appends nothing, the first OpenCode request's instruction baseline carries the identity-only entry and exactly one later root prompt replaces it with the verified entry, OpenCode compaction and resume write nothing, and the child receives no block or entry
+
+### Requirement: Bound Project Keys MUST Preserve Native Recovery Identity
+
+When a native dispatch key is bound or merged into another project, recovery and tool responses MUST echo the dispatch key, new sessions MUST be owned by and derive their IDs from the canonical project, and native validation MUST accept that pairing while still rejecting mismatched keys.
+
+#### Scenario: Bound Project Keys MUST Preserve Native Recovery Identity
+
+- **GIVEN** a fresh clone whose key was bound to a known project
+- **WHEN** its first native Pi or OpenCode session starts
+- **THEN** the recovery block shows the clone's key, passes validation, and includes a prior memory of the known project
