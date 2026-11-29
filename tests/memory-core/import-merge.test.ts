@@ -96,6 +96,37 @@ describe('legacy import into merged projects', () => {
     expect(await applyLegacyImport({ plan: plan() })).toMatchObject({ committed: true, integrity: { temporalLineage: true, baselinePreserved: true } });
   });
 
+  it('rejects an orphan supersession when the same-topic peer was retracted before a zero-collision merge', async () => {
+    const { plan } = fixture((service, targetPath) => {
+      const loser = save(service, source, 'Source decision');
+      const peer = save(service, target, 'Newer target decision', newer);
+      service.retract({ id: peer.id, evidence: { kind: 'explicit_save', content: 'Retract before merge.', capturedAt: '2024-03-01T00:00:00.000Z' } });
+      const merged = merge(service);
+      expect(merged.collisions).toEqual([]);
+      expect(service.get({ id: loser.id }).record).toMatchObject({ status: 'current', invalidAt: null });
+
+      const database = new Database(targetPath);
+      try {
+        database.prepare("UPDATE memories SET status='superseded',invalid_at=? WHERE id=?").run(merged.mergedAt!, loser.id);
+      } finally { database.close(); }
+    });
+    await expect(applyLegacyImport({ plan: plan() })).rejects.toMatchObject({ code: 'INTEGRITY_FAILED', message: expect.stringContaining('temporalLineage') });
+  });
+
+  it('verifies a merge collision when its winner was retracted after the merge', async () => {
+    const { plan } = fixture((service) => {
+      const loser = save(service, source, 'Older source decision');
+      const winner = save(service, target, 'Newer target decision', newer);
+      const merged = merge(service);
+      expect(merged.collisions).toEqual([{ topicKey: topic, winnerId: winner.id, supersededIds: [loser.id] }]);
+      const capturedAt = new Date(Date.parse(merged.mergedAt!) + 1).toISOString();
+      service.retract({ id: winner.id, evidence: { kind: 'explicit_save', content: 'Retract after merge.', capturedAt } });
+    });
+    const importPlan = plan();
+    expect(await applyLegacyImport({ plan: importPlan })).toMatchObject({ committed: true, integrity: { temporalLineage: true, baselinePreserved: true } });
+    expect(await applyLegacyImport({ plan: importPlan })).toMatchObject({ committed: true, duplicate: true, integrity: { temporalLineage: true } });
+  });
+
   it('verifies explicit supersession across members after a merge', async () => {
     const { plan } = fixture((service) => {
       const winner = save(service, source, 'Existing source winner');

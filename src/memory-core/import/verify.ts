@@ -199,8 +199,9 @@ function expectedReceipts(plan: ImportPlan, dataset: LegacyDataset, importedAt: 
 
 function verifyTemporalLineage(database: Database.Database, importId: string, replay: boolean): boolean {
   const memories = database.prepare(`
-    SELECT id,project_id,topic_key,status,valid_from,invalid_at,supersedes_id,julianday(valid_from) AS valid_day FROM memories
-  `).all() as Array<{ id: string; project_id: string; topic_key: string | null; status: string; valid_from: string; invalid_at: string | null; supersedes_id: string | null; valid_day: number | null }>;
+    SELECT id,project_id,topic_key,status,valid_from,invalid_at,supersedes_id,
+      julianday(valid_from) AS valid_day,julianday(invalid_at) AS invalid_day FROM memories
+  `).all() as Array<{ id: string; project_id: string; topic_key: string | null; status: string; valid_from: string; invalid_at: string | null; supersedes_id: string | null; valid_day: number | null; invalid_day: number | null }>;
   const byId = new Map(memories.map((memory) => [memory.id, memory]));
   const imported = importedMemoryIds(database, importId);
   const canonicalIds = new Map<string, string>();
@@ -239,16 +240,22 @@ function verifyTemporalLineage(database: Database.Database, importId: string, re
     return projectId;
   };
   const mergeBacksSupersession = (memory: typeof memories[number], boundary: string): boolean => {
-    if (memory.topic_key === null || (!replay && imported.has(memory.id))) return false;
+    const boundaryDay = memory.invalid_day;
+    if (memory.topic_key === null || boundaryDay === null || (!replay && imported.has(memory.id))) return false;
     const before = groupAt(memory.project_id, boundary, false);
     const after = groupAt(memory.project_id, boundary, true);
-    // Merge closes the loser's interval without rewriting the winner's existing lineage.
-    // Require a higher-priority peer on the other side of a merge at that exact boundary.
+    const loserDay = memory.valid_day ?? -Infinity;
+    // Merge closes the loser's interval without rewriting the winner's lineage.
+    // Require a higher-priority peer that was current on the other side of that merge.
     return (topicGroups.get(topicGroup(memory)) ?? []).some((peer) => {
-      if (peer.project_id === memory.project_id || peer.status === 'historical' || (!replay && imported.has(peer.id))) return false;
-      const winnerDay = peer.valid_day ?? -Infinity;
-      const loserDay = memory.valid_day ?? -Infinity;
-      return (winnerDay > loserDay || (winnerDay === loserDay && peer.id < memory.id))
+      if (peer.project_id === memory.project_id || (!replay && imported.has(peer.id))) return false;
+      const winnerDay = peer.valid_day;
+      if (winnerDay === null || winnerDay > boundaryDay) return false;
+      const coversBoundary = peer.status === 'current'
+        ? peer.invalid_at === null
+        : (peer.status === 'retracted' || peer.status === 'superseded')
+          && peer.invalid_day !== null && peer.invalid_day > boundaryDay;
+      return coversBoundary && (winnerDay > loserDay || (winnerDay === loserDay && peer.id < memory.id))
         && groupAt(peer.project_id, boundary, false) !== before
         && groupAt(peer.project_id, boundary, true) === after;
     });
