@@ -88,7 +88,7 @@ A fresh clone of a previously known repository, at any path, recovers that repos
 
 Approach: extend the resolver with pure fingerprint computation; add a migration for three new tables (`project_fingerprints`, `project_key_bindings`, `project_merges`) without touching `projects`; extend `ensureProject` with exact key-binding lookup, the unique-match binding rule and canonical resolution through `project_merges`; switch project-scoped reads (recall, context, project views, observations) from `project_id = ?` to the resolved project group and make topic selection and receipt replay group-wide; echo the dispatch key while canonical projects own sessions; transport fingerprints from native integrations at session start; add merge/candidates service methods and CLI commands reusing an exported `ensureBackup`. Test first per unit (`tdd`), then a behavior-preserving `simplify` pass. Focused seams: `tests/integration/project-identity.test.ts` (temp git repos), `tests/memory-core/project-identity.test.ts`, migration tests, `tests/cli.test.ts`, native plugin tests; broader `pnpm run build` and `pnpm test` per `docs/agent/testing.md`.
 
-- [ ] S-1: Resolver emits normalized remote and root-commit fingerprints
+- [x] S-1: Resolver emits normalized remote and root-commit fingerprints
   - Outcome: `resolveLocalProjectIdentity` returns `fingerprints` (remote, rootCommits) for Git checkouts without changing key/marker behavior
   - Known entrypoints: src/integration/project-identity.ts, src/memory-core/contracts.ts (ProjectIdentityInput), tests/integration/project-identity.test.ts
   - SKILLS: tdd C:\Users\EremesNG\.pi\agent\skills\tdd\SKILL.md; simplify C:\Users\EremesNG\.pi\agent\skills\simplify\SKILL.md
@@ -101,8 +101,8 @@ Approach: extend the resolver with pure fingerprint computation; add a migration
   - Focused check and PASS evidence: `pnpm vitest run tests/integration/project-identity.test.ts` passes incl. SSH/HTTPS/scp equivalence, fork owner difference, no-remote, shallow/no-commit cases
   - Return milestone: tests green and diff limited to owned writes
   - Stop / reassessment: git command behavior differs on Windows in a way requiring new process handling
-  - Commit: PENDING
-- [ ] S-2: Migration adds fingerprint observations and merge linkage
+  - Commit: eb2682f
+- [x] S-2: Migration adds fingerprint observations and merge linkage
   - Outcome: new schema revision adding `project_fingerprints` (non-unique, indexed by kind+value), `project_key_bindings` (PRIMARY KEY key, project FK, kind CHECK in fingerprint|merge) and `project_merges` (PRIMARY KEY source, target FK, merged_at), no existing table altered, no backfill, no-op when current
   - Known entrypoints: src/memory-core/sqlite/schema.ts, src/memory-core/sqlite/migrations.ts, migration tests under tests/memory-core/
   - SKILLS: tdd C:\Users\EremesNG\.pi\agent\skills\tdd\SKILL.md; SQLite C:\DEV\Proyectos\Webstorm\thoth-mem\.agents\skills\sqlite\SKILL.md; simplify C:\Users\EremesNG\.pi\agent\skills\simplify\SKILL.md
@@ -115,8 +115,8 @@ Approach: extend the resolver with pure fingerprint computation; add a migration
   - Focused check and PASS evidence: migration test suite passes; existing positional `projects` inserts (ledger, src/memory-core/import/writer.ts, tests/adoption.test.ts fixtures) unchanged and green; a file-backed fixture of 100,000 evidence and 20,000 memories upgrades including backup and verification in under 5 s
   - Return milestone: migration tests green
   - Stop / reassessment: any need to rewrite existing rows or relax an immutability trigger
-  - Commit: PENDING
-- [ ] S-3: Ledger binds fresh clones on a unique fingerprint match and resolves merged projects
+  - Commit: 9454805
+- [x] S-3: Ledger binds fresh clones on a unique fingerprint match and resolves merged projects
   - Outcome: `ensureProject` resolves exact key bindings, persists fingerprints, applies the unique-match rule, follows `project_merges` to the canonical project; recall/context/project/observation reads use the resolved group; responses echo the dispatch key; sessions are owned by the canonical project
   - Known entrypoints: src/memory-core/sqlite/ledger.ts, src/memory-core/service.ts (ensureProject callers, recall/context/project queries, lifecycle rendering ~1094-1132), src/memory-core/observations.ts (listing ~311-334), tests/memory-core/project-identity.test.ts, retrieval tests
   - SKILLS: tdd C:\Users\EremesNG\.pi\agent\skills\tdd\SKILL.md; SQLite C:\DEV\Proyectos\Webstorm\thoth-mem\.agents\skills\sqlite\SKILL.md; simplify C:\Users\EremesNG\.pi\agent\skills\simplify\SKILL.md
@@ -129,8 +129,8 @@ Approach: extend the resolver with pure fingerprint computation; add a migration
   - Focused check and PASS evidence: `pnpm vitest run tests/memory-core` passes including explicit isolation assertions for unrelated projects
   - Return milestone: memory-core tests green
   - Stop / reassessment: group reads require changing a public tool output shape
-  - Commit: PENDING
-- [ ] S-4: Ledger refuses non-unique matches and records merge candidates
+  - Commit: 36c1f74
+- [x] S-4: Ledger refuses non-unique matches and records merge candidates
   - Outcome: zero/multiple remote matches, disjoint root commits, fork owner differences, and data-holding callers create or keep a separate project and record a read-only candidate
   - Known entrypoints: src/memory-core/sqlite/ledger.ts, src/memory-core/service.ts, tests/memory-core/project-identity.test.ts
   - SKILLS: tdd C:\Users\EremesNG\.pi\agent\skills\tdd\SKILL.md; simplify C:\Users\EremesNG\.pi\agent\skills\simplify\SKILL.md
@@ -143,8 +143,8 @@ Approach: extend the resolver with pure fingerprint computation; add a migration
   - Focused check and PASS evidence: `pnpm vitest run tests/memory-core` passes with each negative case asserting no cross-project visibility
   - Return milestone: memory-core tests green
   - Stop / reassessment: a negative case cannot be distinguished offline
-  - Commit: PENDING
-- [ ] S-5: Native integrations deliver fingerprints at session start
+  - Commit: 7b6bf57
+- [x] S-5: Native integrations deliver fingerprints at session start
   - Outcome: lifecycle CLI adapters, OpenCode and Pi pass fingerprints through to `ensureProject` on session start (Pi/OpenCode via an optional `mem_session` input); fingerprints admitted only on native connections with a root session pair; native recovery validation accepts the echoed dispatch key with a canonical-owned session ID
   - Known entrypoints: src/cli.ts lifecycle path, src/integration/adapters/index.ts, src/integration/opencode/lifecycle.ts, src/integration/pi/lifecycle.ts, src/integration/pi/index.ts, src/integration/recovery.ts (validation ~50-67), src/server.ts (native/generic connection distinction ~20-24,42-47), src/integration/mcp-child-client.ts (launcher host marker ~61-64), src/integration/pi/mcp-client.ts, src/tools/index.ts (mem_session ~307-309,376), native plugin tests
   - SKILLS: tdd C:\Users\EremesNG\.pi\agent\skills\tdd\SKILL.md; simplify C:\Users\EremesNG\.pi\agent\skills\simplify\SKILL.md
@@ -157,8 +157,8 @@ Approach: extend the resolver with pure fingerprint computation; add a migration
   - Focused check and PASS evidence: `pnpm vitest run tests/integration tests/tools` passes; tool budget tests within limits
   - Return milestone: integration tests green
   - Stop / reassessment: a host cannot deliver fingerprints without breaking its token budget
-  - Commit: PENDING
-- [ ] S-6: Project merge and candidates service plus CLI
+  - Commit: 14dd8a7
+- [x] S-6: Project merge and candidates service plus CLI
   - Outcome: `project merge` (dry-run/apply with backup, logical link, topic collision supersession, fail-closed selections) and `project candidates`
   - Known entrypoints: src/cli.ts (project commands), src/memory-core/service.ts, src/memory-core/sqlite/migrations.ts (ensureBackup export), tests/cli.test.ts
   - SKILLS: tdd C:\Users\EremesNG\.pi\agent\skills\tdd\SKILL.md; SQLite C:\DEV\Proyectos\Webstorm\thoth-mem\.agents\skills\sqlite\SKILL.md; simplify C:\Users\EremesNG\.pi\agent\skills\simplify\SKILL.md
@@ -171,8 +171,8 @@ Approach: extend the resolver with pure fingerprint computation; add a migration
   - Focused check and PASS evidence: `pnpm vitest run tests/cli.test.ts tests/memory-core tests/integration/recovery.test.ts` passes
   - Return milestone: merge tests green
   - Stop / reassessment: collision resolution requires mutating an immutable column
-  - Commit: PENDING
-- [ ] S-7: Specs and agent docs reflect adoption, candidates and merge
+  - Commit: 561bf46
+- [x] S-7: Specs and agent docs reflect adoption, candidates and merge
   - Outcome: docs/agent/persistence-retrieval.md and README/CLI help updated, including `thoth-mem migrate` as the post-upgrade prerequisite for first-session clone binding; canonical spec deltas applied at archive
   - Known entrypoints: docs/agent/persistence-retrieval.md, README.md, src/cli.ts help text
   - SKILLS: none
@@ -185,7 +185,7 @@ Approach: extend the resolver with pure fingerprint computation; add a migration
   - Focused check and PASS evidence: `pnpm run build` and `pnpm test` pass
   - Return milestone: full suite green
   - Stop / reassessment: packaging contract tests require spec changes before archive
-  - Commit: PENDING
+  - Commit: c4b441f
 
 ## Authorization
 
