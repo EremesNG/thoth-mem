@@ -176,6 +176,7 @@ describe('MCP boundary', () => {
       const saved = await handlers.mem_save({
         project_key: 'repo:timeline-mcp',
         project_name: 'timeline-mcp',
+        project_intent: 'create',
         event_key: 'timeline-memory',
         evidence: { kind: 'explicit_save', content: 'RAW SUPPORT MUST STAY DEFERRED' },
         memory: { kind: 'decision', title: 'Timeline choice', content: 'Use the compact timeline.', topic_key: 'timeline/choice', outcome: 'mixed' },
@@ -382,7 +383,7 @@ describe('MCP boundary', () => {
     const service = new MemoryService({ databasePath: ':memory:' });
     try {
       const handlers = createToolHandlers(service);
-      const saved = await handlers.mem_save({ project_key: 'repo:test', project_name: 'test', evidence: { kind: 'explicit_save', content: 'Use strict validation.' }, memory: { kind: 'decision', title: 'Validation', content: 'Use strict validation.', topic_key: 'validation/strict' } });
+      const saved = await handlers.mem_save({ project_key: 'repo:test', project_name: 'test', project_intent: 'create', evidence: { kind: 'explicit_save', content: 'Use strict validation.' }, memory: { kind: 'decision', title: 'Validation', content: 'Use strict validation.', topic_key: 'validation/strict' } });
       expect(saved.structuredContent).toMatchObject({ schema: 'thoth-mem.mcp.mem_save' });
       expect(JSON.stringify(saved.structuredContent)).not.toContain(`.mcp.v${2}.`);
       const compact = await handlers.mem_recall({ project_key: 'repo:test', query: 'validation', mode: 'compact', budget_chars: 300 });
@@ -403,19 +404,19 @@ describe('MCP boundary', () => {
       const handlers = createToolHandlers(service);
 
       for (const [index, kind] of evidenceKinds.entries()) {
-        const result = await handlers.mem_save({ project_key: `repo:evidence:${index}`, project_name: 'taxonomy', evidence: { kind, content: `Evidence ${kind}` } });
+        const result = await handlers.mem_save({ project_key: `repo:evidence:${index}`, project_name: 'taxonomy', project_intent: 'create', evidence: { kind, content: `Evidence ${kind}` } });
         expect(result.isError, kind).not.toBe(true);
       }
       for (const [index, kind] of memoryKinds.entries()) {
-        const result = await handlers.mem_save({ project_key: `repo:memory:${index}`, project_name: 'taxonomy', evidence: { kind: 'explicit_save', content: `Evidence ${kind}` }, memory: { kind, title: `Memory ${kind}`, content: `Memory ${kind}`, topic_key: `taxonomy/${kind}` } });
+        const result = await handlers.mem_save({ project_key: `repo:memory:${index}`, project_name: 'taxonomy', project_intent: 'create', evidence: { kind: 'explicit_save', content: `Evidence ${kind}` }, memory: { kind, title: `Memory ${kind}`, content: `Memory ${kind}`, topic_key: `taxonomy/${kind}` } });
         expect(result.isError, kind).not.toBe(true);
       }
       for (const [index, outcome] of memoryOutcomes.entries()) {
-        const result = await handlers.mem_save({ project_key: `repo:outcome:${index}`, project_name: 'taxonomy', evidence: { kind: 'explicit_save', content: `Evidence ${outcome}` }, memory: { kind: 'decision', title: `Memory ${outcome}`, content: `Memory ${outcome}`, outcome } });
+        const result = await handlers.mem_save({ project_key: `repo:outcome:${index}`, project_name: 'taxonomy', project_intent: 'create', evidence: { kind: 'explicit_save', content: `Evidence ${outcome}` }, memory: { kind: 'decision', title: `Memory ${outcome}`, content: `Memory ${outcome}`, outcome } });
         expect(result.isError, outcome).not.toBe(true);
       }
       for (const [index, harness] of harnesses.entries()) {
-        const result = await handlers.mem_save({ project_key: `repo:harness:${index}`, project_name: 'taxonomy', root_session_key: `root-${index}`, harness, evidence: { kind: 'explicit_save', content: `Evidence ${harness}` } });
+        const result = await handlers.mem_save({ project_key: `repo:harness:${index}`, project_name: 'taxonomy', project_intent: 'create', root_session_key: `root-${index}`, harness, evidence: { kind: 'explicit_save', content: `Evidence ${harness}` } });
         expect(result.isError, harness).not.toBe(true);
       }
       for (const [index, operation] of lifecycleOperations.entries()) {
@@ -445,7 +446,7 @@ describe('MCP boundary', () => {
     const service = new MemoryService({ databasePath: ':memory:' });
     try {
       const handlers = createToolHandlers(service);
-      const saved = await handlers.mem_save({ project_key: 'repo:telemetry', project_name: 'telemetry', evidence: { kind: 'explicit_save', content: 'Escalation source content.' }, memory: { kind: 'decision', title: 'Escalation', content: 'Escalation source content.' } });
+      const saved = await handlers.mem_save({ project_key: 'repo:telemetry', project_name: 'telemetry', project_intent: 'create', evidence: { kind: 'explicit_save', content: 'Escalation source content.' }, memory: { kind: 'decision', title: 'Escalation', content: 'Escalation source content.' } });
       const memoryId = (saved.structuredContent.data as { memory: { id: string } }).memory.id;
       const recall = await handlers.mem_recall({ project_key: 'repo:telemetry', query: 'escalation', correlation_id: 'trace-1' });
       const full = await handlers.mem_get({ id: memoryId, correlation_id: 'trace-1' });
@@ -458,10 +459,10 @@ describe('MCP boundary', () => {
     const service = new MemoryService({ databasePath: ':memory:' });
     try {
       const handlers = createToolHandlers(service);
-      const old = await handlers.mem_save({ project_key: 'repo:progressive', project_name: 'progressive', evidence: { kind: 'explicit_save', content: 'Old decision evidence.' }, memory: { kind: 'decision', title: 'Runtime', content: 'Use the old runtime.', topic_key: 'runtime' } });
+      const old = await handlers.mem_save({ project_key: 'repo:progressive', project_name: 'progressive', project_intent: 'create', evidence: { kind: 'explicit_save', content: 'Old decision evidence.' }, memory: { kind: 'decision', title: 'Runtime', content: 'Use the old runtime.', topic_key: 'runtime' } });
       const current = await handlers.mem_save({ project_key: 'repo:progressive', project_name: 'progressive', evidence: { kind: 'explicit_save', content: 'Current decision evidence.' }, memory: { kind: 'decision', title: 'Runtime', content: 'Use the current runtime.', topic_key: 'runtime' } });
       const handoff = await handlers.mem_save({ project_key: 'repo:progressive', project_name: 'progressive', evidence: { kind: 'handoff', content: 'Handoff evidence.' }, memory: { kind: 'handoff', title: 'Continuation', content: 'First pending action: finish the MCP boundary.', topic_key: 'handoff/current' } });
-      await handlers.mem_save({ project_key: 'repo:foreign', project_name: 'foreign', evidence: { kind: 'handoff', content: 'Foreign evidence.' }, memory: { kind: 'handoff', topic_key: 'handoff/test-line-212', title: 'Foreign', content: 'FOREIGN-PROJECT-CONTEXT' } });
+      await handlers.mem_save({ project_key: 'repo:foreign', project_name: 'foreign', project_intent: 'create', evidence: { kind: 'handoff', content: 'Foreign evidence.' }, memory: { kind: 'handoff', topic_key: 'handoff/test-line-212', title: 'Foreign', content: 'FOREIGN-PROJECT-CONTEXT' } });
       const oldMemory = (old.structuredContent.data as { memory: { id: string; evidenceIds: string[] } }).memory;
       const currentMemory = (current.structuredContent.data as { memory: { id: string; evidenceIds: string[] } }).memory;
       const handoffMemory = (handoff.structuredContent.data as { memory: { id: string; evidenceIds: string[] } }).memory;
@@ -511,7 +512,7 @@ describe('MCP boundary', () => {
     const service = new MemoryService({ databasePath: ':memory:' });
     try {
       const handlers = createToolHandlers(service);
-      const saved = await handlers.mem_save({ project_key: 'repo:context', project_name: 'context', evidence: { kind: 'explicit_save', content: 'Supporting evidence for the bounded context.' }, memory: { kind: 'decision', title: 'Bounded context', content: `Keep this public guidance. <private>${'secret'.repeat(20)}</private> ${'bounded '.repeat(30)}` } });
+      const saved = await handlers.mem_save({ project_key: 'repo:context', project_name: 'context', project_intent: 'create', evidence: { kind: 'explicit_save', content: 'Supporting evidence for the bounded context.' }, memory: { kind: 'decision', title: 'Bounded context', content: `Keep this public guidance. <private>${'secret'.repeat(20)}</private> ${'bounded '.repeat(30)}` } });
       const memory = (saved.structuredContent.data as { memory: { id: string; evidenceIds: string[] } }).memory;
       const context = await handlers.mem_context({ project_key: 'repo:context', budget_chars: 100, correlation_id: 'context-trace-1' });
       const full = await handlers.mem_get({ id: memory.id, correlation_id: 'context-trace-1' });
@@ -551,7 +552,7 @@ describe('MCP boundary', () => {
     const service = new MemoryService({ databasePath: ':memory:' });
     try {
       const handlers = createToolHandlers(service);
-      const support = await handlers.mem_save({ project_key: 'repo:summary', project_name: 'summary', root_session_key: 'root-1', harness: 'codex', event_key: 'support', evidence: { kind: 'explicit_save', content: 'SUPPORT CONTENT MUST STAY DEFERRED' } });
+      const support = await handlers.mem_save({ project_key: 'repo:summary', project_name: 'summary', project_intent: 'create', root_session_key: 'root-1', harness: 'codex', event_key: 'support', evidence: { kind: 'explicit_save', content: 'SUPPORT CONTENT MUST STAY DEFERRED' } });
       const supportId = (support.structuredContent.data as { evidence: { id: string } }).evidence.id;
       const submitted = await handlers.mem_session({
         operation: 'checkpoint_pre_compact', harness: 'codex', project_key: 'repo:summary', project_name: 'summary', root_session_key: 'root-1', event_key: 'summary-1',
@@ -587,7 +588,7 @@ describe('MCP boundary', () => {
     try {
       const handlers = createToolHandlers(service);
       const identity = { project_key: 'repo:near-limit-summary', project_name: 'near-limit-summary', root_session_key: 'root', harness: 'codex' };
-      const saved = await handlers.mem_save({ ...identity, event_key: 'support', evidence: { kind: 'explicit_save', content: 'Supported claims.' } });
+      const saved = await handlers.mem_save({ ...identity, project_intent: 'create', event_key: 'support', evidence: { kind: 'explicit_save', content: 'Supported claims.' } });
       const supportId = (saved.structuredContent.data as { evidence: { id: string } }).evidence.id;
       const submitted = await handlers.mem_session({
         ...identity, operation: 'checkpoint_pre_compact', event_key: 'summary',
@@ -732,7 +733,7 @@ describe('MCP boundary', () => {
     try {
       const handlers = createToolHandlers(service);
       const identity = { project_key: 'repo:observation-mcp', project_name: 'observation-mcp', root_session_key: 'root-1', harness: 'codex' as const };
-      const source = await handlers.mem_save({ ...identity, event_key: 'source', evidence: { kind: 'explicit_save', content: 'RAW SOURCE MUST STAY DEFERRED' } });
+      const source = await handlers.mem_save({ ...identity, project_intent: 'create', event_key: 'source', evidence: { kind: 'explicit_save', content: 'RAW SOURCE MUST STAY DEFERRED' } });
       const confirmation = await handlers.mem_save({ ...identity, event_key: 'confirmation', evidence: { kind: 'root_prompt', content: 'Confirm the local-only constraint.' } });
       const sourceId = (source.structuredContent.data as { evidence: { id: string } }).evidence.id;
       const confirmationId = (confirmation.structuredContent.data as { evidence: { id: string } }).evidence.id;
@@ -821,6 +822,7 @@ describe('MCP boundary', () => {
     const service = new MemoryService({ databasePath: ':memory:' });
     try {
       const handlers = createToolHandlers(service);
+      service.lifecycle({ operation: 'enroll', project: { key: 'repo:blank-session', name: 'validation' }, rootSessionKey: 'setup', harness: 'codex', eventKey: 'enroll' });
       for (const rootSessionKey of ['', ' \t ']) {
         const result = await handlers.mem_save({ project_key: 'repo:blank-session', project_name: 'validation', root_session_key: rootSessionKey, evidence: { kind: 'explicit_save', content: 'No session identity.' } });
         expect(result.isError).not.toBe(true);

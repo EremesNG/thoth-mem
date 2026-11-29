@@ -108,7 +108,7 @@ describe('generic MCP connection sessions', () => {
     vi.stubEnv('THOTH_MEM_NATIVE_HOST', harness);
     const connection = await connect();
     try {
-      expect((await save(connection.client)).sessionId).toBeNull();
+      expect((await save(connection.client, { project_intent: 'create' })).sessionId).toBeNull();
       expect(connection.service.adoption(project.project_key).sessions.count).toBe(0);
     } finally { await connection.close(); }
   });
@@ -116,14 +116,14 @@ describe('generic MCP connection sessions', () => {
   it('recognizes the repository-owned Pi client name as a native fallback', async () => {
     const connection = await connect('thoth-mem-pi');
     try {
-      expect((await save(connection.client)).sessionId).toBeNull();
+      expect((await save(connection.client, { project_intent: 'create' })).sessionId).toBeNull();
     } finally { await connection.close(); }
   });
 
   it('leaves explicit pairs untouched and rejects incomplete pairs', async () => {
     const connection = await connect();
     try {
-      const saved = await save(connection.client, { root_session_key: 'verified-root', harness: 'codex' });
+      const saved = await save(connection.client, { project_intent: 'create', root_session_key: 'verified-root', harness: 'codex' });
       expect(connection.service.adoption(project.project_key).sessions.perSession).toEqual([
         { sessionId: saved.sessionId, rootSessionKey: 'verified-root', harness: 'codex', saves: 1 },
       ]);
@@ -138,7 +138,7 @@ describe('generic MCP connection sessions', () => {
   it('denies root operations for its assigned identity even after native client-info spoofing', async () => {
     const connection = await connect();
     try {
-      const saved = await save(connection.client);
+      const saved = await save(connection.client, { project_intent: 'create' });
       const assigned = connection.service.adoption(project.project_key).sessions.perSession[0]!;
       const pair = { root_session_key: assigned.rootSessionKey, harness: assigned.harness };
       await connection.client.request({ method: 'initialize', params: {
@@ -172,7 +172,7 @@ describe('generic MCP connection sessions', () => {
     const previous = await connect();
     let pair!: { root_session_key: string; harness: string };
     try {
-      await save(previous.client);
+      await save(previous.client, { project_intent: 'create' });
       const assigned = previous.service.adoption(project.project_key).sessions.perSession[0]!;
       pair = { root_session_key: assigned.rootSessionKey, harness: assigned.harness };
     } finally { await previous.close(); }
@@ -186,7 +186,7 @@ describe('generic MCP connection sessions', () => {
         expect(await next.client.callTool({ name: 'mem_save', arguments: { ...project, ...pair, event_key: 'reused', ...branch } })).toMatchObject(denied);
       }
       expect(await next.client.callTool({ name: 'mem_session', arguments: { ...project, ...pair, operation: 'enroll', event_key: 'reused' } })).toMatchObject(denied);
-      expect((await save(next.client, pair)).sessionId).toEqual(expect.any(String));
+      expect((await save(next.client, { ...pair, project_intent: 'create' })).sessionId).toEqual(expect.any(String));
     } finally { await next.close(); }
   });
 
@@ -215,8 +215,8 @@ describe('generic MCP connection sessions', () => {
   it('finalizes every connection project exactly once on transport close, leaving explicit sessions alone', async () => {
     const connection = await connect();
     try {
-      const first = await save(connection.client);
-      const other = await save(connection.client, { project_key: 'repo:second-project' });
+      const first = await save(connection.client, { project_intent: 'create' });
+      const other = await save(connection.client, { project_intent: 'create', project_key: 'repo:second-project' });
       await save(connection.client, { root_session_key: 'native-root', harness: 'pi' });
       await connection.client.close();
       await connection.server.close();
@@ -235,7 +235,7 @@ describe('generic MCP connection sessions', () => {
   it('attributes sessionless evidence and memories to one mcp session per connection and project', async () => {
     const connection = await connect();
     try {
-      const first = await save(connection.client);
+      const first = await save(connection.client, { project_intent: 'create' });
       const second = await save(connection.client, { memory: undefined });
       expect(first.sessionId).toEqual(expect.any(String));
       expect(first.evidence.sessionId).toBe(first.sessionId);
@@ -244,7 +244,7 @@ describe('generic MCP connection sessions', () => {
       expect(connection.service.adoption(project.project_key).sessions.perSession).toEqual([
         { sessionId: first.sessionId, rootSessionKey: expect.any(String), harness: 'mcp', saves: 2 },
       ]);
-      const other = await save(connection.client, { project_key: 'repo:other-connection-project' });
+      const other = await save(connection.client, { project_intent: 'create', project_key: 'repo:other-connection-project' });
       expect(other.sessionId).not.toBe(first.sessionId);
       expect(connection.service.adoption('repo:other-connection-project').sessions.perSession[0]?.harness).toBe('mcp');
     } finally { await connection.close(); }

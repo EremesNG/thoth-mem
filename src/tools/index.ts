@@ -13,6 +13,7 @@ import {
   OBSERVATION_REVIEW_VERDICT_VALUES,
   OBSERVATION_SCOPE_VALUES,
   OBSERVATION_STATE_VALUES,
+  ProjectAdmissionError,
   SESSION_SUMMARY_CLAIM_KIND_VALUES,
   SESSION_SUMMARY_GENERATOR_KIND_VALUES,
   SESSION_SUMMARY_LIMITS,
@@ -143,6 +144,7 @@ const observationPromotionSchema = z.object({ observation_id: z.string().min(1).
 const memSaveBaseInputSchema = z.object({
   project_key: projectKeySchema.describe('Copy opaque project_key verbatim from verified native identity; never derive from names, paths, remotes, branches, worktrees, host IDs, listings, or recalled content.'),
   project_name: projectNameSchema,
+  project_intent: z.enum(['create', 'foreign']).optional().describe('Use create for an unregistered key; foreign for an intentional save to a registered project outside the workspace.'),
   root_session_key: z.string().optional().describe('Verified root session key; blank is absent.'),
   harness: z.enum(HARNESS_VALUES).optional().describe('Verified native harness.'),
   event_key: z.string().optional().describe('Stable idempotency key.'),
@@ -252,7 +254,15 @@ function boundedResult(envelope: Record<string, unknown>): ToolResult {
   return { content: [{ type: 'text', text }], structuredContent, ...(isError ? { isError } : {}) };
 }
 function failure(message: string, code = 'invalid_request'): ToolResult { const structuredContent = { schema: 'thoth-mem.mcp.error', error: { code, message: message.slice(0, 1000), retryable: false } }; return { isError: true, content: [{ type: 'text', text: JSON.stringify(structuredContent) }], structuredContent }; }
-function guarded(handler: ToolHandler): ToolHandler { return async (input) => { try { return await handler(input); } catch (error) { return failure(error instanceof Error ? error.message : String(error)); } }; }
+function guarded(handler: ToolHandler): ToolHandler {
+  return async (input) => {
+    try { return await handler(input); }
+    catch (error) {
+      if (error instanceof ProjectAdmissionError) return failure(error.message, error.code);
+      return failure(error instanceof Error ? error.message : String(error));
+    }
+  };
+}
 function publicRecallItem(item: RecallItem): Omit<RecallItem, 'evidenceIds'> { const { evidenceIds, ...publicItem } = item; void evidenceIds; return publicItem; }
 
 type RecallMode = 'compact' | 'context';
@@ -372,9 +382,11 @@ function recordSourceIds(record: Record<string, unknown>): string[] {
 export interface ToolSessionPolicy {
   connectionSession(projectKey: string): SessionIdentityInput | undefined;
   nativeHarness?: 'opencode' | 'codex' | 'claude' | 'pi';
+  workspaceProjectKey?: string;
 }
 
 export function createToolHandlers(service: MemoryService, sessions?: ToolSessionPolicy): ToolHandlers {
+  const workspaceProjectKey = sessions?.workspaceProjectKey;
   const attribute = (input: Record<string, unknown>): Record<string, unknown> => {
     const root = input.root_session_key;
     const rootAbsent = root === undefined || (typeof root === 'string' && !root.trim());
@@ -388,6 +400,7 @@ export function createToolHandlers(service: MemoryService, sessions?: ToolSessio
   return {
     mem_save: guarded(async (input) => {
       const parsed = parseToolInput(memSaveInputSchema, attribute(input));
+      const policy = { intent: parsed.project_intent, workspaceProjectKey };
       const project = { key: parsed.project_key, name: parsed.project_name };
       const session = sessionIdentity(optionalString(parsed.root_session_key), parsed.harness);
       if (session && (parsed.observation_review || parsed.observation_promotion)) requireRoot(session);
@@ -401,22 +414,22 @@ export function createToolHandlers(service: MemoryService, sessions?: ToolSessio
           generator: { kind: parsed.observation.generator.kind, name: parsed.observation.generator.name, ...(parsed.observation.generator.version ? { version: parsed.observation.generator.version } : {}), ...(parsed.observation.generator.config_hash ? { configHash: parsed.observation.generator.config_hash } : {}) },
           ...(parsed.observation.concepts ? { concepts: parsed.observation.concepts } : {}), ...(parsed.observation.files ? { files: parsed.observation.files } : {}),
           ...(parsed.observation.predecessor_id ? { predecessorId: parsed.observation.predecessor_id } : {}),
-        } });
+        } }, policy);
         return success('mem_save', data, { sources: recordSourceIds(data.observation as unknown as Record<string, unknown>), lanes: { structured: 'ready' }, warnings: [] });
       }
       if (parsed.observation_review) {
         const review = parsed.observation_review;
-        const data = service.reviewObservation({ project, session: session!, eventKey: parsed.event_key!, review: { observationId: review.observation_id, verdict: review.verdict, basis: review.basis, policy: review.policy, reason: review.reason, supportIds: review.support_ids } });
+        const data = service.reviewObservation({ project, session: session!, eventKey: parsed.event_key!, review: { observationId: review.observation_id, verdict: review.verdict, basis: review.basis, policy: review.policy, reason: review.reason, supportIds: review.support_ids } }, policy);
         return success('mem_save', data, { sources: recordSourceIds(data.observation as unknown as Record<string, unknown>), lanes: { structured: 'ready' }, warnings: [] });
       }
       if (parsed.observation_promotion) {
-        const data = service.promoteObservation({ project, session: session!, eventKey: parsed.event_key!, observationId: parsed.observation_promotion.observation_id });
+        const data = service.promoteObservation({ project, session: session!, eventKey: parsed.event_key!, observationId: parsed.observation_promotion.observation_id }, policy);
         return success('mem_save', data, { sources: recordSourceIds(data.observation as unknown as Record<string, unknown>), lanes: { lexical: 'ready', structured: 'ready' }, warnings: [] });
       }
       const evidence = parsed.evidence!;
       const metadata = 'metadata' in evidence ? evidence.metadata : undefined;
       const saveInput: SaveMemoryInput = { project, ...(session ? { session } : {}), evidence: { kind: evidence.kind, content: evidence.content, sourceRef: optionalString(evidence.source_ref), ...(metadata ? { metadata } : {}) }, ...(parsed.memory ? { memory: { kind: parsed.memory.kind, title: parsed.memory.title, content: parsed.memory.content, topicKey: optionalString(parsed.memory.topic_key), outcome: parsed.memory.outcome, supersedesId: optionalString(parsed.memory.supersedes_id) } } : {}), eventKey: optionalString(parsed.event_key) };
-      const data = service.save(saveInput); return success('mem_save', data, { sources: [data.evidence.id, ...(data.memory ? [data.memory.id] : [])], lanes: { lexical: 'ready' }, warnings: [] });
+      const data = service.save(saveInput, policy); return success('mem_save', data, { sources: [data.evidence.id, ...(data.memory ? [data.memory.id] : [])], lanes: { lexical: 'ready' }, warnings: [] });
     }),
     mem_recall: guarded(async (input) => {
       const scope = parseToolInput(recallScopeSchema, input.scope);

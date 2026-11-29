@@ -21,7 +21,7 @@ describe('process construction', () => {
       const memSave = tools.find((tool) => tool.name === 'mem_save')!;
       expect(Object.keys(memSave.inputSchema.properties ?? {}).sort()).toEqual([
         'event_key', 'evidence', 'harness', 'memory', 'observation', 'observation_promotion',
-        'observation_review', 'project_key', 'project_name', 'root_session_key',
+        'observation_review', 'project_intent', 'project_key', 'project_name', 'root_session_key',
       ]);
       const descriptions = Object.fromEntries(tools.map((tool) => [tool.name, tool.description ?? '']));
       expect(new Set(Object.values(descriptions))).toHaveLength(6);
@@ -35,7 +35,7 @@ describe('process construction', () => {
       expect(descriptions.mem_get).toMatch(/selected[\s\S]*(?:record|lineage)/iu);
       expect(descriptions.mem_project).toMatch(/project[\s\S]*(?:briefing|history|observation)/iu);
       expect(descriptions.mem_session).toMatch(/verified[\s\S]*(?:lifecycle|session)/iu);
-      const saved = await client.callTool({ name: 'mem_save', arguments: { project_key: 'repo:process', project_name: 'process', evidence: { kind: 'explicit_save', content: 'Bounded process memory.' }, memory: { kind: 'decision', title: 'Bounded', content: 'Bounded process memory.' } } });
+      const saved = await client.callTool({ name: 'mem_save', arguments: { project_key: 'repo:process', project_name: 'process', project_intent: 'create', evidence: { kind: 'explicit_save', content: 'Bounded process memory.' }, memory: { kind: 'decision', title: 'Bounded', content: 'Bounded process memory.' } } });
       expect(saved.isError).not.toBe(true); expect(JSON.stringify(saved).length).toBeLessThan(20_000);
       const recalled = await client.callTool({ name: 'mem_recall', arguments: { project_key: 'repo:process', query: 'bounded', budget_chars: 128 } });
       expect(JSON.stringify(recalled)).toContain('thoth-mem.mcp.mem_recall'); expect(JSON.stringify(recalled).length).toBeLessThan(20_000);
