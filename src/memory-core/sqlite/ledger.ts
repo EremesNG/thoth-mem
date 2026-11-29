@@ -98,6 +98,18 @@ function bindAliases(database: Database.Database, projectId: string, aliases: st
   }
 }
 
+/** Check both namespaces: ordinary dispatch resolution can hide the exact path-key owner. */
+function assertPathSelectorOwners(database: Database.Database, projectId: string, aliases: string[]): void {
+  for (const alias of aliases) {
+    const bound = projectByAlias(database, alias);
+    const exact = projectByKey(database, alias);
+    if ((bound && canonicalAliasOwner(database, bound) !== projectId)
+      || (exact && canonicalProjectId(database, exact.id) !== projectId)) {
+      throw new Error('Project alias is already bound to another project');
+    }
+  }
+}
+
 /** A null result defers a path alias owned by a different Git key to fingerprint matching. */
 function legacyPathProject(database: Database.Database, key: string, aliases: string[]): StoredProjectIdentity | null | undefined {
   let project: StoredProjectIdentity | undefined;
@@ -287,8 +299,8 @@ export function ensureProject(database: Database.Database, input: ProjectIdentit
   if (fingerprints?.remote && (!found || canonicalId === found.id)) {
     const candidate = fingerprintMatch(database, fingerprints.remote, fingerprints.rootCommits ?? [], canonicalId);
     if (candidate && (!found || canBindExistingProject(database, found.id))) {
+      if (pathProject === null) assertPathSelectorOwners(database, candidate, aliases);
       database.prepare("INSERT INTO project_key_bindings VALUES(?,?,'fingerprint',?)").run(key, candidate, at);
-      // Refuse any alias outside the candidate's canonical project in the same transaction.
       return finish(candidate);
     }
   }

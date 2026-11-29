@@ -316,6 +316,37 @@ describe('fingerprint admission and refusal', () => {
     } finally { memory.close(); }
   });
 
+  it.each([
+    { scenario: 'main first', aliases: ['path:/main', 'path:/linked'] },
+    { scenario: 'linked first', aliases: ['path:/linked', 'path:/main'] },
+    { scenario: 'main already has an alias row', aliases: ['path:/main', 'path:/linked'], alreadyAliased: true },
+  ])('rejects a re-clone with an unrelated exact path key ($scenario)', ({ aliases, alreadyAliased }) => {
+    const path = fixturePath();
+    const memory = new MemoryService({ databasePath: path });
+    try {
+      const main = memory.save({
+        project: { key: 'path:/main', name: 'Main' },
+        evidence: { kind: 'explicit_save', content: 'main registry note' },
+        memory: { kind: 'decision', title: 'Main registry', content: 'Use the local registry.' },
+      });
+      const original = { ...gitProject('original'), aliases: ['path:/linked'] };
+      expect(recover(memory, original).projectId).not.toBe(main.projectId);
+      const linked = memory.save({
+        project: alreadyAliased ? { ...original, aliases } : original,
+        evidence: { kind: 'explicit_save', content: 'linked registry note' },
+        memory: { kind: 'decision', title: 'Linked registry', content: 'Use the shared registry.' },
+      });
+      const clone = { ...gitProject('replacement'), aliases };
+      expect.soft(() => recover(memory, clone)).toThrow(/alias.*another project/i);
+      const prior = alreadyAliased ? linked : main;
+      expect.soft(memory.recall({ projectKey: 'path:/main', query: 'registry' }).items.map(({ id }) => id)).toEqual([prior.memory!.id]);
+      const inspect = new Database(path, { readonly: true });
+      try {
+        expect(inspect.prepare('SELECT binding_key FROM project_key_bindings WHERE binding_key=?').get(clone.key)).toBeUndefined();
+      } finally { inspect.close(); }
+    } finally { memory.close(); }
+  });
+
   it.each<{ scenario: string; clone: ProjectIdentityInput; evidenceOnly?: boolean; competing?: ProjectIdentityInput }>([
     { scenario: 'a shared root but no matching remote', clone: gitProject('unrelated', 'gitlab.com/other/project') },
     { scenario: 'different owner of the same repo name', clone: { ...gitProject('fork', 'github.com/fork-owner/repo'), name: 'original' } },
