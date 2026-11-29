@@ -37,6 +37,29 @@ describe('scoped mem_recall envelopes', () => {
       memory: { kind: 'decision', title: 'Exact', topicKey: query, content } }).memory!.id;
   }
 
+  it('keeps both reserved foreign slots when a third short current hit matches', async () => {
+    const current = { key: 'repo:current', name: 'Current' };
+    const foreign = { key: 'repo:foreign', name: 'Foreign' };
+    const saveHit = (project: typeof current, index: number, content: string) => service.save({
+      project,
+      eventKey: `registry-${index}`,
+      evidence: { kind: 'explicit_save', content },
+      memory: { kind: 'decision', title: `Registry mirror ${index}`, content },
+    });
+    const long = `registry ${'x'.repeat(100)}`;
+    saveHit(current, 0, 'short');
+    saveHit(current, 1, 'short');
+    saveHit(foreign, 0, long);
+    saveHit(foreign, 1, long);
+    const input = { project_key: current.key, query: 'registry', scope: 'all', limit: 4, budget_chars: 128 };
+    const expected = [[current.key, 5], [current.key, 5], [foreign.key, 63], [foreign.key, 54]];
+    const delivered = async () => itemsOf(await handlers.mem_recall(input)).map(({ project, snippet }) => [project?.key, snippet.length]);
+    expect(await delivered()).toEqual(expected);
+
+    saveHit(current, 2, 'short');
+    expect(await delivered()).toEqual(expected);
+  });
+
   it('keeps the leading whole items, exact long labels, and matching sources and measurements', async () => {
     const projects = Array.from({ length: 6 }, (_, i) => ({ key: `${i}:${'k'.repeat(4_094)}`, name: `Project ${i} "${'n'.repeat(300)}" ✅` }));
     for (const { key, name } of projects) save(key, name);

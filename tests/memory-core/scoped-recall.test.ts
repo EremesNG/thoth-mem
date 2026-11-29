@@ -64,17 +64,36 @@ describe('scoped recall', () => {
     } finally { service.close(); }
   });
 
+  it('keeps both reserved current slots when a third short foreign hit matches', () => {
+    const service = new MemoryService({ databasePath: ':memory:' });
+    try {
+      const long = `registry ${'x'.repeat(100)}`;
+      save(service, current, 0, long);
+      save(service, current, 1, long);
+      save(service, foreign, 0, 'short');
+      save(service, foreign, 1, 'short');
+      const delivered = () => service.recall({ ...input, budgetChars: 128, scope: 'all' }).items.map(({ project, snippet }) => [project?.key, snippet.length]);
+      const expected = [[current.key, 63], [current.key, 54], [foreign.key, 5], [foreign.key, 5]];
+      expect(delivered()).toEqual(expected);
+
+      save(service, foreign, 2, 'short');
+      expect(delivered()).toEqual(expected);
+    } finally { service.close(); }
+  });
+
   it.each([{ donor: current, recipient: foreign }, { donor: foreign, recipient: current }])('backfills unused item and character quota from $donor.name', ({ donor, recipient }) => {
     const service = new MemoryService({ databasePath: ':memory:' });
     try {
       const short = save(service, donor, 0, 'registry');
-      const long = `registry ${'x'.repeat(100)}`;
+      const long = `registry ${'x'.repeat(31)}`; // 40 chars: only one fits in the initial 64-char share.
       const extra = [save(service, recipient, 0, long), save(service, recipient, 1, long), save(service, recipient, 2, long)];
       const ranked = recipient === current ? [extra[2]!.id, extra[1]!.id, extra[0]!.id, short.id] : [short.id, extra[2]!.id, extra[1]!.id, extra[0]!.id];
-      expect(service.recall({ ...input, scope: 'all' }).items.map(({ id }) => id)).toEqual(ranked);
-      const constrained = service.recall({ ...input, budgetChars: 128, scope: 'all' });
+      const backfilled = service.recall({ ...input, budgetChars: 128, scope: 'all' });
+      expect(backfilled.items.map(({ id }) => id)).toEqual(ranked);
+      expect(backfilled.budget.returnedChars).toBe(128);
+      const constrained = service.recall({ ...input, budgetChars: 100, scope: 'all' });
       expect(constrained.items.map(({ id }) => id)).toEqual(ranked.filter((id) => id !== extra[0]!.id));
-      expect(constrained.budget.returnedChars).toBe(127);
+      expect(constrained.budget.returnedChars).toBe(88);
     } finally { service.close(); }
   });
 

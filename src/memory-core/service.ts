@@ -943,11 +943,17 @@ export class MemoryService {
       deliver(foreignRows, foreignItems, limit, requested);
     } else {
       const currentQuota = Math.ceil(limit / 2);
+      const foreignQuota = limit - currentQuota;
       const currentBudget = Math.ceil(requested / 2);
       const currentSpare = deliver(currentRows, currentItems, currentQuota, currentBudget);
-      const foreignSpare = deliver(foreignRows, foreignItems, limit - currentQuota, requested - currentBudget);
-      // Reserve both initial shares before either pool borrows. Resume at the next ranked item.
-      const spare = deliver(currentRows, currentItems, limit - foreignItems.length, currentSpare + foreignSpare);
+      const foreignSpare = deliver(foreignRows, foreignItems, foreignQuota, requested - currentBudget);
+
+      // Share spare characters without lending either pool's reserved slots yet.
+      let spare = deliver(currentRows, currentItems, currentQuota, currentSpare + foreignSpare);
+      spare = deliver(foreignRows, foreignItems, foreignQuota, spare);
+
+      // Now lend any unused item slots with the remaining characters.
+      spare = deliver(currentRows, currentItems, limit - foreignItems.length, spare);
       deliver(foreignRows, foreignItems, limit - currentItems.length, spare);
     }
     const items = [...currentItems, ...foreignItems];
