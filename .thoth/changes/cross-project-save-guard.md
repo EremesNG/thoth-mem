@@ -21,6 +21,7 @@ Preceding question (verbatim): "De que se trataba la proteccion al guardar entre
 - S-1 done: optional `policy?: ProjectAdmissionPolicy` ({intent?, workspaceProjectKey?}) on save/submitObservation/reviewObservation/promoteObservation; `ProjectAdmissionError` with `code` project_not_found|project_mismatch (fixed messages, no key echo); 56 new tests; memory-core 552 passed.
 - S-2 done: `project_intent` closed enum; `THOTH_MEM_WORKSPACE_PROJECT_KEY` read once at startup, invalid value fails before storage opens; admission errors mapped to bounded non-retryable envelope; budgets MCP 11,726 -> 11,920 (+194), Pi direct 6,653 -> 6,716 (+63), OpenCode native 9,077 -> 9,271 (+194); tools/integration 404 passed, 1 skipped.
 - S-3 done: shared `createWorkspaceMcpClient` (child per pin, in-flight calls finish on the retired child); Pi pins at session_start with one bounded drift diagnostic; OpenCode re-resolves per call; inherited pin removed when unresolved; only project_not_found/project_mismatch pass through (Pi rejects execution, OpenCode returns the envelope text); budgets unchanged (Pi 6,716, OpenCode 9,271); integration 296 passed, 1 skipped.
+- S-4 done: five identical skills +417 chars (sha256 30c2d5e9...ad00, lock updated; packaging ceiling <7,244 -> <7,661, actual 7,631); Pi guideline 536 -> 912; README and persistence docs updated. Checks: build; suite excluding packed smoke 1,257 passed / 2 skipped; integration:verify passes; packed smoke 20/20 with --maxWorkers 1 (root rerun, 255 s; a worker run hit two 180 s wrapper timeouts under load, direct verify-packed-plugins passed all hosts).
 
 ## Specs
 
@@ -111,7 +112,7 @@ Approach: add a read-only admission check to the service save operations (policy
   - Return milestone: integration tests green
   - Stop / reassessment: child replacement cannot be made safe for in-flight calls or lifecycle finalization, or per-call identity resolution has side effects beyond those lifecycle already performs
   - Commit: 18ecafd
-- [ ] S-4: Shared skills, Pi guideline and docs describe the save guard
+- [x] S-4: Shared skills, Pi guideline and docs describe the save guard
   - Outcome: identical guidance across five SKILL.md copies plus Pi guideline; README and docs/agent/persistence-retrieval.md updated; distribution lock updated
   - Known entrypoints: plugin/skills/thoth-mem/SKILL.md, integrations/{claude-code,codex,opencode,pi}/skills/thoth-mem/SKILL.md, src/integration/pi/tool-surface.ts (guideline), plugin/distribution-lock.json, README.md, docs/agent/persistence-retrieval.md
   - SKILLS: none
@@ -124,7 +125,7 @@ Approach: add a read-only admission check to the service save operations (policy
   - Focused check and PASS evidence: `pnpm run build`; suite excluding the two packed smoke files passes; packed smoke files pass with `--maxWorkers 1`; `pnpm run integration:verify` passes; copies byte-identical
   - Return milestone: full verification green
   - Stop / reassessment: skill growth pushes a host past a pinned limit that cannot be re-pinned minimally
-  - Commit: PENDING
+  - Commit: 6510116
 
 ## Authorization
 
