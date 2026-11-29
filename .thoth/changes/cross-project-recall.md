@@ -26,6 +26,8 @@ Follow-up (verbatim): "La busqueda global es justamente de forma explicita, pero
 - S-2 done: declaration budgets MCP 11,460 -> 11,726 (+266), Pi direct 6,434 -> 6,653 (+219), OpenCode native 8,811 -> 9,077 (+266). Scoped envelope sizing reserves 2 extra UTF-16 units for worst-case telemetry (root decision; borderline reused IDs fail conservatively, never clipped).
 - S-3 done: skills +385 chars each (6,829 -> 7,214, five copies identical); Pi guideline 416 -> 536 chars; root updated plugin/distribution-lock.json skill checksum (mechanical) and `pnpm run integration:verify` passes.
 - S-4 done: suite excluding the two packed smoke files 1,174 passed / 2 skipped; packed smoke files 20/20 with --maxWorkers 1 (two 180 s subprocess timeouts under --maxWorkers 2 attributed to contention); integration:verify passes.
+- Final verification round 1 (fresh Oracle, FAIL, valid, digest match): R-2, R-3 and the other R-1 paths pass. Open outcome (F1, R-1/S-1): spare characters go to the current pool, which may then exceed its item quota before the foreign pool uses those characters for its reserved slots (limit 4, budget 128: two short current hits + two long foreign → C,C,F,F; a third short current hit → C,C,C,F with 50 chars unused). Repair: offer spare characters to each pool up to its original item quota before lending unused item slots.
+- Round 1 repair: 8d8ca2d (second pass within original quotas before slot lending; E2 regression and mirror cases). Root checks: build OK; suite excluding the two packed smoke files 1,176 passed / 2 skipped.
 
 ## Specs
 
