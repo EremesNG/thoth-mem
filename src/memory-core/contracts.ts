@@ -378,7 +378,8 @@ export interface SessionSummaryRecord {
 }
 
 export interface BudgetMeasurement { requestedChars: number; returnedChars: number; truncatedChars: number; sourceChars: number; evidenceChars: number; fullChars: number; compressionRatio: number; tokenBasis: 'estimated_chars_div_4' }
-export interface RecallItem { id: string; title: string; kind: MemoryKind; topicKey: string | null; outcome: MemoryOutcome; status: MemoryStatus; snippet: string; content?: string; score: number; scoreComponents: { exact: number; lexical: number; temporal: number }; lane: 'structured' | 'lexical'; evidenceIds: string[] }
+export type RecallScope = 'all' | { projects: string[] };
+export interface RecallItem { id: string; title: string; kind: MemoryKind; topicKey: string | null; outcome: MemoryOutcome; status: MemoryStatus; snippet: string; content?: string; score: number; scoreComponents: { exact: number; lexical: number; temporal: number }; lane: 'structured' | 'lexical'; evidenceIds: string[]; project?: { key: string; name: string } }
 export interface RecallResult { items: RecallItem[]; budget: BudgetMeasurement; lanes: Record<string, ProjectionState | 'ready'>; warnings: string[]; correlationId: string }
 export type MemoryContextItem = RecallItem & { recordType: 'memory' };
 export interface SummaryContextItem {

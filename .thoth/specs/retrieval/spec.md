@@ -251,3 +251,13 @@ Recovery MUST append at most one closure hint, immediately after the first rende
 - **GIVEN** a selected handoff with an eligible exact topic key
 - **WHEN** recovery renders within its effective limit
 - **THEN** at most one closure hint follows that handoff's unchanged marker if sufficient slack remains, otherwise the output remains unchanged
+
+### Requirement: Scoped Recall MUST Rank Current and Foreign Pools Independently
+
+A scoped recall MUST run the existing exact, stable lexical and imported-cohort lanes separately for the current group and for the foreign groups, each with its own lexical cap and unchanged precedence, combine them current-first under the item and character quotas with backfill, and MUST leave unscoped recall on a single pool with unchanged results.
+
+#### Scenario: Scoped Recall MUST Rank Current and Foreign Pools Independently
+
+- **GIVEN** six current memories and two foreign memories matching the same query
+- **WHEN** recall runs with `scope: "all"` and limit 4
+- **THEN** two current items are followed by two foreign items, each pool in its own existing rank order

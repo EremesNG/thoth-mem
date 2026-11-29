@@ -212,9 +212,12 @@ export function listProjectMergeCandidates(database: Database.Database): Project
 type ProjectReadScope = { where: (column: string) => string; parameter: string };
 
 export function projectReadScope(database: Database.Database, projectId: string): ProjectReadScope {
-  const ids = projectGroupIds(database, projectId);
-  if (ids.length === 1) return { where: (column) => `${column}=?`, parameter: projectId };
-  return { where: (column) => `${column} IN (SELECT value FROM json_each(?))`, parameter: JSON.stringify(ids) };
+  return projectIdReadScope(projectGroupIds(database, projectId));
+}
+
+export function projectIdReadScope(ids: string[], exclude = false): ProjectReadScope {
+  if (ids.length === 1) return { where: (column) => `${column}${exclude ? '<>' : '='}?`, parameter: ids[0]! };
+  return { where: (column) => `${column} ${exclude ? 'NOT IN' : 'IN'} (SELECT value FROM json_each(?))`, parameter: JSON.stringify(ids) };
 }
 
 export function projectSessionFilter(scope: ProjectReadScope, session: Partial<SessionIdentityInput>, column = 'session_id'): { sql: string; parameters: string[] } {

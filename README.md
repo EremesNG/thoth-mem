@@ -109,6 +109,12 @@ Optionally paste this snippet into your `AGENTS.md` or `CLAUDE.md` for proactive
 - Skip memory for trivial or purely conversational turns.
 ```
 
+### Recall across projects
+
+Agents search the current project by default. If you name another project, the agent can look up its key with `mem_project action=list` and add it to `mem_recall` with `scope: { projects: [...] }`. For a shared library or tooling problem with no useful current-project results, the agent can explicitly search all projects in the local ledger with `scope: "all"`.
+
+Scoped results show their source project. Treat other projects' memories as references, not facts about the current code.
+
 ### Recover memory after re-cloning
 
 A fresh Git clone can recover memories from the same local `memory.sqlite` on its first native session, even in a different folder. Each clone keeps its own local ID. Automatic recovery requires exactly one other project with the same observed `origin` (`host/owner/repo` after normalization), no conflict between known root commit sets, and no evidence or memories of the clone's own. A fork with a different remote stays separate.
@@ -149,7 +155,7 @@ mem_get only for selected stable IDs
 
 The MCP server exposes exactly these six tools. Pi and OpenCode expose every tool except `mem_session` as a native model-facing tool; `mem_session` is integration-owned and called only by the lifecycle adapter through its MCP child. OpenCode additionally exposes the read-only native `thoth_mem_root_identity` tool; it is session metadata, not a memory operation. Generic MCP connections attribute sessionless saves to a server-assigned connection session, not a verified native root session.
 
-Tool text is valid JSON capped at 20,000 characters and matches `structuredContent`. Oversized results clip long strings, then drop trailing array items if needed, with `payload_truncated` first in `warnings`; irreducible results return `output_too_large`. Narrow requests when needed. Pi never slices tool text: unexpected over-cap text becomes a `thoth-mem.pi.output_truncated` JSON notice with narrowing guidance.
+Tool text is valid JSON capped at 20,000 characters and matches `structuredContent`. Most oversized results clip long strings, then drop trailing array items if needed, with `payload_truncated` first in `warnings`; irreducible results return `output_too_large`. Scoped recall drops whole items instead to preserve project labels. Narrow requests when needed. Pi never slices tool text: unexpected over-cap text becomes a `thoth-mem.pi.output_truncated` JSON notice with narrowing guidance.
 
 In Pi, memory tool cards render through the Thoth render kit when one is available, honoring the `pi-thoth-theme` tool density and its expanded/collapsed layouts. Without a compatible kit, Pi keeps the built-in frames; no extra dependency is required.
 

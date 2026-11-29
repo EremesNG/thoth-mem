@@ -42,6 +42,10 @@ function recoveryUtility(recovery, actionableValues) {
 }
 
 const root = dirname(fileURLToPath(import.meta.url));
+const outputIndex = process.argv.indexOf('--output', 2);
+const outputPath = outputIndex === -1 ? resolve(root, 'results', 'fixture-report.json') : process.argv[outputIndex + 1];
+if (!outputPath) throw new Error('--output requires a path');
+const output = resolve(outputPath);
 const fixtureText = readFileSync(resolve(root, 'fixtures', 'queries.jsonl'), 'utf8');
 const fixtures = fixtureText.split(/\r?\n/u).filter(Boolean).map((line) => JSON.parse(line));
 const lane = manifest.lanes.find((item) => item.available);
@@ -401,8 +405,7 @@ try {
   };
   const validation = validateReport(report);
   if (!validation.valid) throw new Error(`Invalid report: ${validation.errors.join(',')}; summary ratios control=${summary.baseline_useful_content_ratio}, candidate=${summary.summary_useful_content_ratio}`);
-  mkdirSync(resolve(root, 'results'), { recursive: true });
-  const output = resolve(root, 'results', 'fixture-report.json');
+  mkdirSync(dirname(output), { recursive: true });
   writeFileSync(output, `${JSON.stringify(report, null, 2)}\n`);
   process.stdout.write(`${output}\n`);
 } finally {

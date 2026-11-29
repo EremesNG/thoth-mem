@@ -9,7 +9,7 @@
     "plugin/hooks/hooks.json": "88bb6801cc76b38b84bfa98957eccbbb724bc538c3ef856b9a0f3ec76690b2b5",
     "plugin/runners/public-runner.mjs": "310ffa36e841ba864743db43622d205fc4b0fbccebbe4b92a5763288957055aa",
     "plugin/runtime.json": "f67170f27bd3c63f66b4211c190d10907690daf56528fba2636949dd89696d14",
-    "plugin/skills/thoth-mem/SKILL.md": "b8264cb97ece4692bef00ab5dc366d8ddc416940a89e7f87867489de0b0926e3",
+    "plugin/skills/thoth-mem/SKILL.md": "4389ac545b9ee1c4eaebfa71d45dc59ba4af75383a0bc54fea39a45e74679d2a",
     "plugin/skills/thoth-mem/references/claude-code.md": "6db493777b74c38be8cb7281f51f61801e7a7c043a176a60fc23b18db4693b0e",
     "plugin/skills/thoth-mem/references/codex.md": "ed56c8e74dfd38febdc49c329bc9bc33abca58a8464c125773fc49a25cdf5676",
     "plugin/skills/thoth-mem/references/observation-review.md": "a1be9d79acb5dd990015313f53e6e1ffafbe0e260fafebc802ffddb526a9a248"

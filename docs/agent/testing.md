@@ -47,21 +47,28 @@ pnpm run build
 pnpm exec vitest run tests/setup/pi.test.ts tests/integration/pi-lifecycle.test.ts tests/integration/pi-mcp-client.test.ts tests/integration/pi-native-plugin.test.ts tests/integration/pi-tool-error.test.ts tests/integration/recovery.test.ts --config vitest.integration.config.ts
 ```
 
-Tool-contract size guards are `tests/tools/tool-budget.test.ts` for the six MCP
-definitions and `tests/integration/pi-tool-budget.test.ts` for Pi's five native
-definitions. They assert exact names and aggregate `JSON.stringify(...).length`
-character budgets: Pi 6,434 for its Pi-only trimmed direct definitions (ceiling
-6,756, and at least 20% below the previous 9,478) and MCP 11,332 (ceiling 11,899),
-with about 5% headroom and a separate MCP guard for at least 20% savings from
-14,327 (recorded baseline 14,457). Pi exposure (codemode/deferred/direct) is
-covered by `tests/integration/pi-tool-exposure.test.ts`. Increasing a budget requires a deliberate
-definition change. Tool descriptions remain 1,574 chars (ceiling 1,653). Pi omits
-`$schema` and keeps `mem_session` hook-only, while MCP still enumerates all six tools.
-`tests/tools/published-schema.test.ts` validates representative strict inputs against
-the compact published JSON Schema, checks omitted keywords, and preserves strict-only
-rejections through MCP; `tests/integration/pi-native-plugin.test.ts` checks the same
-publication/validation split through Pi execution and its MCP bridge. SDK text-only
-validation errors and handler `invalid_request` JSON envelopes must retain their forms.
+Tool-contract size guards assert exact names and aggregate
+`JSON.stringify(...).length` character budgets:
+
+| Surface | Measured with recall scope | Ceiling | Test |
+| --- | ---: | ---: | --- |
+| MCP (six definitions) | 11,726 (+266) | 11,727 effective (+266) | `tests/tools/tool-budget.test.ts` |
+| Pi direct (five trimmed definitions) | 6,653 (+219) | 6,975 (+219) | `tests/integration/pi-tool-budget.test.ts` |
+| OpenCode native (six definitions, including identity) | 9,077 (+266) | 9,077 (+266) | `tests/integration/pi-tool-budget.test.ts` |
+
+Pi still saves at least 20% from 9,478; the MCP guard preserves 20% savings
+from 14,327 for the pre-scope declarations. Increasing a budget requires a
+deliberate definition change. Tool descriptions remain 1,574 chars (ceiling
+1,653). Pi omits `$schema` and keeps `mem_session` hook-only, while MCP lists
+all six tools. `tests/integration/pi-tool-exposure.test.ts` covers Pi
+codemode/deferred/direct exposure.
+
+`tests/tools/published-schema.test.ts` checks compact publication and strict
+MCP validation, including the closed, bounded `mem_recall.scope` exception to
+normal schema compaction. `tests/integration/pi-native-plugin.test.ts` checks
+the publication/validation split through Pi execution and its MCP bridge.
+Existing SDK text-only validation errors and handler `invalid_request` JSON
+envelopes must retain their forms.
 
 The host-shaped packed smoke is a separate terminating check:
 

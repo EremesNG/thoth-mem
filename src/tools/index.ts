@@ -19,14 +19,15 @@ import {
   type ContextItem,
   type Harness,
   type RecallItem,
+  type RecallResult,
   type SaveMemoryInput,
   type SessionIdentityInput,
   type SessionSummaryInput,
   type SummaryContextItem,
   type TimelineResult,
 } from '../memory-core/contracts.js';
-import type { MemoryService } from '../memory-core/service.js';
-import { boundedJson } from './bounded-json.js';
+import type { MemoryService, RetrievalTelemetry } from '../memory-core/service.js';
+import { boundedJson, TOOL_OUTPUT_MAX_CHARS } from './bounded-json.js';
 
 export const MEMORY_RECALL_INSTRUCTION_SENTENCES = [
   'At the start of non-trivial repository work, recall with task key terms before exploring, unprompted.',
@@ -72,6 +73,10 @@ export const TOOL_DESCRIPTIONS: Readonly<Record<MemoryToolName, string>> = {
 
 const DIRECT_EVIDENCE_KIND_VALUES = EVIDENCE_KIND_VALUES.filter((kind) => !['observation', 'observation_review', 'observation_promotion'].includes(kind)) as [typeof EVIDENCE_KIND_VALUES[number], ...Array<typeof EVIDENCE_KIND_VALUES[number]>];
 const projectKeySchema = z.string().min(1).describe('Verified project_key, copied verbatim; never derived.');
+const recallScopeSchema = z.union([
+  z.literal('all'),
+  z.strictObject({ projects: z.array(z.string()).min(1).max(10) }),
+]).describe('Include all or named projects.').optional();
 const projectNameSchema = z.string().min(1).describe('Display/creation name, not identity; prefer persisted lifecycle/project name.');
 const plainEvidenceInputSchema = z.object({
   kind: z.enum(DIRECT_EVIDENCE_KIND_VALUES),
@@ -240,12 +245,80 @@ function parseToolInput<T>(schema: z.ZodType<T>, input: unknown): T {
   throw new Error(messages.join('; '));
 }
 function success(tool: MemoryToolName, data: unknown, extras: Record<string, unknown> = {}): ToolResult {
-  const { text, structuredContent, isError } = boundedJson({ schema: `thoth-mem.mcp.${tool}`, data, ...extras });
+  return boundedResult({ schema: `thoth-mem.mcp.${tool}`, data, ...extras });
+}
+function boundedResult(envelope: Record<string, unknown>): ToolResult {
+  const { text, structuredContent, isError } = boundedJson(envelope);
   return { content: [{ type: 'text', text }], structuredContent, ...(isError ? { isError } : {}) };
 }
 function failure(message: string, code = 'invalid_request'): ToolResult { const structuredContent = { schema: 'thoth-mem.mcp.error', error: { code, message: message.slice(0, 1000), retryable: false } }; return { isError: true, content: [{ type: 'text', text: JSON.stringify(structuredContent) }], structuredContent }; }
 function guarded(handler: ToolHandler): ToolHandler { return async (input) => { try { return await handler(input); } catch (error) { return failure(error instanceof Error ? error.message : String(error)); } }; }
 function publicRecallItem(item: RecallItem): Omit<RecallItem, 'evidenceIds'> { const { evidenceIds, ...publicItem } = item; void evidenceIds; return publicItem; }
+
+type RecallMode = 'compact' | 'context';
+const SCOPED_CORRELATION_MAX_CODE_POINTS = 256;
+
+function correlationTooLong(value: unknown): boolean {
+  if (typeof value !== 'string' || value.length <= SCOPED_CORRELATION_MAX_CODE_POINTS) return false;
+  let codePoints = 0;
+  for (const _ of value) if (++codePoints > SCOPED_CORRELATION_MAX_CODE_POINTS) return true;
+  return false;
+}
+
+function recallEnvelope(mode: RecallMode, result: RecallResult, telemetry: RetrievalTelemetry, items = result.items.map(publicRecallItem)) {
+  const budget = result.budget;
+  return {
+    schema: 'thoth-mem.mcp.mem_recall',
+    data: { mode, items },
+    sources: items.map((item) => item.id),
+    budget: {
+      requested_chars: budget.requestedChars, returned_chars: budget.returnedChars, truncated_chars: budget.truncatedChars,
+      source_chars: budget.sourceChars, evidence_chars: budget.evidenceChars, full_chars: budget.fullChars,
+      compression_ratio: budget.compressionRatio, token_basis: budget.tokenBasis,
+    },
+    lanes: result.lanes, warnings: result.warnings, correlation_id: result.correlationId, telemetry,
+  };
+}
+
+function sizeScopedRecall(mode: RecallMode, result: RecallResult): ReturnType<typeof recallEnvelope> | undefined {
+  // Reserve the longest telemetry shape without consulting/mutating the correlation map.
+  // A finalized correlation serializes two UTF-16 units shorter; even then, retain this reserve.
+  const envelope = recallEnvelope(mode, result, {
+    stage: mode, finalized: false, escalated: false, avoided: false, full_fetches: 0, avoided_full_fetches: 0,
+  }, []);
+  const { data: { items }, sources, budget } = envelope;
+  let returned = 0;
+  const updateDeliveredBudget = () => {
+    budget.returned_chars = returned;
+    budget.truncated_chars = Math.max(0, budget.source_chars - returned);
+    budget.compression_ratio = budget.source_chars === 0 ? 1 : returned / budget.source_chars;
+  };
+  const fits = () => {
+    try { return JSON.stringify(envelope).length <= TOOL_OUTPUT_MAX_CHARS; } catch { return false; }
+  };
+  updateDeliveredBudget();
+  if (!fits()) return undefined;
+
+  // Measure only the delivered prefix and one candidate, not the unbounded full item list.
+  for (const item of result.items) {
+    items.push(publicRecallItem(item));
+    sources.push(item.id);
+    returned += item.snippet.length;
+    updateDeliveredBudget();
+    if (fits()) continue;
+
+    envelope.warnings = result.warnings.includes('payload_truncated') ? [...result.warnings] : ['payload_truncated', ...result.warnings];
+    do {
+      returned -= items.pop()!.snippet.length;
+      sources.pop();
+      updateDeliveredBudget();
+      if (items.length === 0) envelope.warnings.push('envelope_no_fit');
+      if (fits()) return envelope;
+    } while (items.length > 0);
+    return undefined;
+  }
+  return envelope;
+}
 function isSummaryContextItem(item: ContextItem): item is SummaryContextItem { return 'recordType' in item && item.recordType === 'summary'; }
 function publicContextItem(item: ContextItem): unknown {
   if (!isSummaryContextItem(item)) return { recordType: 'memory', ...publicRecallItem(item) };
@@ -346,8 +419,23 @@ export function createToolHandlers(service: MemoryService, sessions?: ToolSessio
       const data = service.save(saveInput); return success('mem_save', data, { sources: [data.evidence.id, ...(data.memory ? [data.memory.id] : [])], lanes: { lexical: 'ready' }, warnings: [] });
     }),
     mem_recall: guarded(async (input) => {
-      const mode = input.mode === 'context' ? 'context' : 'compact'; const result = service.recall({ projectKey: string(input.project_key, 'project_key'), query: string(input.query, 'query', 'query must be a non-empty search string'), mode, history: input.temporal === 'history', budgetChars: number(input.budget_chars, mode === 'context' ? 4000 : 1200), limit: number(input.limit, 5), correlationId: optionalString(input.correlation_id) });
-      return success('mem_recall', { mode, items: result.items.map(publicRecallItem) }, { sources: result.items.map((item) => item.id), budget: { requested_chars: result.budget.requestedChars, returned_chars: result.budget.returnedChars, truncated_chars: result.budget.truncatedChars, source_chars: result.budget.sourceChars, evidence_chars: result.budget.evidenceChars, full_chars: result.budget.fullChars, compression_ratio: result.budget.compressionRatio, token_basis: result.budget.tokenBasis }, lanes: result.lanes, warnings: result.warnings, correlation_id: result.correlationId, telemetry: service.retrievalTelemetry(result.correlationId, mode, input.finalize_answer === true) });
+      const scope = parseToolInput(recallScopeSchema, input.scope);
+      if (scope !== undefined && correlationTooLong(input.correlation_id)) {
+        return failure(`Scoped correlation_id must not exceed ${SCOPED_CORRELATION_MAX_CODE_POINTS} code points.`, 'correlation_id_too_long');
+      }
+      const mode = input.mode === 'context' ? 'context' : 'compact';
+      const result = service.recall({
+        projectKey: string(input.project_key, 'project_key'), query: string(input.query, 'query', 'query must be a non-empty search string'),
+        mode, history: input.temporal === 'history', budgetChars: number(input.budget_chars, mode === 'context' ? 4000 : 1200),
+        limit: number(input.limit, 5), correlationId: optionalString(input.correlation_id), scope,
+      });
+      const recordTelemetry = () => service.retrievalTelemetry(result.correlationId, mode, input.finalize_answer === true);
+      if (scope === undefined) return boundedResult(recallEnvelope(mode, result, recordTelemetry()));
+
+      const envelope = sizeScopedRecall(mode, result);
+      if (!envelope) return failure('Scoped recall metadata does not fit; narrow the scope.', 'envelope_no_fit');
+      envelope.telemetry = recordTelemetry();
+      return boundedResult(envelope);
     }),
     mem_context: guarded(async (input) => { const attributed = attribute(input); const parsed = parseToolInput(memContextInputSchema, attributed); const result = service.context({ projectKey: parsed.project_key, rootSessionKey: parsed.root_session_key, harness: parsed.harness, budgetChars: number(parsed.budget_chars, 4000), correlationId: optionalString(parsed.correlation_id) }, attributed === input ? 'explicit' : 'recovery'); return success('mem_context', { items: result.items.map(publicContextItem), selectedSummaryIds: result.selectedSummaryIds, selectedMemoryIds: result.selectedMemoryIds, selectedRecordIds: result.selectedRecordIds }, { sources: result.items.map((item) => item.id), budget: { requested_chars: result.budget.requestedChars, returned_chars: result.budget.returnedChars, truncated_chars: result.budget.truncatedChars, source_chars: result.budget.sourceChars, evidence_chars: result.budget.evidenceChars, full_chars: result.budget.fullChars, compression_ratio: result.budget.compressionRatio, token_basis: result.budget.tokenBasis }, lanes: result.lanes, warnings: result.warnings, correlation_id: result.correlationId, telemetry: service.retrievalTelemetry(result.correlationId, 'context', parsed.finalize_answer === true) }); }),
     mem_get: guarded(async (input) => {
@@ -409,7 +497,7 @@ export function getToolCount(): number { return ALL_TOOLS.length; }
 
 const TOOL_SCHEMA_SHAPES: Record<MemoryToolName, Record<string, z.ZodType>> = {
   mem_save: memSaveBaseInputSchema.shape,
-  mem_recall: { project_key: projectKeySchema, query: z.string().min(1, 'query must be a non-empty search string').describe('Non-empty task search terms.'), mode: z.enum(['compact', 'context']).optional().describe('compact (default): snippets; context: selected content.'), temporal: z.enum(['current', 'history']).optional().describe('current (default) or historical guidance.'), budget_chars: z.number().optional(), limit: z.number().optional(), correlation_id: z.string().optional(), finalize_answer: z.boolean().optional() },
+  mem_recall: { project_key: projectKeySchema, query: z.string().min(1, 'query must be a non-empty search string').describe('Non-empty task search terms.'), mode: z.enum(['compact', 'context']).optional().describe('compact (default): snippets; context: selected content.'), temporal: z.enum(['current', 'history']).optional().describe('current (default) or historical guidance.'), budget_chars: z.number().optional(), limit: z.number().optional(), correlation_id: z.string().optional(), finalize_answer: z.boolean().optional(), scope: recallScopeSchema },
   mem_context: memContextInputSchema.shape,
   mem_get: { id: z.string().describe('Memory, summary, observation, or evidence id.'), history: z.boolean().optional().describe('Include predecessors; evidence has none.'), correlation_id: z.string().optional() },
   mem_project: memProjectInputSchema.shape,
@@ -427,12 +515,12 @@ const STRICT_ONLY_KEYWORDS = new Set([
   'minimum', 'maximum', 'exclusiveMinimum', 'exclusiveMaximum', 'pattern',
 ]);
 
-function compactSchema(value: unknown): unknown {
-  if (Array.isArray(value)) return value.map(compactSchema);
-  if (!value || typeof value !== 'object') return value;
+function compactSchema(value: unknown, preserve?: unknown): unknown {
+  if (value === preserve || !value || typeof value !== 'object') return value;
+  if (Array.isArray(value)) return value.map((child) => compactSchema(child, preserve));
   return Object.fromEntries(Object.entries(value)
     .filter(([key]) => !STRICT_ONLY_KEYWORDS.has(key))
-    .map(([key, child]) => [key, compactSchema(child)]));
+    .map(([key, child]) => [key, compactSchema(child, preserve)]));
 }
 
 function publicInputSchema(name: MemoryToolName): Record<string, unknown> {
@@ -448,7 +536,9 @@ function publicInputSchema(name: MemoryToolName): Record<string, unknown> {
       }).optional(),
     }).optional().describe(memSaveBaseInputSchema.shape.evidence.description!);
   }
-  return compactSchema(z.toJSONSchema(z.object(shape), { target: 'draft-7' })) as Record<string, unknown>;
+  const declared = z.toJSONSchema(z.object(shape), { target: 'draft-7' });
+  // Recall scope is closed and bounded in the published schema as well as at runtime.
+  return compactSchema(declared, name === 'mem_recall' ? declared.properties?.scope : undefined) as Record<string, unknown>;
 }
 
 export const MEMORY_TOOL_CATALOG: readonly MemoryToolCatalogItem[] = Object.freeze(ALL_TOOLS.map((name) => Object.freeze({

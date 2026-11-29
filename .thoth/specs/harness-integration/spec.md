@@ -269,3 +269,13 @@ When a native dispatch key is bound or merged into another project, recovery and
 - **GIVEN** a fresh clone whose key was bound to a known project
 - **WHEN** its first native Pi or OpenCode session starts
 - **THEN** the recovery block shows the clone's key, passes validation, and includes a prior memory of the known project
+
+### Requirement: Shared Skills MUST Guide Explicit Cross-Project Recall
+
+Shared thoth-mem skills and the Pi guideline MUST keep current-project recall as the default, direct agents to named-project scope when the user names a project and to `all` scope when a generic problem is not solved by current-project recall, and MUST state that cross-project results are reference rather than truth about the current code.
+
+#### Scenario: Shared Skills MUST Guide Explicit Cross-Project Recall
+
+- **GIVEN** the packaged skills
+- **WHEN** their recall guidance is inspected
+- **THEN** every copy states the default, the named and all scopes with their triggers, and the reference-only caution identically

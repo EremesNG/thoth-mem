@@ -10,7 +10,7 @@ The server MUST continue to expose exactly `mem_save`, `mem_recall`, `mem_contex
 
 - **GIVEN** the catalog
 - **WHEN** an MCP client lists tools, Pi and OpenCode sessions register their tools, and any surface submits an input that violates a strict-only constraint
-- **THEN** every surface publishes the same compact schemas within its pinned aggregate budget, every strictly valid input matches the published schema, and the server rejects the violating input with the existing error envelope 
+- **THEN** every surface publishes the same compact schemas within its pinned aggregate budget, every strictly valid input matches the published schema, and the server rejects the violating input with the existing error envelope
 
 ### Requirement: MCP Envelopes MUST Use Closed Current Schemas
 
@@ -317,3 +317,13 @@ Server instructions, the relevant tool descriptions, and the shared Skill MUST d
 - **GIVEN** the MCP server and packaged shared Skill
 - **WHEN** an agent loads their memory guidance
 - **THEN** it receives the task-start recall, verified-save, and same-key closure triggers within the stated text ceilings, with equivalent Skill guidance across supported distributions
+
+### Requirement: mem_recall MUST Support Explicit Cross-Project Scope
+
+`mem_recall` MUST default to the caller's current project group and MAY accept an explicit `scope` of named project keys (current plus named canonical groups) or `all`; scoped results MUST deliver current-group items first within at most ceil(limit/2) items and half of the snippet budget, backfill unused quota with the other side, label every item with its canonical project key and name, skip unknown named keys with a warning, and leave unscoped results unchanged.
+
+#### Scenario: mem_recall MUST Support Explicit Cross-Project Scope
+
+- **GIVEN** memories in the current project and in an unrelated project
+- **WHEN** `mem_recall` runs without scope and then with `scope: "all"`
+- **THEN** the unscoped result contains only current-project items without project labels and the scoped result contains labeled items from both projects with current items first
