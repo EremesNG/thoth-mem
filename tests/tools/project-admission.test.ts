@@ -15,7 +15,8 @@ const direct = {
   evidence: { kind: 'explicit_save', content: 'Verified project behavior.' },
   memory: { kind: 'decision', title: 'Project behavior', content: 'Use the verified project.' },
 };
-const messages: Record<ProjectAdmissionErrorCode, string> = {
+type AdmissionCode = Exclude<ProjectAdmissionErrorCode, 'invalid_request'>;
+const messages: Record<AdmissionCode, string> = {
   project_not_found: 'Target project is not registered.',
   project_mismatch: 'Target project does not match the pinned workspace project.',
 };
@@ -51,7 +52,7 @@ async function withClient(run: (fixture: ReturnType<typeof createServer> & {
   }
 }
 
-function expectRejection(result: Awaited<ReturnType<Client['callTool']>>, code: ProjectAdmissionErrorCode): void {
+function expectRejection(result: Awaited<ReturnType<Client['callTool']>>, code: AdmissionCode): void {
   const envelope = { schema: 'thoth-mem.mcp.error', error: { code, message: messages[code], retryable: false } };
   expect(result).toMatchObject({ isError: true, content: [{ type: 'text', text: JSON.stringify(envelope) }] });
   expect(result.structuredContent).toEqual(envelope);
