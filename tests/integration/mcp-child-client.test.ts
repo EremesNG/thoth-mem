@@ -49,6 +49,16 @@ async function expectTerminated(pids: number[]) {
 }
 
 describe('shared owned MCP client', () => {
+  it('does not start a child for an already-aborted call', async () => {
+    const connect = vi.fn(async () => ({ callTool: async () => ({ content: [] }), close: async () => undefined }));
+    const client = createPiMcpClient({ connect });
+    try {
+      const signal = AbortSignal.abort();
+      await expect(client.callTool('mem_session', {}, signal)).rejects.toThrow(/aborted/u);
+      expect(connect).not.toHaveBeenCalled();
+    } finally { await client.close(); }
+  });
+
   it('terminates the real child on startup timeout before retrying', async () => {
     await realChildTest(async (client, pids) => {
       for (let attempt = 1; attempt <= 2; attempt += 1) {
@@ -180,11 +190,14 @@ describe('shared owned MCP client', () => {
     await client.close();
   });
 
-  it('aborts a bounded request and releases the stale owned connection', async () => {
+  it('aborts a dispatched request and releases the stale owned connection', async () => {
     const close = vi.fn(async () => undefined);
-    const client = createPiMcpClient({ connect: async () => ({ callTool: async () => new Promise(() => undefined), close }), timeoutMs: 1_000 });
+    const dispatched = Promise.withResolvers<void>();
+    const callTool = async () => { dispatched.resolve(); return new Promise(() => undefined); };
+    const client = createPiMcpClient({ connect: async () => ({ callTool, close }), timeoutMs: 1_000 });
     const controller = new AbortController();
     const pending = client.callTool('mem_recall', {}, controller.signal);
+    await dispatched.promise;
     controller.abort();
     await expect(pending).rejects.toThrow(/aborted/u);
     expect(close).toHaveBeenCalledTimes(1);

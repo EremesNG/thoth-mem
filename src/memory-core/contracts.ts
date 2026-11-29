@@ -141,7 +141,13 @@ export function requireObservationSupportMetadata(kind: EvidenceKind, value: unk
   throw new Error(`Evidence kind ${kind} does not support observation metadata`);
 }
 
-export interface ProjectIdentityInput { key: string; name: string; aliases?: string[]; rootHint?: string | null }
+export interface ProjectIdentityInput {
+  key: string;
+  name: string;
+  aliases?: string[];
+  rootHint?: string | null;
+  fingerprints?: { remote?: string; rootCommits?: string[] };
+}
 export interface SessionIdentityInput { rootSessionKey: string; harness: Harness }
 export interface EvidenceInput { kind: EvidenceKind; content: string; sourceRef?: string | null; capturedAt?: string; metadata?: Record<string, unknown> }
 export interface PromotedMemoryInput { kind: MemoryKind; title: string; content: string; topicKey?: string | null; outcome?: MemoryOutcome; supersedesId?: string | null }

@@ -42,6 +42,46 @@ async function save(client: Client, extra: Record<string, unknown> = {}) {
   return result.structuredContent!.data as SaveMemoryResult;
 }
 
+describe('native fingerprint admission', () => {
+  afterEach(() => vi.unstubAllEnvs());
+
+  it('refuses fingerprints outside the lifecycle call', async () => {
+    vi.stubEnv('THOTH_MEM_NATIVE_HOST', 'pi');
+    const connection = await connect('thoth-mem-pi');
+    try {
+      const response = await connection.client.callTool({ name: 'mem_save', arguments: {
+        ...project, evidence: { kind: 'explicit_save', content: 'This must not be recorded.' },
+        fingerprints: { remote: 'example.test/team/clone' },
+      } });
+      expect(response.isError).toBe(true);
+      expect(connection.service.listProjects()).toEqual([]);
+    } finally { await connection.close(); }
+  });
+
+  it.each([
+    { marker: '', name: 'generic-test', harness: 'pi', rootSessionKey: 'root' },
+    { marker: '', name: 'thoth-mem-pi', harness: 'pi', rootSessionKey: 'root' },
+    { marker: 'pi', name: 'thoth-mem-opencode', harness: 'opencode', rootSessionKey: 'root' },
+    { marker: 'pi', name: 'thoth-mem-pi', harness: 'pi', rootSessionKey: 'thoth-mem:mcp-connection:unverified' },
+  ])('refuses fingerprints without a matching launcher and verified root pair ($marker / $name / $harness / $rootSessionKey)', async ({ marker, name, harness, rootSessionKey }) => {
+    vi.stubEnv('THOTH_MEM_NATIVE_HOST', marker);
+    const connection = await connect(name);
+    try {
+      const response = await connection.client.callTool({ name: 'mem_session', arguments: {
+        operation: 'enroll', harness, project_key: 'git:dispatch', project_name: 'Untrusted clone', root_session_key: rootSessionKey, event_key: 'start',
+        fingerprints: { remote: 'example.test/team/clone' },
+      } });
+      expect(response).toMatchObject({ isError: true, structuredContent: { error: { code: 'invalid_request', message: expect.stringMatching(/fingerprints.*native/iu) } } });
+      expect(connection.service.listProjects()).toEqual([]);
+      const database = new Database(connection.databasePath, { readonly: true });
+      try {
+        expect(database.prepare('SELECT count(*) FROM project_fingerprints').pluck().get()).toBe(0);
+        expect(database.prepare('SELECT count(*) FROM project_key_bindings').pluck().get()).toBe(0);
+      } finally { database.close(); }
+    } finally { await connection.close(); }
+  });
+});
+
 describe('generic MCP connection sessions', () => {
   beforeEach(() => vi.stubEnv('THOTH_MEM_NATIVE_HOST', ''));
   afterEach(() => vi.unstubAllEnvs());

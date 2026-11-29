@@ -84,6 +84,7 @@ function lifecycleArguments(input: ReturnType<typeof piSessionStartInput>): Reco
     harness: 'pi',
     project_key: input.project.key,
     project_name: input.project.name,
+    ...((input.operation === 'enroll' || input.operation === 'recover') && input.project.fingerprints ? { fingerprints: input.project.fingerprints } : {}),
     root_session_key: input.rootSessionKey,
     event_key: input.eventKey,
     ...(input.content ? { content: input.content } : {}),
@@ -189,7 +190,7 @@ export function createPiExtension(options: PiExtensionOptions = {}): (pi: PiExte
         const recovered = await dispatch(piRecoveryInput(state, 'start'), context);
         const recovery = reason === 'reload' && hasRecoverySinceCompaction(context)
           ? undefined
-          : recoveryWithProvenance(recovered, state.rootSessionKey, state.directory, 'pi');
+          : recoveryWithProvenance(recovered, state.rootSessionKey, state.project, 'pi');
         delivery = recovery ? { recovery, fallbackDelivered: false } : undefined;
       } catch { state = undefined; delivery = undefined; report('pi_session_start_failed', context); }
     });
@@ -220,7 +221,7 @@ export function createPiExtension(options: PiExtensionOptions = {}): (pi: PiExte
       if (pending.fallbackDelivered) {
         const recovered = await dispatch(piRecoveryInput(run, 'context', ++retryAttempt), context);
         if (state !== run || delivery !== pending) return undefined;
-        const retry = recoveryWithProvenance(recovered, run.rootSessionKey, run.directory, 'pi');
+        const retry = recoveryWithProvenance(recovered, run.rootSessionKey, run.project, 'pi');
         if (!retry) { delivery = undefined; return undefined; }
         if (retry.source === 'fallback') return undefined;
         recovery = retry;
@@ -242,7 +243,7 @@ export function createPiExtension(options: PiExtensionOptions = {}): (pi: PiExte
         const entry = asRecord(event.compactionEntry) ?? {};
         const guidance = piPostCompactInput(state, { compactionEntryId: typeof entry.id === 'string' ? entry.id : undefined, summary: typeof entry.summary === 'string' ? entry.summary : undefined, reason: typeof event.reason === 'string' ? event.reason : 'manual', isRetry: event.willRetry === true });
         const result = await dispatch(guidance, context);
-        const recovery = recoveryWithProvenance(result, state.rootSessionKey, state.directory, 'pi');
+        const recovery = recoveryWithProvenance(result, state.rootSessionKey, state.project, 'pi');
         delivery = recovery ? { recovery, fallbackDelivered: false } : undefined;
       } catch { report('pi_post_compact_failed', context); }
     });

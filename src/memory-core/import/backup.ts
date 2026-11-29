@@ -6,6 +6,7 @@ import Database from 'better-sqlite3';
 
 import { canonicalJson, hashCanonical, type FileFingerprint, type ImportPlan } from './contracts.js';
 import { currentLogicalFingerprint, fileFingerprint } from './inspect.js';
+import { MergedImportTargetError, assertUnmergedImportTargets } from './merge-boundary.js';
 
 export type PublicationFailurePoint = 'after-target-move' | 'after-candidate-move';
 
@@ -33,10 +34,11 @@ export function allocateImportArtifacts(plan: ImportPlan): ImportArtifacts {
   return artifacts;
 }
 
-function verifySqlite(path: string, expectedLogicalFingerprint: string): void {
+function verifySqlite(path: string, expectedLogicalFingerprint: string, mappings?: ImportPlan['projectMappings']): void {
   const database = new Database(path, { readonly: true, fileMustExist: true });
   try {
     database.pragma('query_only = ON');
+    if (mappings) assertUnmergedImportTargets(database, mappings);
     const integrity = database.pragma('integrity_check') as Array<{ integrity_check: string }>;
     if (integrity.length !== 1 || integrity[0]?.integrity_check !== 'ok') throw new Error('SQLite backup failed integrity verification');
     if ((database.pragma('foreign_key_check') as unknown[]).length !== 0) throw new Error('SQLite backup failed foreign-key verification');
@@ -55,7 +57,7 @@ export async function createVerifiedTargetBackup(plan: ImportPlan, artifacts: Im
     if (existsSync(backupPath)) rmSync(backupPath);
     throw error;
   } finally { target.close(); }
-  verifySqlite(backupPath, plan.target.logicalFingerprint);
+  verifySqlite(backupPath, plan.target.logicalFingerprint, plan.projectMappings);
   return currentFingerprint(backupPath);
 }
 
@@ -123,6 +125,7 @@ function preparePublicationSnapshot(plan: ImportPlan): PublicationSnapshot {
   try {
     database.pragma('busy_timeout = 0');
     database.exec('BEGIN EXCLUSIVE');
+    assertUnmergedImportTargets(database, plan.projectMappings);
     const logical = currentLogicalFingerprint(database);
     const files = fileFingerprint(plan.target.path);
     if (logical !== plan.target.logicalFingerprint || canonicalJson(files) !== canonicalJson(plan.target.fileFingerprint)) {
@@ -135,12 +138,14 @@ function preparePublicationSnapshot(plan: ImportPlan): PublicationSnapshot {
       throw new Error(`Target database is busy: WAL checkpoint incomplete (busy=${status?.busy ?? 'unknown'}, log=${status?.log ?? 'unknown'}, checkpointed=${status?.checkpointed ?? 'unknown'})`);
     }
     database.exec('BEGIN EXCLUSIVE');
+    assertUnmergedImportTargets(database, plan.projectMappings);
     if (currentLogicalFingerprint(database) !== plan.target.logicalFingerprint) {
       throw new Error('Current target changed while establishing the publication snapshot');
     }
     database.exec('ROLLBACK');
   } catch (error) {
     if (database.inTransaction) database.exec('ROLLBACK');
+    if (error instanceof MergedImportTargetError) throw error;
     if (error instanceof Error && (error.message.includes('bound import plan') || error.message.includes('publication snapshot') || error.message.includes('checkpoint incomplete'))) throw error;
     throw new Error(`Target database is locked: ${error instanceof Error ? error.message : String(error)}`);
   } finally { database.close(); }

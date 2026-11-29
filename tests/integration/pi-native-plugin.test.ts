@@ -15,6 +15,7 @@ import { resolveLocalProjectIdentity } from '../../src/integration/project-ident
 import { createPiMcpClient, PiMcpStartupTimeoutError, type PiMcpClient } from '../../src/integration/pi/mcp-client.js';
 import { createServer } from '../../src/server.js';
 import { createToolHandlers } from '../../src/tools/index.js';
+import { priorCloneMemory, seedCloneIdentity } from './fixtures/clone-identity.js';
 
 type PiApi = Parameters<ReturnType<typeof createPiExtension>>[0];
 type PiToolDefinition = Parameters<PiApi['registerTool']>[0];
@@ -24,6 +25,31 @@ const roots: string[] = [];
 afterEach(() => { for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true }); });
 
 describe('Pi native extension', () => {
+  it('delivers the prior project’s memory through the native MCP child on the first clone start', async () => {
+    const root = mkdtempSync(join(tmpdir(), 'thoth-pi-clone-')); roots.push(root);
+    const { cwd, clone, original, canonicalId, memoryId, databasePath } = seedCloneIdentity(root);
+    expect(clone.key).not.toBe(original.key);
+    const handlers = new Map<string, (event: Record<string, unknown>, context: Record<string, unknown>) => Promise<unknown> | unknown>();
+    const child = createPiMcpClient({ env: { ...process.env, THOTH_MEM_DATA_DIR: root, THOTH_MEM_NATIVE_HOST: 'opencode' } });
+    const callTool = vi.fn(child.callTool);
+    createPiExtension({ client: { callTool, close: child.close } })({ registerTool: () => undefined, on: (name, handler) => handlers.set(name, handler) });
+    const context = { cwd, sessionManager: { getSessionId: () => 'clone-root', getLeafId: () => 'leaf', getBranch: () => [] } };
+    try {
+      await handlers.get('session_start')!({ reason: 'startup' }, context);
+      const deliver = await handlers.get('before_agent_start')!({}, context);
+      const response = await callTool.mock.results[1]!.value;
+      const result = response.structuredContent as { data: LifecycleResult };
+      expect(result.data).toMatchObject({ projectKey: clone.key, projectId: canonicalId, recovery: { selectedMemoryIds: [memoryId] } });
+      expect(deliver).toEqual({ message: { display: false, customType: 'thoth-mem-recovery', content: result.data.recovery!.context } });
+      expect(result.data.recovery!.context).toContain(`project_key=${clone.key}; project_name=${original.name}`);
+      expect(result.data.recovery!.context).toContain(priorCloneMemory);
+      await handlers.get('input')!({ source: 'interactive', text: 'New clone activity' }, context);
+      const db = new Database(databasePath, { readonly: true });
+      try { expect(db.prepare('SELECT id, project_id FROM sessions WHERE root_session_key=?').get('clone-root')).toEqual({ id: result.data.sessionId, project_id: canonicalId }); }
+      finally { db.close(); }
+    } finally { await child.close(); }
+  });
+
   it.each(['startup', 'resume', 'new', 'fork'])('delivers one hidden recovery on %s and leaves system sections untouched after a save', async (reason) => {
     const cwd = mkdtempSync(join(tmpdir(), 'thoth-pi-boundary-')); roots.push(cwd);
     const service = new MemoryService({ databasePath: ':memory:' });

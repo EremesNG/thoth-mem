@@ -65,6 +65,8 @@ export async function registerLifecycle(
     const result = await client.callTool('mem_session', {
       operation: input.operation, harness: input.harness, project_key: input.project.key,
       project_name: input.project.name, root_session_key: input.rootSessionKey, event_key: input.eventKey,
+      // A first prompt can beat session.created; bind before capturing its evidence.
+      ...((operation === 'enroll' || operation === 'capture_root') && project.fingerprints ? { fingerprints: project.fingerprints } : {}),
       ...(input.content ? { content: input.content.slice(0, 20_000) } : {}),
     }, signal);
     if (result.isError) throw new Error('Lifecycle request failed');
@@ -101,6 +103,7 @@ export async function registerLifecycle(
       const project = resolveLocalProjectIdentity(ctx.location.directory);
       const result = await client.callTool('mem_session', {
         operation: 'recover', harness: 'opencode', project_key: project.key, project_name: project.name,
+        ...(project.fingerprints ? { fingerprints: project.fingerprints } : {}),
         root_session_key: sessionID,
         event_key: `opencode:recover:${stableLifecycleEventKey([sessionID, messageID])}`,
       }, signal);
@@ -108,7 +111,7 @@ export async function registerLifecycle(
       const structured = result.structuredContent;
       const data = structured && typeof structured === 'object' && 'data' in structured ? structured.data : undefined;
       // The shared validator checks identity, provenance and the complete bounded block.
-      recovery = recoveryWithProvenance(data as LifecycleResult | undefined, sessionID, ctx.location.directory, 'opencode');
+      recovery = recoveryWithProvenance(data as LifecycleResult | undefined, sessionID, project, 'opencode');
     });
     if (subscription.aborted || deleted.has(sessionID)) return;
     if (recovery?.source !== 'verified') {

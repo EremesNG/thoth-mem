@@ -25,6 +25,8 @@ import {
   sealImportPlan,
   sha256,
 } from './contracts.js';
+import { importTargetGuard } from './merge-boundary.js';
+import { withImportTargetSnapshot } from './target-snapshot.js';
 
 const AUTHORITATIVE_TABLES = new Set(['sessions', 'user_prompts', 'observations', 'observation_versions']);
 const PLACEHOLDER_IDENTITY = /^(?:unknown|none|unassigned|null|n\/a|-)$/iu;
@@ -95,7 +97,13 @@ const TARGET_BASELINE_TABLES = ['projects','project_aliases','sessions','evidenc
 
 export function currentBaselineManifest(database: Database.Database): Record<string, unknown[]> {
   const tables = new Set((database.prepare("SELECT name FROM sqlite_master WHERE type='table'").all() as Array<{ name: string }>).map((row) => row.name));
-  return Object.fromEntries(TARGET_BASELINE_TABLES.filter((table) => tables.has(table)).map((table) => [table, tableRows(database, table)]));
+  const manifest = Object.fromEntries(TARGET_BASELINE_TABLES.filter((table) => tables.has(table)).map((table) => [table, tableRows(database, table)]));
+  // Bind merge edges and selector bindings without changing the baseline when migration adds empty tables.
+  for (const table of ['project_merges', 'project_key_bindings']) {
+    const rows = tables.has(table) ? tableRows(database, table) : [];
+    if (rows.length) manifest[table] = rows;
+  }
+  return manifest;
 }
 
 export function currentLogicalFingerprint(database: Database.Database): string {
@@ -130,6 +138,7 @@ function sourceProjects(dataset: LegacyDataset): Map<string, Set<string>> {
 function resolveProjects(dataset: LegacyDataset, target: Database.Database | null, mapping: MappingManifest | null): ProjectResolution[] {
   const explicit = new Map(mapping?.mappings.map((item) => [item.sourceProject, item.targetSelector]) ?? []);
   const projects = sourceProjects(dataset);
+  const assertUnmerged = target ? importTargetGuard(target) : null;
   for (const sourceProject of explicit.keys()) {
     if (!projects.has(sourceProject)) throw new Error(`Mapping source project is not present in the legacy source: ${sourceProject}`);
   }
@@ -140,6 +149,8 @@ function resolveProjects(dataset: LegacyDataset, target: Database.Database | nul
     const selectors = explicitSelector ? [explicitSelector] : [sourceProject, ...pathAliases];
     const candidates = target ? selectors.flatMap((selector) => currentProjectCandidates(target, selector)) : [];
     const unique = candidates.filter((candidate, index) => candidates.findIndex((other) => other.id === candidate.id) === index);
+    // A former path key may now name both the merge source and a target-owned alias.
+    assertUnmerged?.(unique.map(({ id }) => id), selectors);
     if (explicitSelector) {
       if (unique.length !== 1) return { sourceProjectHash, sourceProject, disposition: 'quarantined', basis: unique.length > 1 ? 'ambiguous_identity' : 'project_conflict', destinationSelector: explicitSelector, resolvedProjectId: null, destinationKey: null, destinationName: null };
       const found = unique[0]!; return { sourceProjectHash, sourceProject, disposition: 'mapped', basis: 'explicit', destinationSelector: explicitSelector, resolvedProjectId: found.id, destinationKey: found.key, destinationName: found.name };
@@ -150,7 +161,9 @@ function resolveProjects(dataset: LegacyDataset, target: Database.Database | nul
     }
     if (unique.length > 1) return { sourceProjectHash, sourceProject, disposition: 'quarantined', basis: 'ambiguous_identity', destinationSelector: null, resolvedProjectId: null, destinationKey: null, destinationName: null };
     const key = `legacy:${sourceProject}`;
-    return { sourceProjectHash, sourceProject, disposition: 'isolated', basis: 'isolated_legacy', destinationSelector: key, resolvedProjectId: stableUuid(`project:${key}`), destinationKey: key, destinationName: sourceProject };
+    const id = stableUuid(`project:${key}`);
+    assertUnmerged?.([id], []);
+    return { sourceProjectHash, sourceProject, disposition: 'isolated', basis: 'isolated_legacy', destinationSelector: key, resolvedProjectId: id, destinationKey: key, destinationName: sourceProject };
   }).sort((left, right) => left.sourceProjectHash.localeCompare(right.sourceProjectHash));
 }
 
@@ -245,45 +258,66 @@ function samePhysicalFile(left: string, right: string): boolean {
   return leftStat.dev === rightStat.dev && leftStat.ino !== 0n && leftStat.ino === rightStat.ino;
 }
 
+function assertPlanningTargetUnchanged(path: string, files: FileFingerprint | null, logical: string): void {
+  if (!files) {
+    if (!existsSync(path)) return;
+  } else {
+    // Only admitted plans touch the live target. Keep the live readability check
+    // so an exclusive lock still fails planning before CLI custody is allocated.
+    const target = new Database(path, { readonly: true, fileMustExist: true });
+    try {
+      const unchanged = target.transaction(() => currentLogicalFingerprint(target) === logical
+        && canonicalJson(fileFingerprint(path)) === canonicalJson(files))();
+      if (unchanged) return;
+    } finally { target.close(); }
+  }
+  throw new Error('Current target changed during planning');
+}
+
 export function planLegacyImport(options: PlanLegacyImportOptions): ImportPlan {
   const sourcePath = resolve(options.sourcePath); const targetPath = resolve(options.targetPath);
   if (sourcePath.toLocaleLowerCase() === targetPath.toLocaleLowerCase()) throw new Error('Legacy source and current target must be distinct paths');
   if (!existsSync(sourcePath)) throw new Error('Legacy source does not exist');
   if (samePhysicalFile(sourcePath, targetPath)) throw new Error('Legacy source and current target resolve to the same physical file');
-  const sourceFilesBefore = fileFingerprint(sourcePath); const targetExists = existsSync(targetPath); const targetFilesBefore = targetExists ? fileFingerprint(targetPath) : null;
-  const source = new Database(sourcePath, { readonly: true, fileMustExist: true }); let target: Database.Database | null = null;
+  const sourceFilesBefore = fileFingerprint(sourcePath);
+  const source = new Database(sourcePath, { readonly: true, fileMustExist: true });
   try {
     source.pragma('query_only = ON');
     const objects = databaseObjects(source); const dataset = readLegacyDataset(source, objects); const sourceLogical = logicalSourceFingerprint(dataset);
-    if (targetExists) {
-      target = new Database(targetPath, { readonly: true, fileMustExist: true }); target.pragma('query_only = ON'); target.pragma('foreign_keys = ON');
-      const version = target.prepare('SELECT max(version) AS version FROM schema_migrations').get() as { version: number | null };
-      if (version.version !== SQLITE_SCHEMA_REVISION && version.version !== SQLITE_SCHEMA_REVISION - 1) throw new Error('Current target schema revision is unsupported');
-    }
-    const targetLogical = target ? currentLogicalFingerprint(target) : hashCanonical({ absent: true });
-    const mappings = resolveProjects(dataset, target, options.mapping ?? null); const planned = plannedDispositions(dataset, mappings, target);
-    const inventory: Record<LegacyEntity, number> = {
-      session: dataset.sessions.length,
-      prompt: dataset.prompts.length,
-      session_summary: dataset.sessions.filter((row) => typeof row.summary === 'string' && row.summary.trim()).length,
-      observation_version: dataset.observationVersions.length,
-      observation: dataset.observations.length,
-    };
-    const plan = sealImportPlan({
-      schema: 'thoth-mem.import.plan.v4', version: 4, createdAt: statSync(sourcePath).mtime.toISOString(),
-      source: { path: sourcePath, schema: 'legacy-v1', logicalFingerprint: sourceLogical, fileFingerprint: sourceFilesBefore, authoritativeInventory: inventory, ignoredSchemaObjects: objects.filter((object) => object.category !== 'authoritative') },
-      target: { path: targetPath, absent: !target, schemaRevision: target ? Number((target.prepare('SELECT max(version) AS version FROM schema_migrations').get() as { version: number }).version) : null, logicalFingerprint: targetLogical, fileFingerprint: targetFilesBefore, baselineManifestHash: targetLogical },
-      policy: IMPORT_POLICY,
-      mappingRequest: options.mapping ?? null,
-      projectMappings: mappings.map(({ destinationKey: _destinationKey, destinationName: _destinationName, ...mapping }) => mapping), mappingHash: '',
-      plannedDispositions: planned.dispositions, reasonCounts: planned.reasons,
-      integrityExpectations: { targetRevision: SQLITE_SCHEMA_REVISION, baselinePreservationHash: targetLogical, receiptCount: Object.values(inventory).reduce((sum, value) => sum + value, 0), requireFtsEquality: true, requireProvenance: true },
+    return withImportTargetSnapshot(targetPath, (target) => {
+      let schemaRevision: number | null = null;
+      if (target) {
+        target.pragma('foreign_keys = ON');
+        schemaRevision = (target.prepare('SELECT max(version) AS version FROM schema_migrations').get() as { version: number | null }).version;
+        if (schemaRevision !== SQLITE_SCHEMA_REVISION && schemaRevision !== SQLITE_SCHEMA_REVISION - 1) throw new Error('Current target schema revision is unsupported');
+      }
+      const mappings = resolveProjects(dataset, target, options.mapping ?? null);
+      const targetLogical = target ? currentLogicalFingerprint(target) : hashCanonical({ absent: true });
+      const targetFiles = target ? fileFingerprint(target.name) : null;
+      const planned = plannedDispositions(dataset, mappings, target);
+      const inventory: Record<LegacyEntity, number> = {
+        session: dataset.sessions.length,
+        prompt: dataset.prompts.length,
+        session_summary: dataset.sessions.filter((row) => typeof row.summary === 'string' && row.summary.trim()).length,
+        observation_version: dataset.observationVersions.length,
+        observation: dataset.observations.length,
+      };
+      const plan = sealImportPlan({
+        schema: 'thoth-mem.import.plan.v4', version: 4, createdAt: statSync(sourcePath).mtime.toISOString(),
+        source: { path: sourcePath, schema: 'legacy-v1', logicalFingerprint: sourceLogical, fileFingerprint: sourceFilesBefore, authoritativeInventory: inventory, ignoredSchemaObjects: objects.filter((object) => object.category !== 'authoritative') },
+        target: { path: targetPath, absent: !target, schemaRevision, logicalFingerprint: targetLogical, fileFingerprint: targetFiles, baselineManifestHash: targetLogical },
+        policy: IMPORT_POLICY,
+        mappingRequest: options.mapping ?? null,
+        projectMappings: mappings.map(({ destinationKey: _destinationKey, destinationName: _destinationName, ...mapping }) => mapping), mappingHash: '',
+        plannedDispositions: planned.dispositions, reasonCounts: planned.reasons,
+        integrityExpectations: { targetRevision: SQLITE_SCHEMA_REVISION, baselinePreservationHash: targetLogical, receiptCount: Object.values(inventory).reduce((sum, value) => sum + value, 0), requireFtsEquality: true, requireProvenance: true },
+      });
+      const sourceFilesAfter = fileFingerprint(sourcePath);
+      if (canonicalJson(sourceFilesAfter) !== canonicalJson(sourceFilesBefore) || logicalSourceFingerprint(readLegacyDataset(source, objects)) !== sourceLogical) throw new Error('Legacy source changed during planning');
+      assertPlanningTargetUnchanged(targetPath, targetFiles, targetLogical);
+      return plan;
     });
-    const sourceFilesAfter = fileFingerprint(sourcePath); const targetFilesAfter = target ? fileFingerprint(targetPath) : null;
-    if (canonicalJson(sourceFilesAfter) !== canonicalJson(sourceFilesBefore) || logicalSourceFingerprint(readLegacyDataset(source, objects)) !== sourceLogical) throw new Error('Legacy source changed during planning');
-    if (canonicalJson(targetFilesAfter) !== canonicalJson(targetFilesBefore) || (target && currentLogicalFingerprint(target) !== targetLogical)) throw new Error('Current target changed during planning');
-    return plan;
-  } finally { target?.close(); source.close(); }
+  } finally { source.close(); }
 }
 
 export function inspectLegacyForApply(path: string): { dataset: LegacyDataset; logicalFingerprint: string; fileFingerprint: FileFingerprint } {

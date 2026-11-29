@@ -8,7 +8,7 @@ Sessions have no lifecycle state or end time and always accept new evidence acro
 
 Known limitation: Codex and Claude Code lifecycle keys repeat across resumes of the same root session. A resumed session's second `finalize` may therefore replay the stored receipt instead of deriving a summary covering new activity. Lazy derivation at the next recovery covers that activity when the session is selected as the previous session; the host keys are unchanged.
 
-Git repositories establish one local UUID in the shared Git common directory; every worktree uses `git:<uuid>` while exact normalized paths are aliases. Independent clones remain independent. Model-visible identity carries `root_session_id`, the exact `project_key`, and the database-persisted `project_name`; adapter basenames are creation hints only. A folder rename never changes the display name automatically; operators use `thoth-mem project rename`. OpenCode exposes these semantics through `thoth_mem_root_identity` v2.
+Git repositories establish one local UUID in the shared Git common directory; every worktree uses `git:<uuid>` while exact normalized paths are aliases. Independent clones keep distinct local UUIDs but can share memory through [exact key binding](persistence-retrieval.md#project-identity-and-merge). Model-visible identity carries `root_session_id`, the exact dispatch `project_key`, and the database-persisted `project_name`; adapter basenames are creation hints only. A folder rename never changes the display name automatically; operators use `thoth-mem project rename`. OpenCode exposes these semantics through `thoth_mem_root_identity` v2.
 
 OpenCode ≥2.2.6 loads the plain V2 `{ id, setup }` object from `dist/opencode.js` through package exports (`./server` and `.`). Setup manages the V2 `plugins` array: exact-version npm entry publicly, absolute verified package-root directory locally. The host may run Bun; the thin bundle imports no SQLite or OpenCode runtime. Five native memory tools and lifecycle share one lazy, reconnectable MCP child. Runtime selection is validated configured local entry → package-relative entry only when the SQLite binding exists → exact-version `npx --yes thoth-mem@<version> mcp --no-http`. Local entries use literal `node`, never the host executable; Windows npx uses `npx.cmd` through cross-spawn. Startup limits are 5 seconds locally and 120 seconds for npx. This supports OpenCode's scripts-disabled plugin installs. The canonical Skill is registered from its installed absolute path through `ctx.skill.transform`, never copied into host configuration.
 
@@ -72,9 +72,11 @@ receipt-owned package/configuration state while preserving unrelated Pi data.
 
 Native bundles, setup-written MCP configs, and Pi's MCP child set
 `THOTH_MEM_NATIVE_HOST=opencode|codex|claude|pi` to the active host. This launch
-marker preserves native attribution; client info is only a fallback and neither
-supplies root authority. A non-native connection receives a server-assigned
-`mcp` session identity with a root key in `thoth-mem:mcp-connection:<uuid>` for
+marker preserves native attribution and admits Git fingerprints only with a
+matching root-session harness. Client info is only an attribution fallback and
+never admits fingerprints. Neither supplies root authority. A non-native
+connection receives a server-assigned `mcp` session identity with a root key in
+`thoth-mem:mcp-connection:<uuid>` for
 sessionless saves; the session is persisted only on a save. Sessionless
 `mem_context` and `mem_project action=briefing` use that pair
 as the current session for recovery selection. The reserved namespace never
@@ -124,7 +126,7 @@ rejects a valid Pi prompt and never injects unverified memory.
 
 ## Migration diagnostics
 
-Hosts migrate supported schemas to revision 12 at startup. Backups and migration on large databases can exceed host timeouts; `thoth-mem migrate [--data-dir <dir>] [--json]` completes pending migrations manually without those limits. See [schema migrations](persistence-retrieval.md#schema-migrations), [CLI surfaces](surfaces.md), and the [README troubleshooting guide](../../README.md#troubleshooting). A timeout does not prove that a migration is pending.
+Hosts migrate supported schemas to revision 13 at startup. Backups and migration on large databases can exceed host timeouts; `thoth-mem migrate [--data-dir <dir>] [--json]` completes pending migrations manually without those limits. See [schema migrations](persistence-retrieval.md#schema-migrations), [CLI surfaces](surfaces.md), and the [README troubleshooting guide](../../README.md#troubleshooting). A timeout does not prove that a migration is pending.
 
 `MigrationError` bounds the observed failure and names the step: ``SQLite migration revision A→B failed: <observed failure>. Run `thoth-mem migrate` to complete migrations without host timeouts.`` SQLite busy/locked failures say `database is locked by another process`. The error reaches MCP startup; the CLI prefixes it with `Lifecycle failed: ` or `Migration failed: `. Codex/Claude hook execution through `plugin/runners/public-runner.mjs` forwards bounded child stderr with `thoth-mem public plugin: `, preserving the migration detail and recommendation.
 
@@ -159,8 +161,9 @@ relations, sequences, receipts, summaries, evidence, and FTS
 results remain equivalent. Source drift or a structurally valid but mismatched
 backup fails closed before mutation; an interruption rolls back to revision 9
 with the verified backup retained. The 9→10 step records revision 10 explicitly;
-current startup then applies revision 11's empty-session cleanup and revision
-12's stateless sessions and unified summary lineage (see
+current startup then applies revision 11's empty-session cleanup, revision
+12's stateless sessions and unified summary lineage, and revision 13's project
+identity tables (see
 [persistence and retrieval](persistence-retrieval.md#schema-migrations)). No
 downgrade is provided.
 

@@ -33,6 +33,7 @@ function claudeEventKey(parts: unknown[]): string { return hashedEventKey('claud
 
 export function normalizeAdapterEvent(event: AdapterEvent): LifecycleInput {
   if (event.version !== 3) throw new Error('Unsupported lifecycle payload version');
+  if (Object.hasOwn(event, 'fingerprints')) throw new Error('Project fingerprints require a native lifecycle adapter.');
   if (event.callerRole === 'delegated') throw new Error('Lifecycle identity is unverified or delegated');
   if (!event.projectKey.trim() || !event.rootSessionKey.trim() || !event.eventKey.trim()) throw new Error('Stable lifecycle identity is required');
   const operation = OPERATIONS[event.intent]; if (!operation) throw new Error('Unsupported lifecycle intent');

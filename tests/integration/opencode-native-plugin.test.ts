@@ -9,16 +9,19 @@ import type { Plugin } from '@opencode/plugin';
 import type { Info, ToolContext, ToolEditor } from '@opencode/plugin/promise/tool';
 import type { SkillEditor } from '@opencode/plugin/promise/skill';
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
+import Database from 'better-sqlite3';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { MemoryService } from '../../src/memory-core/service.js';
 import { resolveLocalProjectIdentity } from '../../src/integration/project-identity.js';
 import { identityOnlyRecovery } from '../../src/integration/recovery.js';
 import { MEMORY_TOOL_CATALOG } from '../../src/tools/index.js';
-import type { McpChildClient } from '../../src/integration/mcp-child-client.js';
+import type { LifecycleResult } from '../../src/memory-core/contracts.js';
+import { createMcpChildClient, type McpChildClient } from '../../src/integration/mcp-child-client.js';
 import plugin from '../../src/integration/opencode/index.js';
 import { createThothMemPlugin } from '../../src/integration/opencode/plugin.js';
 import { buildIdentityResult, resolveRootSession, sanitizeLifecycleContent, stableLifecycleEventKey } from '../../src/integration/opencode/helpers.js';
+import { priorCloneMemory, seedCloneIdentity } from './fixtures/clone-identity.js';
 
 vi.mock('node:fs/promises', { spy: true });
 
@@ -367,9 +370,101 @@ function lifecycleFixture(recovery = false) {
   };
   return { context, storage, entries, callTool, close, hook, signal: () => signal,
     emit(type: string, data: unknown, id = type) { pending.push({ id, type, data }); wake?.(); },
-    setup: () => createThothMemPlugin({ client: { callTool, close } }).setup(context),
+    setup: (client: McpChildClient = { callTool, close }) => createThothMemPlugin({ client }).setup(context),
   };
 }
+
+async function enrollFromColdChild(cwd: string, dataDir: string, withholdResponse = false) {
+  const fixture = lifecycleFixture();
+  fixture.context.location.directory = cwd;
+  const child = createMcpChildClient({
+    command: process.execPath, args: [join(process.cwd(), 'dist', 'index.js'), 'mcp', '--data-dir', dataDir, '--no-http'],
+    clientIdentity: { name: 'opencode-fixture', version: '1' }, nativeHost: 'opencode',
+    label: 'OpenCode fixture', errorPrefix: 'OpenCode fixture', diagnosticPrefix: 'opencode_fixture',
+  });
+  const attempt = Promise.withResolvers<{ aborted: boolean; result?: LifecycleResult; error?: unknown }>();
+  const cleanup = await fixture.setup({ ...child, callTool: async (name, input, signal) => {
+    try {
+      const response = await child.callTool(name, input, signal);
+      const { data: result } = response.structuredContent as { data: LifecycleResult };
+      // Simulate a late response after the real child committed. The host must
+      // time out without treating that timeout as a rollback acknowledgment.
+      if (withholdResponse && signal && !signal.aborted) await new Promise<void>((resolve) => signal.addEventListener('abort', () => resolve(), { once: true }));
+      attempt.resolve({ aborted: signal?.aborted === true, result });
+      return response;
+    } catch (error) { attempt.resolve({ aborted: signal?.aborted === true, error }); throw error; }
+  } });
+  try {
+    fixture.emit('session.created', { sessionID: 'root' });
+    return await attempt.promise;
+  } finally { await cleanup(); }
+}
+
+function pendingCloneMigration(database: Database.Database): void {
+  database.exec(`
+    DROP TABLE project_merges;
+    DROP TABLE project_key_bindings;
+    DROP TABLE project_fingerprints;
+    DELETE FROM schema_migrations WHERE version=13;
+    INSERT INTO schema_migrations(version, applied_at) VALUES (12, 'revision-12-fixture');
+  `);
+}
+
+describe('OpenCode clone enrollment across a pending migration', () => {
+  it.each([true, false])('times out before dispatch without lifecycle writes, then retries (eligible=%s)', async (eligible) => {
+    const root = mkdtempSync(join(tmpdir(), 'thoth-opencode-pending-'));
+    const { cwd, clone, original, canonicalId, databasePath } = seedCloneIdentity(root);
+    const database = new Database(databasePath);
+    const send = vi.spyOn(StdioClientTransport.prototype, 'send');
+    try {
+      pendingCloneMigration(database);
+      // Keep the child's real migration pending past the 1.5 s host deadline.
+      database.exec('BEGIN IMMEDIATE');
+      try {
+        const attempt = await enrollFromColdChild(cwd, root);
+        expect(attempt).toMatchObject({ aborted: true, error: expect.any(Error) });
+        expect(send.mock.calls.some(([message]) => 'method' in message && message.method === 'tools/call')).toBe(false);
+        expect(database.prepare('SELECT identity_key FROM projects').pluck().all()).toEqual([original.key]);
+        expect(database.prepare('SELECT count(*) FROM lifecycle_receipts').pluck().get()).toBe(0);
+        expect(database.prepare('SELECT max(version) FROM schema_migrations').pluck().get()).toBe(12);
+      } finally { database.exec('ROLLBACK'); }
+
+      const service = new MemoryService({ databasePath });
+      try {
+        // Revision 13 has no backfill: the known project must first be observed.
+        service.lifecycle({ operation: 'enroll', harness: 'codex', project: original, rootSessionKey: 'observed', eventKey: 'observe' }, true);
+        if (!eligible) service.save({ project: clone, evidence: { kind: 'explicit_save', content: 'Existing clone-specific data.' } });
+      } finally { service.close(); }
+
+      const first = await enrollFromColdChild(cwd, root);
+      expect(first).toMatchObject({ aborted: false, result: { projectKey: clone.key } });
+      const bindings = () => database.prepare('SELECT project_id, binding_kind, created_at FROM project_key_bindings WHERE binding_key=?').all(clone.key);
+      const bound = bindings();
+      expect(bound).toEqual(eligible ? [{ project_id: canonicalId, binding_kind: 'fingerprint', created_at: expect.any(String) }] : []);
+      if (!eligible) expect(first.result!.projectId).not.toBe(canonicalId);
+      expect(await enrollFromColdChild(cwd, root)).toMatchObject({ aborted: false, result: { projectId: first.result!.projectId, sessionId: first.result!.sessionId } });
+      expect(bindings()).toEqual(bound);
+    } finally { send.mockRestore(); database.close(); rmSync(root, { recursive: true, force: true }); }
+  });
+
+  it('can time out after dispatch with a complete enrollment on the newly migrated schema', async () => {
+    const root = mkdtempSync(join(tmpdir(), 'thoth-opencode-late-'));
+    const { cwd, clone, canonicalId, databasePath } = seedCloneIdentity(root);
+    const database = new Database(databasePath);
+    try {
+      pendingCloneMigration(database);
+      const attempt = await enrollFromColdChild(cwd, root, true);
+      expect(attempt).toMatchObject({ aborted: true, result: { outcome: 'confirmed', projectKey: clone.key, evidenceId: null, summaryId: null } });
+      const projectId = attempt.result!.projectId;
+      expect(projectId).not.toBe(canonicalId); // No matching project has been observed on the new schema yet.
+      expect(database.prepare('SELECT identity_key FROM projects WHERE id=?').pluck().get(projectId)).toBe(clone.key);
+      expect(database.prepare('SELECT fingerprint_kind FROM project_fingerprints WHERE project_id=? ORDER BY fingerprint_kind').pluck().all(projectId)).toEqual(['remote', 'root_commit']);
+      expect(database.prepare('SELECT count(*) FROM project_key_bindings').pluck().get()).toBe(0);
+      expect(database.prepare('SELECT count(*) FROM sessions WHERE project_id=?').pluck().get(projectId)).toBe(0);
+      expect(database.prepare('SELECT count(*) FROM lifecycle_receipts WHERE project_id=?').pluck().get(projectId)).toBe(0);
+    } finally { database.close(); rmSync(root, { recursive: true, force: true }); }
+  });
+});
 
 describe('OpenCode V2 root lifecycle', () => {
   it('contains iterator failures instead of rejecting setup or cleanup', async () => {
@@ -527,6 +622,27 @@ describe('OpenCode V2 root lifecycle', () => {
 });
 
 describe('OpenCode V2 cache-stable recovery delivery', () => {
+  it('delivers prior memory to a fresh clone even if the first prompt beats enrollment', async () => {
+    const root = mkdtempSync(join(tmpdir(), 'thoth-opencode-clone-'));
+    let cleanup: (() => Promise<void>) | undefined;
+    try {
+      const { cwd, clone, original, memoryId, databasePath } = seedCloneIdentity(root);
+      expect(clone.key).not.toBe(original.key);
+      const fixture = lifecycleFixture(true);
+      fixture.context.location.directory = cwd;
+      vi.mocked(fixture.context.session.get).mockResolvedValue({ id: 'root' } as Awaited<ReturnType<typeof fixture.context.session.get>>);
+      cleanup = await createThothMemPlugin({ runtimeConfig: { explicitDataDir: root } }).setup(fixture.context);
+      await fixture.hook('prompt', { sessionID: 'root', messageID: 'first', prompt: { text: 'First clone activity' } });
+      expect(fixture.storage.get('recovery/root')).toEqual({ mode: 'verified' });
+      expect(fixture.entries.get('thoth-mem-recovery')).toContain(`project_key=${clone.key}; project_name=${original.name}`);
+      expect(fixture.entries.get('thoth-mem-recovery')).toContain(priorCloneMemory);
+      expect(fixture.entries.get('thoth-mem-recovery')).toContain(`(memory:${memoryId})`);
+      const service = new MemoryService({ databasePath });
+      try { expect(service.adoption(original.key).sessions.perSession).toEqual(expect.arrayContaining([expect.objectContaining({ harness: 'opencode', rootSessionKey: 'root' })])); }
+      finally { service.close(); }
+    } finally { await cleanup?.(); rmSync(root, { recursive: true, force: true }); }
+  });
+
   it('delivers identity despite capture failure, then retries until exactly one verified replacement', async () => {
     const fixture = lifecycleFixture(true);
     vi.mocked(fixture.context.session.get).mockResolvedValue({ id: 'root' } as Awaited<ReturnType<typeof fixture.context.session.get>>);

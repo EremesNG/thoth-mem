@@ -87,7 +87,7 @@ describe('migrate CLI', () => {
     try {
       expect(filesBefore).toEqual(['memory.sqlite', 'memory.sqlite-shm', 'memory.sqlite-wal']);
       expect(await runCli(['migrate', '--data-dir', dataDir, '--json'])).toBe(0);
-      expect(JSON.parse(String(stdout.mock.calls.at(-1)?.[0]))).toMatchObject({ data: { fromRevision: 12, toRevision: 12, alreadyCurrent: true } });
+      expect(JSON.parse(String(stdout.mock.calls.at(-1)?.[0]))).toMatchObject({ data: { fromRevision: 13, toRevision: 13, alreadyCurrent: true } });
       expect(readdirSync(dataDir).sort()).toEqual(filesBefore);
       for (const [file, bytes] of bytesBefore) expect(readFileSync(join(dataDir, file)), file).toEqual(bytes);
     } finally {
@@ -149,7 +149,7 @@ describe('migrate CLI', () => {
   it.each([
     ['legacy', 'CREATE TABLE sessions(id TEXT)', /one-way legacy importer/],
     ['missing revision', 'CREATE TABLE schema_migrations(version INTEGER)', /Unsupported memory SQLite schema revision: null/],
-    ['future revision', 'CREATE TABLE schema_migrations(version); INSERT INTO schema_migrations VALUES(13)', /Unsupported memory SQLite schema revision: 13/],
+    ['future revision', `CREATE TABLE schema_migrations(version); INSERT INTO schema_migrations VALUES(${SQLITE_SCHEMA_REVISION + 1})`, `Unsupported memory SQLite schema revision: ${SQLITE_SCHEMA_REVISION + 1}`],
     ['retired revision', 'CREATE TABLE schema_migrations(version); INSERT INTO schema_migrations VALUES(1)', /Unsupported memory SQLite schema revision: 1/],
     ['unrecognized revision', "CREATE TABLE schema_migrations(version); INSERT INTO schema_migrations VALUES('unknown')", /Unsupported memory SQLite schema revision: unknown/],
     ['malformed revision table', 'CREATE TABLE schema_migrations(other TEXT)', /no such column: version/],
@@ -201,10 +201,10 @@ describe('migrate CLI', () => {
         if (json) {
           expect(JSON.parse(String(stdout.mock.calls.at(-1)?.[0]))).toEqual({
             schema: 'thoth-mem.migrate.v1',
-            data: { fromRevision: 12, toRevision: 12, backups: [], removedSessions: 0, removedReceipts: 0, alreadyCurrent: true, durationMs: expect.any(Number) },
+            data: { fromRevision: 13, toRevision: 13, backups: [], removedSessions: 0, removedReceipts: 0, alreadyCurrent: true, durationMs: expect.any(Number) },
           });
         } else {
-          expect(stdout.mock.calls.map(([text]) => String(text)).join('')).toContain('12 → 12 (already current; no-op)');
+          expect(stdout.mock.calls.map(([text]) => String(text)).join('')).toContain('13 → 13 (already current; no-op)');
         }
         expect(readdirSync(dataDir).sort()).toEqual(filesBefore);
         for (const [file, bytes] of bytesBefore) expect(readFileSync(join(dataDir, file)), file).toEqual(bytes);
@@ -224,9 +224,10 @@ describe('migrate CLI', () => {
     try {
       expect(await runCli(['migrate', `--data-dir=${dataDir}`])).toBe(0);
       const output = stdout.mock.calls.map(([text]) => String(text)).join('');
-      expect(output).toContain('10 → 12');
+      expect(output).toContain('10 → 13');
       expect(output).toContain(`Backup ${status}: ${databasePath}.pre-v11.bak`);
       expect(output).toContain(`Backup created: ${databasePath}.pre-v12.bak`);
+      expect(output).toContain(`Backup created: ${databasePath}.pre-v13.bak`);
       expect(output).toContain('Sessions removed: 2');
       expect(output).toContain('Lifecycle receipts removed: 6');
       expect(output).toMatch(/Duration: \d+(?:\.\d+)? ms/);
@@ -249,7 +250,7 @@ describe('migrate CLI', () => {
     }
   });
 
-  it('migrates revision 10 to 12 and emits one JSON envelope with the backup and removal counts', async () => {
+  it('migrates revision 10 to 13 and emits one JSON envelope with the backup and removal counts', async () => {
     const dataDir = mkdtempSync(join(tmpdir(), 'thoth-cli-migrate-pending-'));
     const databasePath = join(dataDir, 'memory.sqlite');
     createMigrationFixture(databasePath);
@@ -262,13 +263,18 @@ describe('migrate CLI', () => {
       expect(JSON.parse(output)).toEqual({
         schema: 'thoth-mem.migrate.v1',
         data: {
-          fromRevision: 10, toRevision: 12, alreadyCurrent: false,
-          backups: [{ path: `${databasePath}.pre-v11.bak`, status: 'created' }, { path: `${databasePath}.pre-v12.bak`, status: 'created' }],
+          fromRevision: 10, toRevision: 13, alreadyCurrent: false,
+          backups: [
+            { path: `${databasePath}.pre-v11.bak`, status: 'created' },
+            { path: `${databasePath}.pre-v12.bak`, status: 'created' },
+            { path: `${databasePath}.pre-v13.bak`, status: 'created' },
+          ],
           removedSessions: 2, removedReceipts: 6, durationMs: expect.any(Number),
         },
       });
       expect(existsSync(`${databasePath}.pre-v11.bak`)).toBe(true);
       expect(existsSync(`${databasePath}.pre-v12.bak`)).toBe(true);
+      expect(existsSync(`${databasePath}.pre-v13.bak`)).toBe(true);
     } finally { rmSync(dataDir, { recursive: true, force: true }); }
   });
 
@@ -302,6 +308,156 @@ describe('migrate CLI', () => {
       }
       expect(stderr.mock.calls.flat().join('')).toMatch(/database does not exist/i);
     } finally { rmSync(root, { recursive: true, force: true }); }
+  });
+});
+
+describe('project merge CLI', () => {
+  it('previews exact selectors without changing the database, then applies with a verified pre-merge backup', async () => {
+    const dataDir = mkdtempSync(join(tmpdir(), 'thoth-cli-merge-'));
+    const databasePath = join(dataDir, 'memory.sqlite');
+    const from = { key: 'git:source', name: 'Source', aliases: ['path:C:/source '] };
+    const into = { key: 'git:target', name: 'Target' };
+    const memory = new MemoryService({ databasePath });
+    const save = (project: typeof into, capturedAt: string) => memory.save({
+      project, session: { harness: 'cli', rootSessionKey: 'root' },
+      evidence: { kind: 'explicit_save', content: project.name, capturedAt },
+      memory: { kind: 'decision', title: project.name, content: project.name, topicKey: 'shared' },
+    });
+    const newer = save(from, '2026-03-02T00:00:00Z');
+    const older = save(into, '2026-03-01T00:00:00Z');
+    memory.close();
+    const stdout = vi.spyOn(process.stdout, 'write').mockImplementation(() => true);
+    const args = ['project', 'merge', `--from=${from.aliases[0]}`, '--into', into.key, '--json', '--data-dir', dataDir];
+    try {
+      const bytes = readFileSync(databasePath);
+      const files = readdirSync(dataDir);
+      expect(await runCli([...args, '--dry-run'])).toBe(0);
+      const counts = { memories: 1, evidence: 1, sessions: 1, summaries: 0, observations: 0 };
+      const collisions = [{ topicKey: 'shared', winnerId: newer.memory!.id, supersededIds: [older.memory!.id] }];
+      expect(JSON.parse(String(stdout.mock.calls.at(-1)?.[0]))).toEqual({
+        schema: 'thoth-mem.project.merge.v1', data: {
+          dryRun: true, from: { id: newer.projectId, key: from.key, name: from.name, counts },
+          into: { id: older.projectId, key: into.key, name: into.name, counts }, collisions, derivedSummaries: 1,
+        },
+      });
+      expect(await runCli([...args.filter((arg) => arg !== '--json'), '--dry-run'])).toBe(0);
+      expect(stdout.mock.calls.map(([chunk]) => chunk)).toContain('Derived summaries: 1\n');
+      expect(readFileSync(databasePath).equals(bytes)).toBe(true);
+      expect(readdirSync(dataDir)).toEqual(files);
+
+      expect(await runCli(args)).toBe(0);
+      const { data } = JSON.parse(String(stdout.mock.calls.at(-1)?.[0]));
+      expect(data).toMatchObject({ dryRun: false, collisions, derivedSummaries: 1, mergedAt: expect.any(String), backup: { path: expect.any(String), status: 'created' } });
+      const backup = new Database(data.backup.path, { readonly: true, fileMustExist: true });
+      try {
+        expect(backup.pragma('integrity_check', { simple: true })).toBe('ok');
+        expect(backup.pragma('foreign_key_check')).toEqual([]);
+        expect(backup.prepare('SELECT count(*) FROM project_merges').pluck().get()).toBe(0);
+        expect(backup.prepare("SELECT count(*) FROM memories WHERE status='current'").pluck().get()).toBe(2);
+      } finally { backup.close(); }
+      const merged = new MemoryService({ databasePath });
+      try {
+        for (const projectKey of [into.key, from.key, from.aliases[0]!]) {
+          expect(merged.recall({ projectKey, query: 'shared', history: true }).items).toEqual([
+            expect.objectContaining({ id: newer.memory!.id, status: 'current' }),
+            expect.objectContaining({ id: older.memory!.id, status: 'superseded' }),
+          ]);
+        }
+        expect(merged.get({ id: newer.memory!.id }).record).toMatchObject({ projectId: newer.projectId, supersedesId: null });
+        expect(merged.get({ id: older.memory!.id }).record).toMatchObject({ projectId: older.projectId, invalidAt: data.mergedAt });
+      } finally { merged.close(); }
+    } finally { rmSync(dataDir, { recursive: true, force: true }); }
+  });
+
+  it('refuses invalid merge selections without changes or backups', async () => {
+    const dataDir = mkdtempSync(join(tmpdir(), 'thoth-cli-merge-refused-'));
+    const databasePath = join(dataDir, 'memory.sqlite');
+    const service = new MemoryService({ databasePath });
+    const seed = (name: string) => {
+      const key = `git:${name}`;
+      const saved = service.save({ project: { key, name, aliases: [`path:/${name}`] }, evidence: { kind: 'explicit_save', content: name } });
+      return { key, id: saved.projectId };
+    };
+    const from = seed('from');
+    const into = seed('into');
+    const other = seed('other');
+    const cycleA = seed('cycle-a');
+    const cycleB = seed('cycle-b');
+    service.mergeProjects({ from: from.key, into: into.key });
+    service.close();
+    const database = new Database(databasePath);
+    try {
+      const insert = database.prepare('INSERT INTO project_merges VALUES(?,?,?)');
+      insert.run(cycleA.id, cycleB.id, '2026-03-01T00:00:00Z');
+      insert.run(cycleB.id, cycleA.id, '2026-03-01T00:00:00Z');
+    } finally { database.close(); }
+    const stderr = vi.spyOn(process.stderr, 'write').mockImplementation(() => true);
+    try {
+      const before = readFileSync(databasePath);
+      const files = readdirSync(dataDir);
+      for (const [source, target, error] of [
+        [into.key, 'path:/into', /itself/i],
+        [other.key, 'git:unknown', /did not match/i],
+        [from.key, other.key, /already-merged/i],
+        [other.key, 'path:/from', /already-merged/i],
+        [cycleA.key, other.key, /cycle/i],
+      ] as const) {
+        expect(await runCli(['project', 'merge', '--from', source, '--into', target, '--data-dir', dataDir])).toBe(1);
+        expect(String(stderr.mock.calls.at(-1)?.[0])).toMatch(error);
+      }
+      for (const args of [['--from', 'path:/bad\nselector'], ['--from', 'git:other', '--dry-run', '--dry-run'], ['--from', 'git:other', '--json=1']]) {
+        expect(await runCli(['project', 'merge', ...args, '--into', into.key, '--data-dir', dataDir])).toBe(2);
+      }
+      expect(readFileSync(databasePath).equals(before)).toBe(true);
+      expect(readdirSync(dataDir)).toEqual(files);
+    } finally { rmSync(dataDir, { recursive: true, force: true }); }
+  });
+
+  it('lists persisted candidates from an active WAL without changing source files', async () => {
+    const dataDir = mkdtempSync(join(tmpdir(), 'thoth-cli-candidates-'));
+    const databasePath = join(dataDir, 'memory.sqlite');
+    const service = new MemoryService({ databasePath });
+    const stdout = vi.spyOn(process.stdout, 'write').mockImplementation(() => true);
+    try {
+      const remote = 'example.test/owner/repository';
+      for (const name of ['first', 'second']) {
+        const project = { key: `git:${name}`, name, fingerprints: { remote, rootCommits: ['root'] } };
+        service.save({ project, evidence: { kind: 'explicit_save', content: name } });
+        service.lifecycle({ operation: 'enroll', harness: 'pi', project, rootSessionKey: 'root', eventKey: name }, true);
+      }
+      const files = readdirSync(dataDir);
+      const before = files.map((file) => readFileSync(join(dataDir, file)));
+      expect(await runCli(['project', 'candidates', '--json', `--data-dir=${dataDir}`])).toBe(0);
+      expect(JSON.parse(String(stdout.mock.calls.at(-1)?.[0]))).toEqual({
+        schema: 'thoth-mem.project.candidates.v1', data: [{ remote, projectCount: 2, reason: 'data_holding', projects: [
+          { key: 'git:first', name: 'first', id: expect.any(String), hasData: true },
+          { key: 'git:second', name: 'second', id: expect.any(String), hasData: true },
+        ] }],
+      });
+      expect(readdirSync(dataDir)).toEqual(files);
+      expect(files.map((file) => readFileSync(join(dataDir, file)))).toEqual(before);
+    } finally { service.close(); rmSync(dataDir, { recursive: true, force: true }); }
+  });
+
+  it('refuses to apply when the pre-merge backup fails verification', async () => {
+    const dataDir = mkdtempSync(join(tmpdir(), 'thoth-cli-merge-backup-'));
+    const databasePath = join(dataDir, 'memory.sqlite');
+    const service = new MemoryService({ databasePath });
+    for (const key of ['git:source', 'git:target']) service.save({ project: { key, name: key }, evidence: { kind: 'explicit_save', content: key } });
+    service.close();
+    const database = new Database(databasePath);
+    try {
+      database.pragma('foreign_keys=OFF');
+      database.prepare("INSERT INTO project_key_bindings VALUES('git:invalid','missing-owner','fingerprint','2026-03-01T00:00:00Z')").run();
+    } finally { database.close(); }
+    const stderr = vi.spyOn(process.stderr, 'write').mockImplementation(() => true);
+    try {
+      const before = readFileSync(databasePath);
+      expect(await runCli(['project', 'merge', '--from', 'git:source', '--into', 'git:target', '--data-dir', dataDir])).toBe(1);
+      expect(String(stderr.mock.calls.at(-1)?.[0])).toMatch(/backup failed foreign-key verification/i);
+      expect(readFileSync(databasePath).equals(before)).toBe(true);
+      expect(readdirSync(dataDir)).toEqual(['memory.sqlite']);
+    } finally { rmSync(dataDir, { recursive: true, force: true }); }
   });
 });
 

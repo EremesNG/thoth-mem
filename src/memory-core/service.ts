@@ -49,8 +49,8 @@ import { sanitizePrivateContent } from './privacy.js';
 import { canonicalizeSessionSummary, insertSessionSummaryProjection, sessionSummaryFromId } from './session-summaries.js';
 import { buildDerivedSessionSummary, deriveSessionSummary, parseHostCompactionClaims } from './session-summary-derivation.js';
 import { DEFAULT_LEXICAL_QUERY_STRATEGY, STABLE_LEXICAL_QUERY_STRATEGY, buildFtsQueryPlan, surgicalSnippet, surgicalSnippetWithMetrics, type LexicalQueryStrategyId } from './sqlite/fts.js';
-import { appendSessionEvent, ensureProject, ensureSession, eventForEvidence, evidenceFromRow, hashContent, hydrateMemoryRows, memoryFromRow, now, previousSessionByActivity, projectIdentityFromId, resolveProjectIdentityKey, resolveSession, sessionActivityWatermark, stableUuid } from './sqlite/ledger.js';
-import { migrateCurrentSchema, MigrationError, SQLITE_SCHEMA_REVISION, type MigrationReport } from './sqlite/migrations.js';
+import { appendSessionEvent, ensureProject, ensureSession, eventForEvidence, evidenceFromRow, hashContent, hydrateMemoryRows, listProjectMergeCandidates, memoryFromRow, now, previousSessionByActivity, projectIdentityFromId, projectReadScope, projectSessionFilter, resolveProjectIdentityKey, resolveProjectMergeSelector, resolveSession, sessionActivityWatermark, stableUuid, type ProjectMergeCandidate, type StoredProjectIdentity } from './sqlite/ledger.js';
+import { ensureBackup, migrateCurrentSchema, MigrationError, SQLITE_SCHEMA_REVISION, type MigrationBackup, type MigrationReport } from './sqlite/migrations.js';
 import { fuseLexicalRanks } from './retrieval/rank-fusion.js';
 import { ProjectionRegistry } from './retrieval/projections.js';
 import { createStableLexicalRanker } from './retrieval/stable-lexical-rank.js';
@@ -90,13 +90,18 @@ export interface RecallDiagnostic {
     budget: BudgetMeasurement;
   };
 }
-interface ServiceOptions { databasePath: string; readonly?: boolean; requireExisting?: boolean; recallObserver?: (observation: RecallDiagnostic) => void }
+interface ServiceOptions { databasePath: string; readonly?: boolean; requireExisting?: boolean; requireCurrent?: boolean; recallObserver?: (observation: RecallDiagnostic) => void }
 interface RecallInput { projectKey: string; query: string; mode?: 'compact' | 'context'; history?: boolean; budgetChars?: number; limit?: number; correlationId?: string; lexicalStrategy?: LexicalQueryStrategyId }
 interface ContextInput { projectKey: string; rootSessionKey?: string; harness?: LifecycleInput['harness']; budgetChars?: number; correlationId?: string }
 type ContextSelection = 'explicit' | 'recovery';
 export interface RetrievalTelemetry { stage: 'compact' | 'context' | 'full_fetch'; finalized: boolean; escalated: boolean; avoided: boolean; full_fetches: 0 | 1; avoided_full_fetches: 0 | 1 }
 export interface ProjectRenameInput { selector: string; name: string }
+export interface ProjectMergeInput { from: string; into: string; dryRun?: boolean }
+type ProjectMergeSide = StoredProjectIdentity & { counts: Record<'memories' | 'evidence' | 'sessions' | 'summaries' | 'observations', number> };
+interface ProjectMergePlan { from: ProjectMergeSide; into: ProjectMergeSide; collisions: Array<{ topicKey: string; winnerId: string; supersededIds: string[] }> }
+type ProjectMergeResult = ProjectMergePlan & { derivedSummaries: number } & ({ dryRun: true } | { dryRun: false; mergedAt: string; backup: MigrationBackup });
 export interface ProjectListing { id: string; key: string; name: string; aliases: string[]; aliasCount: number; aliasesTruncated: boolean; shadowed: boolean }
+export type { ProjectMergeCandidate };
 
 const MAX_CORRELATION_STATES = 1_024;
 export const PROJECT_ALIAS_INSPECTION_LIMIT = 256;
@@ -240,12 +245,116 @@ function validateSaveTaxonomy(input: SaveMemoryInput): void {
   }
 }
 
-export function validateProjectRenameInput(input: ProjectRenameInput): ProjectRenameInput {
-  const selector = input.selector;
-  const name = input.name.normalize('NFC');
+export function validateProjectSelector(selector: string): string {
   if (!selector.trim() || Array.from(selector).length > 4096 || PROHIBITED_PROJECT_IDENTITY_CHARACTERS.test(selector)) throw new Error('Exact project selector is required');
+  return selector;
+}
+
+export function validateProjectRenameInput(input: ProjectRenameInput): ProjectRenameInput {
+  const selector = validateProjectSelector(input.selector);
+  const name = input.name.normalize('NFC');
   if (!name || name !== name.trim() || Array.from(name).length > 128 || /[;=\p{Cc}\p{Zl}\p{Zp}]/u.test(name)) throw new Error('Project display name is invalid');
   return { selector, name };
+}
+
+function uniqueReceipt<T>(matches: T[], operation: string): T | undefined {
+  if (matches.length > 1) throw new Error(`${operation} event key is ambiguous across the merged project group`);
+  return matches[0];
+}
+
+function requireReceiptSession(database: Database.Database, ownerId: string, actualSessionId: string | null, input: SessionIdentityInput | undefined, label: string): void {
+  const requested = input ? resolveSession(database, ownerId, input) : null;
+  // A derived ID alone cannot prove that the exact harness/root pair exists.
+  if ((requested && !requested.exists) || actualSessionId !== (requested?.id ?? null)) {
+    throw new Error(`${label} event key was reused with a different session identity`);
+  }
+}
+
+interface ObservationReceipt {
+  project_id: string;
+  payload_hash: string;
+  operation_evidence_id: string;
+  observation_id: string;
+  review_id: string | null;
+  memory_id: string | null;
+}
+
+function findObservationReceipt(database: Database.Database, projectId: string, operation: 'candidate' | 'review' | 'promotion', eventKey: string): ObservationReceipt | undefined {
+  const scope = projectReadScope(database, projectId);
+  return uniqueReceipt(database.prepare<[string, string, string], ObservationReceipt>(`
+    SELECT project_id,payload_hash,operation_evidence_id,observation_id,review_id,memory_id
+    FROM observation_receipts WHERE ${scope.where('project_id')} AND operation=? AND event_key=? LIMIT 2
+  `).all(scope.parameter, operation, eventKey), `Observation ${operation}`);
+}
+
+function supersedeCurrentTopic(
+  database: Database.Database, projectId: string, topicKey: string | null, at: string, requestedId: string | null = null,
+): string | null {
+  if (topicKey === null && !requestedId) return null;
+  const scope = projectReadScope(database, projectId);
+  const winner = topicKey === null ? undefined : database.prepare<[string, string], { id: string }>(`
+    SELECT id FROM memories WHERE ${scope.where('project_id')} AND topic_key=? AND status='current'
+  `).get(scope.parameter, topicKey);
+  if (winner && requestedId && winner.id !== requestedId) throw new Error('Supersedes ID must name the current project-group topic winner');
+  const id = winner?.id ?? requestedId;
+  if (!id) return null;
+  const changed = database.prepare(`
+    UPDATE memories SET status='superseded',invalid_at=? WHERE id=? AND ${scope.where('project_id')} AND status='current'
+  `).run(at, id, scope.parameter);
+  if (changed.changes !== 1) throw new Error('Superseded memory is not current in this project group');
+  return id;
+}
+
+function requireCurrentSchema(database: Database.Database): void {
+  const hasVersions = database.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='schema_migrations'").get();
+  if (!hasVersions || database.prepare('SELECT max(version) FROM schema_migrations').pluck().get() !== SQLITE_SCHEMA_REVISION) {
+    throw new Error('Current memory SQLite schema required; run thoth-mem migrate first');
+  }
+}
+
+function verifyMergeBackup(path: string): void {
+  const backup = new Database(path, { readonly: true, fileMustExist: true });
+  try {
+    requireCurrentSchema(backup);
+    const integrity = backup.pragma('integrity_check') as Array<{ integrity_check: string }>;
+    if (integrity.length !== 1 || integrity[0]?.integrity_check !== 'ok') throw new Error('SQLite project merge backup failed integrity verification');
+    if ((backup.pragma('foreign_key_check') as unknown[]).length) throw new Error('SQLite project merge backup failed foreign-key verification');
+  } finally { backup.close(); }
+}
+
+function planProjectMerge(database: Database.Database, fromSelector: string, intoSelector: string): ProjectMergePlan {
+  const from = resolveProjectMergeSelector(database, fromSelector);
+  const into = resolveProjectMergeSelector(database, intoSelector);
+  if (from.id === into.id) throw new Error('Cannot merge a project into itself');
+  const fromScope = projectReadScope(database, from.id);
+  const intoScope = projectReadScope(database, into.id);
+  function count(project: StoredProjectIdentity, scope: ReturnType<typeof projectReadScope>): ProjectMergeSide {
+    const counts = database.prepare<[string, string, string, string, string], ProjectMergeSide['counts']>(`
+      SELECT (SELECT count(*) FROM memories WHERE ${scope.where('project_id')}) AS memories,
+        (SELECT count(*) FROM evidence WHERE ${scope.where('project_id')}) AS evidence,
+        (SELECT count(*) FROM sessions WHERE ${scope.where('project_id')}) AS sessions,
+        (SELECT count(*) FROM session_summaries WHERE ${scope.where('project_id')}) AS summaries,
+        (SELECT count(*) FROM observations WHERE ${scope.where('project_id')}) AS observations
+    `).get(scope.parameter, scope.parameter, scope.parameter, scope.parameter, scope.parameter)!;
+    return { ...project, counts };
+  }
+  const rows = database.prepare<[string, string], { id: string; topicKey: string }>(`
+    WITH current_topics AS (
+      SELECT id,topic_key,valid_from FROM memories WHERE ${fromScope.where('project_id')} AND status='current' AND topic_key IS NOT NULL
+      UNION ALL
+      SELECT id,topic_key,valid_from FROM memories WHERE ${intoScope.where('project_id')} AND status='current' AND topic_key IS NOT NULL
+    )
+    SELECT id,topic_key AS topicKey FROM current_topics
+    WHERE topic_key IN (SELECT topic_key FROM current_topics GROUP BY topic_key HAVING count(*)>1)
+    ORDER BY topic_key, julianday(valid_from) DESC, id
+  `).all(fromScope.parameter, intoScope.parameter);
+  const collisions: ProjectMergePlan['collisions'] = [];
+  for (const { topicKey, id } of rows) {
+    const prior = collisions.at(-1);
+    if (prior?.topicKey === topicKey) prior.supersededIds.push(id);
+    else collisions.push({ topicKey, winnerId: id, supersededIds: [] });
+  }
+  return { from: count(from, fromScope), into: count(into, intoScope), collisions };
 }
 
 export function projectSelectorExists(databasePath: string, selector: string): boolean {
@@ -315,9 +424,10 @@ export class MemoryService {
 
   constructor(options: ServiceOptions) {
     this.recallObserver = options.recallObserver;
-    this.database = new Database(options.databasePath, { readonly: options.readonly ?? false, fileMustExist: options.readonly || options.requireExisting || false });
+    this.database = new Database(options.databasePath, { readonly: options.readonly ?? false, fileMustExist: options.readonly || options.requireExisting || options.requireCurrent || false });
     try {
-      if (!options.readonly) {
+      if (options.requireCurrent) requireCurrentSchema(this.database);
+      else if (!options.readonly) {
         this.database.pragma('journal_mode = WAL');
         this.migrationReport = migrateCurrentSchema(this.database);
       }
@@ -357,6 +467,73 @@ export class MemoryService {
       const shadowing = this.database.prepare('SELECT project_id FROM project_aliases WHERE alias_key=? AND project_id<>?').get(row.identity_key, row.id) as { project_id: string } | undefined;
       return { id: row.id, key: row.identity_key, name: row.display_name, aliases, aliasCount, aliasesTruncated: aliasCount > aliases.length, shadowed: Boolean(shadowing) };
     });
+  }
+
+  /** Read-only, ordered by remote and then project key; at most 100 of each. */
+  projectMergeCandidates(): ProjectMergeCandidate[] {
+    return listProjectMergeCandidates(this.database);
+  }
+
+  mergeProjects(input: ProjectMergeInput): ProjectMergeResult {
+    const from = validateProjectSelector(input.from);
+    const into = validateProjectSelector(input.into);
+    if (input.dryRun) return this.database.transaction(() => {
+      const plan = planProjectMerge(this.database, from, into);
+      return { ...plan, dryRun: true as const, derivedSummaries: this.summarizeMergeSource(plan.from, 'preview') };
+    })();
+    if (this.database.readonly || this.database.inTransaction || this.database.name === ':memory:') {
+      throw new Error('Project merge apply requires a writable file-backed database and its own transaction');
+    }
+    return this.database.transaction((): ProjectMergeResult => {
+      const plan = planProjectMerge(this.database, from, into);
+      // VACUUM cannot run on the connection holding the write reservation. A second
+      // connection sees the same committed state while other writers are blocked.
+      const source = new Database(this.database.name, { readonly: true, fileMustExist: true });
+      let backup: MigrationBackup | null;
+      try { backup = ensureBackup(source, `${this.database.name}.pre-merge-${randomUUID()}.bak`, verifyMergeBackup); }
+      finally { source.close(); }
+      if (!backup) throw new Error('Project merge requires a verified backup');
+
+      // A historical owner cannot accept normal summary writes after the link.
+      const derivedSummaries = this.summarizeMergeSource(plan.from, 'apply');
+      const mergedAt = now();
+      const sourceId = plan.from.id;
+      const targetId = plan.into.id;
+      this.database.prepare('INSERT INTO project_merges VALUES(?,?,?)').run(sourceId, targetId, mergedAt);
+      this.database.prepare("UPDATE project_key_bindings SET project_id=?,binding_kind='merge' WHERE project_id=?").run(targetId, sourceId);
+      // Path keys and path aliases retain their original owner and follow project_merges.
+      if (plan.from.key.startsWith('git:') && plan.from.key.length > 4) {
+        this.database.prepare("INSERT INTO project_key_bindings VALUES(?,?,'merge',?)").run(plan.from.key, targetId, mergedAt);
+      }
+      // The merge edge and the losers' invalidation time record the transition;
+      // neither the winner's existing lineage nor anyone's ownership is rewritten.
+      const supersede = this.database.prepare("UPDATE memories SET status='superseded',invalid_at=? WHERE id=? AND status='current'");
+      for (const collision of plan.collisions) {
+        for (const loser of collision.supersededIds) supersede.run(mergedAt, loser);
+      }
+      return { ...plan, dryRun: false, derivedSummaries, mergedAt, backup };
+    }).immediate();
+  }
+
+  private summarizeMergeSource(project: StoredProjectIdentity, mode: 'preview' | 'apply'): number {
+    // Existing historical members were materialized on their own merge. Only
+    // the still-canonical source can gain new evidence and needs to be checked.
+    const pending = this.database.prepare<[string], SessionIdentityInput & { id: string; watermark: number }>(`
+      SELECT s.id,s.root_session_key AS rootSessionKey,s.harness,max(se.sequence) AS watermark
+      FROM sessions s JOIN session_events se ON se.session_id=s.id
+      JOIN evidence e ON e.id=se.evidence_id
+      LEFT JOIN session_summaries ss ON ss.session_id=s.id AND ss.status='current'
+      WHERE s.project_id=? AND e.kind<>'session_summary' AND se.sequence>coalesce(ss.source_sequence_to,0)
+      GROUP BY s.id ORDER BY s.id
+    `).all(project.id);
+    let derived = 0;
+    for (const session of pending) {
+      const summary = deriveSessionSummary(this.database, session.id, session.watermark);
+      if (!summary) continue;
+      if (mode === 'apply') this.persistDerivedSessionSummary(project, session, summary);
+      derived += 1;
+    }
+    return derived;
   }
 
   adoption(selector: string, asOf = new Date()) {
@@ -424,13 +601,6 @@ export class MemoryService {
     }
     return this.database.transaction((): SaveMemoryResult => {
       const projectId = ensureProject(this.database, input.project);
-      if (structuredSupport) {
-        const observationId = 'observation_validation' in structuredSupport
-          ? structuredSupport.observation_validation.observation_id
-          : structuredSupport.observation_review_attestation.observation_id;
-        const observation = observationFromId(this.database, observationId);
-        if (!observation || observation.projectId !== projectId) throw new Error('Structured support requires an existing same-project observation');
-      }
       const evidenceContent = sanitizePrivateContent(input.evidence.content);
       const filteredMemory = input.memory ? {
         ...input.memory,
@@ -441,17 +611,27 @@ export class MemoryService {
         evidence: { ...input.evidence, content: evidenceContent, ...(Object.keys(persistedMetadata).length ? { metadata: persistedMetadata } : {}) },
         memory: filteredMemory,
       }));
-      const sessionId = input.session ? ensureSession(this.database, projectId, input.session) : null;
       if (input.eventKey) {
-        const receipt = this.database.prepare('SELECT payload_hash,evidence_id,memory_id FROM save_receipts WHERE project_id=? AND event_key=?').get(projectId, input.eventKey) as { payload_hash: string; evidence_id: string; memory_id: string | null } | undefined;
+        const scope = projectReadScope(this.database, projectId);
+        const receipt = uniqueReceipt(this.database.prepare<[string, string], { project_id: string; payload_hash: string; evidence_id: string; memory_id: string | null }>(`
+          SELECT project_id,payload_hash,evidence_id,memory_id FROM save_receipts WHERE ${scope.where('project_id')} AND event_key=? LIMIT 2
+        `).all(scope.parameter, input.eventKey), 'Save');
         if (receipt) {
           const evidence = evidenceFromRow(this.database.prepare('SELECT * FROM evidence WHERE id=?').get(receipt.evidence_id) as Record<string, unknown>);
-          if (evidence.sessionId !== sessionId) throw new Error('Save event key was reused with a different session identity');
+          requireReceiptSession(this.database, receipt.project_id, evidence.sessionId, input.session, 'Save');
           if (receipt.payload_hash !== payloadHash) throw new Error('Save event key was reused with a different payload');
           const memory = receipt.memory_id ? memoryFromRow(this.database, this.database.prepare('SELECT * FROM memories WHERE id=?').get(receipt.memory_id) as Record<string, unknown>) : null;
-          return { evidence, memory, event: eventForEvidence(this.database, evidence.id), projectId, sessionId: evidence.sessionId, duplicate: true };
+          return { evidence, memory, event: eventForEvidence(this.database, evidence.id), projectId: receipt.project_id, sessionId: evidence.sessionId, duplicate: true };
         }
       }
+      if (structuredSupport) {
+        const observationId = 'observation_validation' in structuredSupport
+          ? structuredSupport.observation_validation.observation_id
+          : structuredSupport.observation_review_attestation.observation_id;
+        const observation = observationFromId(this.database, observationId);
+        if (!observation || observation.projectId !== projectId) throw new Error('Structured support requires an existing same-project observation');
+      }
+      const sessionId = input.session ? ensureSession(this.database, projectId, input.session) : null;
       const at = input.evidence.capturedAt ?? now();
       if (!evidenceContent.trim()) throw new Error('Evidence content is required after privacy filtering');
       const evidenceId = input.eventKey ? stableUuid(`evidence:${projectId}:${input.eventKey}`) : randomUUID();
@@ -463,21 +643,14 @@ export class MemoryService {
       if (!filteredMemory.title.trim() || !filteredMemory.content.trim()) throw new Error('Promoted memory title and content are required');
       // A stable workstream topic lets a later handoff or closure memory supersede this one.
       if (filteredMemory.kind === 'handoff' && !filteredMemory.topicKey?.trim()) throw new Error('A handoff memory requires topic_key so it can be closed or replaced');
-      let supersedesId = filteredMemory.supersedesId ?? null;
-      if (!supersedesId && filteredMemory.topicKey) {
-        supersedesId = (this.database.prepare("SELECT id FROM memories WHERE project_id=? AND topic_key=? AND status='current'").get(projectId, filteredMemory.topicKey) as { id: string } | undefined)?.id ?? null;
-      }
-      if (supersedesId) {
-        const changed = this.database.prepare("UPDATE memories SET status='superseded',invalid_at=? WHERE id=? AND project_id=? AND status='current'").run(at, supersedesId, projectId);
-        if (changed.changes !== 1) throw new Error('Superseded memory is not current in this project');
-      }
+      const supersedesId = supersedeCurrentTopic(this.database, projectId, filteredMemory.topicKey ?? null, at, filteredMemory.supersedesId);
       const memoryId = input.eventKey ? stableUuid(`memory:${projectId}:${input.eventKey}`) : randomUUID();
       this.database.prepare('INSERT INTO memories VALUES(?,?,?,?,?,?,?,?,?,?,?,?)').run(memoryId, projectId, filteredMemory.topicKey ?? null, filteredMemory.kind, filteredMemory.title, filteredMemory.content, filteredMemory.outcome ?? 'unknown', 'current', at, null, supersedesId, at);
       this.database.prepare("INSERT INTO memory_evidence VALUES(?,?,'supports')").run(memoryId, evidenceId);
       if (input.eventKey) this.database.prepare('INSERT INTO save_receipts VALUES(?,?,?,?,?)').run(projectId, input.eventKey, payloadHash, evidenceId, memoryId);
       const memory = memoryFromRow(this.database, this.database.prepare('SELECT * FROM memories WHERE id=?').get(memoryId) as Record<string, unknown>);
       return { evidence, memory, event, projectId, sessionId, duplicate: false };
-    })();
+    }).immediate();
   }
 
   submitObservation(input: SubmitObservationInput): SubmitObservationResult {
@@ -487,17 +660,18 @@ export class MemoryService {
     if (input.session?.harness === 'import') throw new Error('Import sessions cannot submit observations');
     return this.database.transaction((): SubmitObservationResult => {
       const projectId = ensureProject(this.database, input.project);
-      const sessionId = input.session ? ensureSession(this.database, projectId, input.session) : null;
       const payloadHash = hashContent(canonical.canonicalJson);
-      const receipt = this.database.prepare("SELECT payload_hash,operation_evidence_id,observation_id FROM observation_receipts WHERE project_id=? AND operation='candidate' AND event_key=?").get(projectId, input.eventKey) as { payload_hash: string; operation_evidence_id: string; observation_id: string } | undefined;
+      const receipt = findObservationReceipt(this.database, projectId, 'candidate', input.eventKey);
       if (receipt) {
         const observation = observationFromId(this.database, receipt.observation_id);
         if (!observation) throw new Error('Observation receipt points to missing state');
-        if (observation.sessionId !== sessionId) throw new Error('Observation event key was reused with a different session identity');
+        const sessionId = observation.sessionId;
+        requireReceiptSession(this.database, receipt.project_id, sessionId, input.session, 'Observation');
         if (receipt.payload_hash !== payloadHash) throw new Error('Observation event key was reused with a different payload');
         const evidence = evidenceFromRow(this.database.prepare('SELECT * FROM evidence WHERE id=?').get(receipt.operation_evidence_id) as Record<string, unknown>);
-        return { operation: 'candidate', observation, evidence, event: eventForEvidence(this.database, evidence.id), projectId, sessionId, duplicate: true };
+        return { operation: 'candidate', observation, evidence, event: eventForEvidence(this.database, evidence.id), projectId: receipt.project_id, sessionId, duplicate: true };
       }
+      const sessionId = input.session ? ensureSession(this.database, projectId, input.session) : null;
       const at = now();
       const evidenceId = stableUuid(`observation-evidence:${projectId}:${input.eventKey}`);
       this.database.prepare('INSERT INTO evidence VALUES(?,?,?,?,?,?,?,?,?)').run(
@@ -515,7 +689,7 @@ export class MemoryService {
       );
       const evidence = evidenceFromRow(this.database.prepare('SELECT * FROM evidence WHERE id=?').get(evidenceId) as Record<string, unknown>);
       return { operation: 'candidate', observation, evidence, event, projectId, sessionId, duplicate: false };
-    })();
+    }).immediate();
   }
 
   listObservations(input: ListObservationsInput): ListObservationsResult {
@@ -535,8 +709,9 @@ export class MemoryService {
       return { items: [], nextCursor: null, hasMore: false, requestedChars, returnedChars: 0 };
     }
     if (cursor && (cursor.projectId !== project.id || cursor.since !== since || cursor.until !== until)) throw new Error(TIMELINE_CURSOR_SCOPE_ERROR);
-    const clauses = ['project_id=?'];
-    const parameters: unknown[] = [project.id];
+    const scope = projectReadScope(this.database, project.id);
+    const clauses = [scope.where('project_id')];
+    const parameters: unknown[] = [scope.parameter];
     if (since) { clauses.push('julianday(valid_from)>=julianday(?)'); parameters.push(since); }
     if (until) { clauses.push('julianday(valid_from)<=julianday(?)'); parameters.push(until); }
     if (cursor) {
@@ -575,18 +750,20 @@ export class MemoryService {
     if (input.session.harness === 'import') throw new Error('Import sessions cannot review observations');
     return this.database.transaction((): ReviewObservationResult => {
       const projectId = ensureProject(this.database, input.project);
-      const sessionId = ensureSession(this.database, projectId, input.session);
       const payloadHash = hashContent(canonical.canonicalJson);
-      const receipt = this.database.prepare("SELECT payload_hash,operation_evidence_id,observation_id,review_id FROM observation_receipts WHERE project_id=? AND operation='review' AND event_key=?").get(projectId, input.eventKey) as { payload_hash: string; operation_evidence_id: string; observation_id: string; review_id: string } | undefined;
+      const receipt = findObservationReceipt(this.database, projectId, 'review', input.eventKey);
       if (receipt) {
         if (receipt.payload_hash !== payloadHash) throw new Error('Observation review event key was reused with a different payload');
         const observation = observationFromId(this.database, receipt.observation_id);
-        if (!observation?.review || observation.review.id !== receipt.review_id || observation.review.reviewerSessionId !== sessionId) throw new Error('Observation review receipt identity is inconsistent');
+        if (!observation?.review || observation.review.id !== receipt.review_id) throw new Error('Observation review receipt identity is inconsistent');
+        const sessionId = observation.review.reviewerSessionId;
+        requireReceiptSession(this.database, receipt.project_id, sessionId, input.session, 'Observation review');
         const evidence = evidenceFromRow(this.database.prepare('SELECT * FROM evidence WHERE id=?').get(receipt.operation_evidence_id) as Record<string, unknown>);
         const event = eventForEvidence(this.database, evidence.id);
         if (!event) throw new Error('Observation review receipt is missing its ordered event');
-        return { operation: 'review', observation, evidence, event, projectId, sessionId, duplicate: true };
+        return { operation: 'review', observation, evidence, event, projectId: receipt.project_id, sessionId, duplicate: true };
       }
+      const sessionId = ensureSession(this.database, projectId, input.session);
       const at = now();
       const evidenceId = stableUuid(`observation-review-evidence:${projectId}:${input.eventKey}`);
       this.database.prepare('INSERT INTO evidence VALUES(?,?,?,?,?,?,?,?,?)').run(
@@ -602,7 +779,7 @@ export class MemoryService {
       );
       const evidence = evidenceFromRow(this.database.prepare('SELECT * FROM evidence WHERE id=?').get(evidenceId) as Record<string, unknown>);
       return { operation: 'review', observation, evidence, event, projectId, sessionId, duplicate: false };
-    })();
+    }).immediate();
   }
 
   promoteObservation(input: PromoteObservationInput): PromoteObservationResult {
@@ -610,11 +787,8 @@ export class MemoryService {
     if (input.session.harness === 'import') throw new Error('Import sessions cannot promote observations');
     return this.database.transaction((): PromoteObservationResult => {
       const projectId = ensureProject(this.database, input.project);
-      const sessionId = ensureSession(this.database, projectId, input.session);
-      const session = this.database.prepare('SELECT id FROM sessions WHERE id=?').get(sessionId) as { id: string } | undefined;
-      if (!session) throw new Error('Observation promotion requires verified root identity');
       const payloadHash = hashContent(JSON.stringify({ observationId: input.observationId }));
-      const receipt = this.database.prepare("SELECT payload_hash,operation_evidence_id,observation_id,memory_id FROM observation_receipts WHERE project_id=? AND operation='promotion' AND event_key=?").get(projectId, input.eventKey) as { payload_hash: string; operation_evidence_id: string; observation_id: string; memory_id: string } | undefined;
+      const receipt = findObservationReceipt(this.database, projectId, 'promotion', input.eventKey);
       if (receipt) {
         if (receipt.payload_hash !== payloadHash) throw new Error('Observation promotion event key was reused with a different payload');
         const observation = observationFromId(this.database, receipt.observation_id);
@@ -624,9 +798,11 @@ export class MemoryService {
         const evidence = evidenceFromRow(this.database.prepare('SELECT * FROM evidence WHERE id=?').get(receipt.operation_evidence_id) as Record<string, unknown>);
         const event = eventForEvidence(this.database, evidence.id);
         if (!event) throw new Error('Observation promotion receipt is missing its ordered event');
-        if (event.sessionId !== sessionId) throw new Error('Observation promotion event key was reused with a different session identity');
-        return { operation: 'promotion', observation, review: observation.review, memory: memoryFromRow(this.database, memoryRow), evidence, event, projectId, sessionId, duplicate: true };
+        const sessionId = event.sessionId;
+        requireReceiptSession(this.database, receipt.project_id, sessionId, input.session, 'Observation promotion');
+        return { operation: 'promotion', observation, review: observation.review, memory: memoryFromRow(this.database, memoryRow), evidence, event, projectId: receipt.project_id, sessionId, duplicate: true };
       }
+      const sessionId = ensureSession(this.database, projectId, input.session);
       const observation = observationFromId(this.database, input.observationId);
       if (!observation || observation.projectId !== projectId) throw new Error('Observation promotion requires an existing same-project candidate');
       if (!observation.review || observation.review.verdict !== 'accepted') throw new Error('Only a terminally accepted observation can be promoted');
@@ -640,14 +816,7 @@ export class MemoryService {
       );
       const event = appendSessionEvent(this.database, sessionId, evidenceId, { actor: 'agent', authority: 'root_user', retentionClass: 'project', privacyClass: 'standard' });
       const proposed = observation.proposedMemory;
-      let supersedesId: string | null = null;
-      if (!supersedesId && proposed.topicKey) {
-        supersedesId = (this.database.prepare("SELECT id FROM memories WHERE project_id=? AND topic_key=? AND status='current'").get(projectId, proposed.topicKey) as { id: string } | undefined)?.id ?? null;
-      }
-      if (supersedesId) {
-        const changed = this.database.prepare("UPDATE memories SET status='superseded',invalid_at=? WHERE id=? AND project_id=? AND status='current'").run(at, supersedesId, projectId);
-        if (changed.changes !== 1) throw new Error('Superseded memory is not current in this project');
-      }
+      const supersedesId = supersedeCurrentTopic(this.database, projectId, proposed.topicKey ?? null, at);
       const memoryId = stableUuid(`observation-memory:${observation.id}`);
       this.database.prepare('INSERT INTO memories VALUES(?,?,?,?,?,?,?,?,?,?,?,?)').run(
         memoryId, projectId, proposed.topicKey ?? null, proposed.kind, proposed.title, proposed.content, proposed.outcome ?? 'unknown', 'current', at, null, supersedesId, at,
@@ -666,7 +835,7 @@ export class MemoryService {
       const evidence = evidenceFromRow(this.database.prepare('SELECT * FROM evidence WHERE id=?').get(evidenceId) as Record<string, unknown>);
       const memory = memoryFromRow(this.database, this.database.prepare('SELECT * FROM memories WHERE id=?').get(memoryId) as Record<string, unknown>);
       return { operation: 'promotion', observation: promoted, review: promoted.review!, memory, evidence, event, projectId, sessionId, duplicate: false };
-    })();
+    }).immediate();
   }
 
   retract(input: { id: string; evidence: SaveMemoryInput['evidence'] }): MemoryRecord {
@@ -701,7 +870,9 @@ export class MemoryService {
       this.recallObserver?.({ strategyId, configHash: plan?.configHash ?? null, planHash: plan?.planHash ?? null, totalElapsedMs: performance.now() - totalStart, stages, work: { rankedFtsRows: 0, fusedLexicalRows: 0, hydratedMemoryRows: 0, hydratedEvidenceLinks: 0, memoryHydrationStatements: 0, evidenceHydrationStatements: 0, snippetTokenChecks: 0, returnedRows: 0, sourceChars: 0, evidenceChars: 0, returnedChars: 0 }, result: { requestedLimit: limit, maxLexicalResults: plan?.maxLexicalResults ?? null, returnedCount: 0, budget: result.budget } });
       return result;
     }
-    const exact = this.database.prepare(`SELECT m.id,m.created_at,1000 AS raw_score,'structured' AS lane FROM memories m WHERE m.project_id=? AND (m.id=? OR m.topic_key=?) ${input.history ? '' : "AND m.status='current'"} ORDER BY m.created_at DESC,m.id ASC LIMIT ?`).all(project.id, input.query, input.query, limit) as Array<Record<string, unknown>>;
+    const scope = projectReadScope(this.database, project.id);
+    const projectFilter = scope.where('m.project_id');
+    const exact = this.database.prepare(`SELECT m.id,m.created_at,1000 AS raw_score,'structured' AS lane FROM memories m WHERE ${projectFilter} AND (m.id=? OR m.topic_key=?) ${input.history ? '' : "AND m.status='current'"} ORDER BY m.created_at DESC,m.id ASC LIMIT ?`).all(scope.parameter, input.query, input.query, limit) as Array<Record<string, unknown>>;
     stages.push({ kind: 'exact', executed: true, elapsedMs: performance.now() - exactStart, rows: exact.length });
     const unique = new Map<string, Record<string, unknown>>();
     for (const row of exact) {
@@ -739,11 +910,11 @@ export class MemoryService {
             FROM memory_fts
             JOIN memories m ON m.id=memory_fts.memory_id
             LEFT JOIN imported_cohorts ic ON ic.memory_id=m.id
-            WHERE memory_fts MATCH ? AND m.project_id=? ${input.history ? '' : "AND m.status='current'"}
+            WHERE memory_fts MATCH ? AND ${projectFilter} ${input.history ? '' : "AND m.status='current'"}
               AND coalesce(ic.cohort_sequence,0)=? ${exclusionSql}
             ORDER BY raw_score DESC,m.created_at DESC,m.id ASC
             LIMIT ?
-          `).all(input.query, stage.query, project.id, cohortSequence, ...exactIds, stageLimit) as Array<Record<string, unknown>>;
+          `).all(input.query, stage.query, scope.parameter, cohortSequence, ...exactIds, stageLimit) as Array<Record<string, unknown>>;
           const metrics = stageMetrics.get(kind)!;
           metrics.elapsedMs += performance.now() - stageStart;
           metrics.rows += lexical.length;
@@ -758,9 +929,9 @@ export class MemoryService {
             FROM legacy_import_cohorts lic
             JOIN legacy_import_rows lir ON lir.import_id=lic.import_id AND lir.disposition='imported' AND lir.memory_id IS NOT NULL
             JOIN memories m ON m.id=lir.memory_id
-            WHERE m.project_id=?
+            WHERE ${projectFilter}
             ORDER BY lic.cohort_sequence
-          `).all(project.id) as Array<{ cohort_sequence: number }>);
+          `).all(scope.parameter) as Array<{ cohort_sequence: number }>);
         }
       }
 
@@ -788,7 +959,7 @@ export class MemoryService {
         const stageStart = performance.now();
         const exclusionSql = exactIds.length > 0 ? `AND m.id NOT IN (${exactIds.map(() => '?').join(',')})` : '';
         const stageLimit = Math.min(limit - unique.size, plan.maxStageResults ?? limit);
-        const lexical = this.database.prepare(`SELECT m.id,m.created_at,-bm25(memory_fts) AS raw_score,'lexical' AS lane FROM memory_fts JOIN memories m ON m.id=memory_fts.memory_id WHERE memory_fts MATCH ? AND m.project_id=? ${input.history ? '' : "AND m.status='current'"} ${exclusionSql} ORDER BY raw_score DESC,m.created_at DESC,m.id ASC LIMIT ?`).all(stage.query, project.id, ...exactIds, stageLimit) as Array<Record<string, unknown>>;
+        const lexical = this.database.prepare(`SELECT m.id,m.created_at,-bm25(memory_fts) AS raw_score,'lexical' AS lane FROM memory_fts JOIN memories m ON m.id=memory_fts.memory_id WHERE memory_fts MATCH ? AND ${projectFilter} ${input.history ? '' : "AND m.status='current'"} ${exclusionSql} ORDER BY raw_score DESC,m.created_at DESC,m.id ASC LIMIT ?`).all(stage.query, scope.parameter, ...exactIds, stageLimit) as Array<Record<string, unknown>>;
         rankedFtsRows += lexical.length;
         lexicalLists.set(kind, lexical);
         stages.push({ kind, executed: true, elapsedMs: performance.now() - stageStart, rows: lexical.length });
@@ -811,7 +982,7 @@ export class MemoryService {
         const excludedIds = [...unique.keys()];
         const exclusionSql = excludedIds.length > 0 ? `AND m.id NOT IN (${excludedIds.map(() => '?').join(',')})` : '';
         const stageLimit = Math.min(limit - unique.size, plan?.maxLexicalResults ?? limit);
-        const lexical = this.database.prepare(`SELECT m.id,m.created_at,-bm25(memory_fts) AS raw_score,'lexical' AS lane FROM memory_fts JOIN memories m ON m.id=memory_fts.memory_id WHERE memory_fts MATCH ? AND m.project_id=? ${input.history ? '' : "AND m.status='current'"} ${exclusionSql} ORDER BY raw_score DESC,m.created_at DESC,m.id ASC LIMIT ?`).all(stage.query, project.id, ...excludedIds, stageLimit) as Array<Record<string, unknown>>;
+        const lexical = this.database.prepare(`SELECT m.id,m.created_at,-bm25(memory_fts) AS raw_score,'lexical' AS lane FROM memory_fts JOIN memories m ON m.id=memory_fts.memory_id WHERE memory_fts MATCH ? AND ${projectFilter} ${input.history ? '' : "AND m.status='current'"} ${exclusionSql} ORDER BY raw_score DESC,m.created_at DESC,m.id ASC LIMIT ?`).all(stage.query, scope.parameter, ...excludedIds, stageLimit) as Array<Record<string, unknown>>;
         rankedFtsRows += lexical.length;
         stages.push({ kind, executed: true, elapsedMs: performance.now() - stageStart, rows: lexical.length });
         for (const row of lexical) {
@@ -904,12 +1075,9 @@ export class MemoryService {
     const requestedChars = Math.max(64, Math.min(input.budgetChars ?? 4_000, 20_000));
     const project = resolveProjectIdentityKey(this.database, input.projectKey);
     if (!project) return { items: [], requestedChars, returnedChars: 0, truncated: false };
-    let sessionId: string | null = null;
-    if (input.rootSessionKey && input.harness) {
-      sessionId = (this.database.prepare('SELECT id FROM sessions WHERE project_id=? AND root_session_key=? AND harness=?').get(project.id, input.rootSessionKey, input.harness) as { id: string } | undefined)?.id ?? null;
-      if (!sessionId) return { items: [], requestedChars, returnedChars: 0, truncated: false };
-    }
-    const rows = this.database.prepare(`SELECT id FROM session_summaries WHERE project_id=? ${sessionId ? 'AND session_id=?' : ''} ${input.history ? '' : "AND status='current'"} ORDER BY source_sequence_to DESC,created_at DESC,id`).all(...(sessionId ? [project.id, sessionId] : [project.id])) as Array<{ id: string }>;
+    const scope = projectReadScope(this.database, project.id);
+    const filter = projectSessionFilter(scope, input);
+    const rows = this.database.prepare(`SELECT id FROM session_summaries WHERE ${scope.where('project_id')} ${filter.sql} ${input.history ? '' : "AND status='current'"} ORDER BY source_sequence_to DESC,created_at DESC,id`).all(scope.parameter, ...filter.parameters) as Array<{ id: string }>;
     const items: Array<SessionSummaryRecord & { truncated?: true }> = [];
     let returnedChars = 0;
     for (const row of rows) {
@@ -956,19 +1124,24 @@ export class MemoryService {
     const project = resolveProjectIdentityKey(this.database, input.projectKey);
     if (!project) return { items: [], selectedSummaryIds: [], selectedMemoryIds: [], selectedRecordIds: [], budget: measure(requested, 0, 0, 0), lanes, warnings: [], correlationId };
 
-    let sessionId: string | null = null;
-    if (input.rootSessionKey && input.harness) {
-      sessionId = (this.database.prepare('SELECT id FROM sessions WHERE project_id=? AND root_session_key=? AND harness=?').get(project.id, input.rootSessionKey, input.harness) as { id: string } | undefined)?.id ?? null;
-    }
-
+    const scope = projectReadScope(this.database, project.id);
     const items: ContextResult['items'] = [];
     let remaining = requested;
     let sourceChars = 0;
     let evidenceChars = 0;
     const explicitSession = selection === 'explicit' && Boolean(input.rootSessionKey);
-    const previous = explicitSession ? undefined : previousSessionByActivity(this.database, project.id, sessionId);
-    const summarySessionId = explicitSession ? sessionId : previous?.id;
-    const selected = summarySessionId ? this.database.prepare("SELECT id FROM session_summaries WHERE session_id=? AND status='current' ORDER BY source_sequence_to DESC,created_at DESC,id LIMIT 1").get(summarySessionId) as { id: string } | undefined : undefined;
+    // Recovery excludes only the current canonical session. The same pair on a merged owner is historical.
+    const currentSessionId = !explicitSession && input.rootSessionKey && input.harness
+      ? (this.database.prepare('SELECT id FROM sessions WHERE project_id=? AND root_session_key=? AND harness=?').pluck().get(project.id, input.rootSessionKey, input.harness) as string | undefined) ?? null
+      : null;
+    const previous = explicitSession ? undefined : previousSessionByActivity(this.database, scope, currentSessionId);
+    let selected: { id: string } | undefined;
+    if (explicitSession) {
+      const filter = projectSessionFilter(scope, input);
+      selected = this.database.prepare(`SELECT id FROM session_summaries WHERE ${scope.where('project_id')} ${filter.sql} AND status='current' ORDER BY source_sequence_to DESC,created_at DESC,id LIMIT 1`).get(scope.parameter, ...filter.parameters) as { id: string } | undefined;
+    } else if (previous) {
+      selected = this.database.prepare("SELECT id FROM session_summaries WHERE session_id=? AND status='current' ORDER BY source_sequence_to DESC,created_at DESC,id LIMIT 1").get(previous.id) as { id: string } | undefined;
+    }
     let summary = selected ? sessionSummaryFromId(this.database, selected.id)! : null;
     if (previous && (!summary || summary.coverage.toSequence < previous.watermark)) {
       summary = this.deriveAndPersistSessionSummary(previous.id) ?? summary;
@@ -1016,13 +1189,13 @@ export class MemoryService {
         -- Only the newest open handoff leads; older unclosed handoffs must not crowd it.
         SELECT *, CASE WHEN kind='handoff' THEN ROW_NUMBER() OVER (PARTITION BY kind='handoff' ORDER BY created_at DESC,id ASC) END AS handoff_rank
         FROM memories c
-        WHERE project_id=? AND status='current'
+        WHERE ${scope.where('c.project_id')} AND status='current'
           -- A non-handoff memory that supersedes a handoff only records its closure; keep it out of continuation.
           AND NOT (kind<>'handoff' AND EXISTS (SELECT 1 FROM memories h WHERE h.id=c.supersedes_id AND h.kind='handoff'))
       ) m
       ORDER BY continuation_priority,created_at DESC,id ASC
       LIMIT 20
-    `).all(project.id) as Array<Record<string, unknown>>;
+    `).all(scope.parameter) as Array<Record<string, unknown>>;
     sourceChars += rows.reduce((sum, row) => sum + String(row.content).length, 0);
     const appendMemory = (row: Record<string, unknown>): void => {
       if (remaining < 32) return;
@@ -1069,11 +1242,18 @@ export class MemoryService {
       const watermark = sessionActivityWatermark(this.database, sessionId);
       const current = this.database.prepare("SELECT id,source_sequence_to FROM session_summaries WHERE session_id=? AND status='current'").get(sessionId) as { id: string; source_sequence_to: number } | undefined;
       if (current && current.source_sequence_to >= watermark) return sessionSummaryFromId(this.database, current.id);
+      const project = projectIdentityFromId(this.database, session.project_id);
+      // A merged source session is historical. New writes would open a different canonical session,
+      // whose summary cannot cite this source session's evidence.
+      if (resolveProjectIdentityKey(this.database, project.key)?.id !== project.id) return current ? sessionSummaryFromId(this.database, current.id) : null;
       const summary = deriveSessionSummary(this.database, sessionId, watermark);
       if (!summary) return null;
-      const project = projectIdentityFromId(this.database, session.project_id);
-      return this.persistSessionSummary(project, { rootSessionKey: session.root_session_key, harness: session.harness }, `derived-summary:${sessionId}:${watermark}`, summary);
+      return this.persistDerivedSessionSummary(project, { id: sessionId, rootSessionKey: session.root_session_key, harness: session.harness }, summary);
     })();
+  }
+
+  private persistDerivedSessionSummary(project: LifecycleInput['project'], session: SessionIdentityInput & { id: string }, summary: SessionSummaryInput): SessionSummaryRecord {
+    return this.persistSessionSummary(project, session, `derived-summary:${session.id}:${summary.coverage.toSequence}`, summary);
   }
 
   private persistSessionSummary(project: LifecycleInput['project'], session: SessionIdentityInput, eventKey: string, summary: SessionSummaryInput): SessionSummaryRecord {
@@ -1085,26 +1265,34 @@ export class MemoryService {
     });
   }
 
-  lifecycle(input: LifecycleInput): LifecycleResult {
+  /** Only an internal caller that has verified native admission may pass true. */
+  lifecycle(input: LifecycleInput, fingerprintsAdmitted = false): LifecycleResult {
     requireCanonicalValue('operation', LIFECYCLE_OPERATION_VALUES, input.operation);
     requireCanonicalValue('harness', HARNESS_VALUES, input.harness);
     const canonicalSummary = input.summary ? canonicalizeSessionSummary(input.summary) : null;
     if (canonicalSummary && input.operation !== 'checkpoint_pre_compact' && input.operation !== 'finalize') throw new Error(`summary is only valid for operation="checkpoint_pre_compact" or operation="finalize"; received operation="${input.operation}"`);
     if (canonicalSummary && input.identityConfidence === 'degraded') throw new Error('A verified root identity is required to submit a summary');
-    return this.database.transaction(() => {
-      const projectId = ensureProject(this.database, input.project);
+    const admitFingerprints = fingerprintsAdmitted && input.identityConfidence !== 'degraded' && input.project.fingerprints !== undefined;
+    const apply = this.database.transaction(() => {
+      const projectId = ensureProject(this.database, input.project, admitFingerprints);
+      const scope = projectReadScope(this.database, projectId);
       const session = resolveSession(this.database, projectId, input);
       const sessionId = session.id;
       const storedProject = projectIdentityFromId(this.database, projectId);
       const lifecycleContent = sanitizePrivateContent(input.content ?? '');
       const payloadHash = canonicalSummary ? hashContent(JSON.stringify({ content: lifecycleContent, summary: canonicalSummary.canonicalJson })) : hashContent(lifecycleContent);
-      const found = this.database.prepare('SELECT payload_hash,outcome,evidence_id,summary_id FROM lifecycle_receipts WHERE harness=? AND project_id=? AND root_session_key=? AND event_key=? AND operation=?').get(input.harness, projectId, input.rootSessionKey, input.eventKey, input.operation) as { payload_hash: string; outcome: LifecycleResult['outcome']; evidence_id: string | null; summary_id: string | null } | undefined;
+      const receipt = uniqueReceipt(this.database.prepare<[string, string, string, string, string], {
+        project_id: string; payload_hash: string; outcome: LifecycleResult['outcome']; evidence_id: string | null; summary_id: string | null;
+      }>(`
+        SELECT project_id,payload_hash,outcome,evidence_id,summary_id FROM lifecycle_receipts
+        WHERE ${scope.where('project_id')} AND harness=? AND root_session_key=? AND event_key=? AND operation=? LIMIT 2
+      `).all(scope.parameter, input.harness, input.rootSessionKey, input.eventKey, input.operation), 'Lifecycle');
       const recovery = (outcome: LifecycleResult['outcome']): NonNullable<LifecycleResult['recovery']> => {
-        const contextInput = { projectKey: storedProject.key, rootSessionKey: input.rootSessionKey, harness: input.harness };
+        const contextInput = { projectKey: input.project.key, rootSessionKey: input.rootSessionKey, harness: input.harness };
         const briefing = outcome === 'confirmed' ? this.context(contextInput, 'recovery') : null;
         const rendered = renderContinuation({
           rootSessionKey: input.rootSessionKey,
-          projectKey: storedProject.key,
+          projectKey: input.project.key,
           projectName: storedProject.name,
           items: briefing?.items ?? [],
         });
@@ -1120,15 +1308,16 @@ export class MemoryService {
           rendering: rendered.measurements,
         };
       };
-      const result = (outcome: LifecycleResult['outcome'], duplicate: boolean, evidenceId: string | null, summaryId: string | null): LifecycleResult => {
+      const result = (outcome: LifecycleResult['outcome'], duplicate: boolean, evidenceId: string | null, summaryId: string | null,
+        originalProjectId = projectId, originalSessionId = sessionId): LifecycleResult => {
         const delivered = input.operation === 'recover' || input.operation === 'guide_post_compact' ? recovery(outcome) : undefined;
         return {
           outcome,
           duplicate,
-          projectId,
-          projectKey: storedProject.key,
+          projectId: originalProjectId,
+          projectKey: input.project.key,
           projectName: storedProject.name,
-          sessionId,
+          sessionId: originalSessionId,
           evidenceId,
           event: evidenceId ? eventForEvidence(this.database, evidenceId) : null,
           summaryId,
@@ -1136,21 +1325,34 @@ export class MemoryService {
           capability: { hookExecuted: true, memoryConfirmed: outcome === 'confirmed', contextDelivered: Boolean(delivered?.selectedRecordIds.length), modelConsumed: false },
         };
       };
+      if (receipt) {
+        if (receipt.payload_hash !== payloadHash) throw new Error(`event_key was reused with different content/summary for operation="${input.operation}"; retries with the same event_key must resend identical content/summary`);
+        const original = resolveSession(this.database, receipt.project_id, input);
+        const evidenceMatches = !receipt.evidence_id || this.database.prepare('SELECT 1 FROM evidence WHERE id=? AND project_id=? AND session_id=?').get(receipt.evidence_id, receipt.project_id, original.id);
+        const summaryMatches = !receipt.summary_id || this.database.prepare('SELECT 1 FROM session_summaries WHERE id=? AND project_id=? AND session_id=?').get(receipt.summary_id, receipt.project_id, original.id);
+        if (!original.exists || !evidenceMatches || !summaryMatches) throw new Error('Lifecycle receipt has a different session identity');
+        return result(receipt.outcome, true, receipt.evidence_id, receipt.summary_id, receipt.project_id, original.id);
+      }
       const outcome = input.identityConfidence === 'degraded' ? 'degraded' : 'confirmed';
       const activity = input.operation === 'checkpoint_pre_compact' || input.operation === 'guide_post_compact' || (input.operation === 'capture_root' && Boolean(lifecycleContent.trim()));
-      if (!session.exists && !activity) return result(outcome, false, null, null);
-      if (!session.exists) ensureSession(this.database, projectId, input);
-      if (found) {
-        if (found.payload_hash !== payloadHash) throw new Error(`event_key was reused with different content/summary for operation="${input.operation}"; retries with the same event_key must resend identical content/summary`);
-        return result(found.outcome, true, found.evidence_id, found.summary_id);
+      // Keep fresh no-op sessions lazy, but a verified resumed root gets a new
+      // canonical session without modifying its historical source session.
+      if (!session.exists) {
+        const resumesSession = outcome === 'confirmed' && (input.operation === 'enroll' || input.operation === 'recover')
+          && this.database.prepare(`SELECT 1 FROM sessions WHERE ${scope.where('project_id')} AND harness=? AND root_session_key=? LIMIT 1`)
+            .get(scope.parameter, input.harness, input.rootSessionKey);
+        if (!activity && !resumesSession) return result(outcome, false, null, null);
+        ensureSession(this.database, projectId, input);
       }
       let evidenceId: string | null = null;
       let summaryId: string | null = null;
       let summaryToPersist = canonicalSummary?.input ?? null;
       const hostCompaction = input.operation === 'guide_post_compact';
+      // Internal save keys must not collapse distinct lifecycle operations.
+      const activityKey = `lifecycle-v2:${JSON.stringify([input.harness, input.rootSessionKey, input.eventKey, input.operation])}`;
       if (outcome === 'confirmed' && (input.operation === 'capture_root' || input.operation === 'checkpoint_pre_compact' || hostCompaction) && lifecycleContent.trim()) {
         const checkpoint = input.operation !== 'capture_root';
-        const saved = this.save({ project: input.project, session: { rootSessionKey: input.rootSessionKey, harness: input.harness }, eventKey: `lifecycle:${input.harness}:${input.rootSessionKey}:${input.eventKey}`, evidence: { kind: checkpoint ? 'checkpoint' : 'root_prompt', content: lifecycleContent, ...(hostCompaction ? { metadata: { source: 'host_compaction' } } : {}) } });
+        const saved = this.save({ project: input.project, session: { rootSessionKey: input.rootSessionKey, harness: input.harness }, eventKey: activityKey, evidence: { kind: checkpoint ? 'checkpoint' : 'root_prompt', content: lifecycleContent, ...(hostCompaction ? { metadata: { source: 'host_compaction' } } : {}) } });
         evidenceId = saved.evidence.id;
         if (hostCompaction && saved.event) {
           const parsed = buildDerivedSessionSummary(saved.event.sequence, parseHostCompactionClaims(saved.evidence.content).map((claim) => ({ ...claim, supportIds: [saved.evidence.id] })));
@@ -1158,7 +1360,7 @@ export class MemoryService {
         }
       }
       if (summaryToPersist) {
-        const record = this.persistSessionSummary(input.project, { rootSessionKey: input.rootSessionKey, harness: input.harness }, `lifecycle:${input.harness}:${input.rootSessionKey}:${input.eventKey}:summary`, summaryToPersist);
+        const record = this.persistSessionSummary(input.project, { rootSessionKey: input.rootSessionKey, harness: input.harness }, `${activityKey}:summary`, summaryToPersist);
         summaryId = record.id;
         evidenceId ??= record.submissionEvidenceId;
       } else if (outcome === 'confirmed' && (input.operation === 'checkpoint_pre_compact' || input.operation === 'finalize')) {
@@ -1168,6 +1370,8 @@ export class MemoryService {
       }
       this.database.prepare('INSERT INTO lifecycle_receipts(harness,project_id,root_session_key,event_key,operation,payload_hash,outcome,confirmed_at,diagnostic_code,evidence_id,summary_id) VALUES(?,?,?,?,?,?,?,?,?,?,?)').run(input.harness, projectId, input.rootSessionKey, input.eventKey, input.operation, payloadHash, outcome, outcome === 'confirmed' ? now() : null, outcome === 'degraded' ? 'identity_unconfirmed' : null, evidenceId, summaryId);
       return result(outcome, false, evidenceId, summaryId);
-    })();
+    });
+    // Serialize admission and receipt lookup with merges and other writers.
+    return apply.immediate();
   }
 }

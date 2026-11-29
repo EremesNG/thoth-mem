@@ -48,7 +48,7 @@ Codex and Claude Code setup MUST preserve their current ownership contracts. Ope
 
 - **GIVEN** unrelated Pi packages and an OpenCode 2.2.6 configuration with an unrelated plugin, comments, a legacy `plugin` thoth-mem entry, and a receipt-owned copied Skill
 - **WHEN** `thoth-mem setup pi` and `thoth-mem setup opencode` run, then run again
-- **THEN** Pi mutates only the exact managed thoth-mem package and its receipt-owned state, OpenCode `plugins` holds exactly one exact thoth-mem entry after the unrelated plugin with the legacy entry and owned Skill copy gone and comments intact, both repeated runs report `changed=false`, and OpenCode setup fails before any write when OpenCode is absent or older than 2.2.6 
+- **THEN** Pi mutates only the exact managed thoth-mem package and its receipt-owned state, OpenCode `plugins` holds exactly one exact thoth-mem entry after the unrelated plugin with the legacy entry and owned Skill copy gone and comments intact, both repeated runs report `changed=false`, and OpenCode setup fails before any write when OpenCode is absent or older than 2.2.6
 
 ### Requirement: Mutating Setup MUST Be Atomic, Receipt-Owned, and Verifiable
 
@@ -205,3 +205,13 @@ The CLI MUST expose a bounded `project rename` administration command in additio
 - **GIVEN** an existing database containing the selected project's handoffs and persisted sessions alongside another project's records
 - **WHEN** the adoption command runs in human or JSON mode
 - **THEN** it reports only the selected project's lifecycle, age, and attributed-save metrics, explicitly leaves recall usage unmeasured, and performs no storage writes
+
+### Requirement: Project Merge and Candidate Commands MUST Be Explicit
+
+The CLI MUST expose `project merge --from --into [--dry-run] [--json]` and read-only `project candidates [--json]`, validate selectors like `project rename`, and never merge implicitly.
+
+#### Scenario: Project Merge and Candidate Commands MUST Be Explicit
+
+- **GIVEN** a dry-run merge
+- **WHEN** it completes
+- **THEN** it reports counts and topic collisions and the database is byte-for-byte unchanged

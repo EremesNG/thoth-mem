@@ -11,6 +11,7 @@ import {
   LEGACY_IMPORT_COHORT_SCHEMA_SQL,
   OBSERVATION_PROJECTION_SCHEMA_SQL,
   PROJECT_ALIAS_SCHEMA_SQL,
+  PROJECT_IDENTITY_SCHEMA_SQL,
   REVISION_THREE_TAXONOMY_GUARD_SQL,
   REVISION_FIVE_FTS_SCHEMA_SQL,
   SESSION_PROJECTION_SCHEMA_SQL,
@@ -48,7 +49,6 @@ interface SessionCleanupResult {
   removedReceipts: number;
 }
 
-export const SQLITE_SCHEMA_REVISION = 12;
 const PRE_CONSTRAINT_SCHEMA_REVISION = 2;
 const ORDERED_SESSION_SCHEMA_REVISION = 3;
 const SESSION_PROJECTION_SCHEMA_REVISION = 4;
@@ -60,6 +60,8 @@ const LEGACY_IMPORT_COHORT_SCHEMA_REVISION = 9;
 const PI_HARNESS_SCHEMA_REVISION = 10;
 const LAZY_SESSION_SCHEMA_REVISION = 11;
 const STATELESS_SESSION_SCHEMA_REVISION = 12;
+const PROJECT_IDENTITY_SCHEMA_REVISION = 13;
+export const SQLITE_SCHEMA_REVISION = PROJECT_IDENTITY_SCHEMA_REVISION;
 const REVISION_TWO_AUXILIARY_SQL = `
 CREATE TABLE IF NOT EXISTS projection_source_mapping(projection_id TEXT NOT NULL, source_id TEXT NOT NULL REFERENCES memories(id), config_hash TEXT NOT NULL, source_hash TEXT NOT NULL, projected_id TEXT NOT NULL, PRIMARY KEY(projection_id,source_id));
 CREATE TABLE IF NOT EXISTS projection_jobs(job_key TEXT PRIMARY KEY, projection_id TEXT NOT NULL, config_hash TEXT NOT NULL, source_watermark INTEGER NOT NULL, status TEXT NOT NULL CHECK(status IN ('pending','running','ready','failed')), attempts INTEGER NOT NULL, checkpoint_source_id TEXT, error_code TEXT);
@@ -133,7 +135,7 @@ function verifyRevisionThreeBackup(path: string): void {
   }
 }
 
-function ensureBackup(database: Database.Database, backupPath: string, verify: (path: string) => void): MigrationBackup | null {
+export function ensureBackup(database: Database.Database, backupPath: string, verify: (path: string) => void): MigrationBackup | null {
   if (!database.name || database.name === ':memory:') return null;
   if (existsSync(backupPath)) {
     verify(backupPath);
@@ -615,6 +617,33 @@ function migrateRevisionEleven(database: Database.Database, hooks: MigrationHook
   return backup;
 }
 
+export function preV13BackupPath(databasePath: string): string {
+  return `${databasePath}.pre-v13.bak`;
+}
+
+function verifyRevisionTwelveBackup(path: string): void {
+  const backup = new Database(path, { readonly: true, fileMustExist: true });
+  try {
+    const integrity = backup.pragma('integrity_check') as Array<{ integrity_check: string }>;
+    if (integrity.length !== 1 || integrity[0]?.integrity_check !== 'ok') throw new Error('SQLite pre-v13 backup failed integrity verification');
+    if ((backup.pragma('foreign_key_check') as unknown[]).length > 0) throw new Error('SQLite pre-v13 backup failed foreign-key verification');
+    if (currentRevision(backup) !== STATELESS_SESSION_SCHEMA_REVISION) throw new Error('SQLite pre-v13 backup has an unexpected schema revision');
+  } finally { backup.close(); }
+}
+
+function migrateRevisionTwelve(database: Database.Database): MigrationBackup | null {
+  const backup = ensureBackup(database, preV13BackupPath(database.name), verifyRevisionTwelveBackup);
+  database.transaction(() => {
+    if (currentRevision(database) >= PROJECT_IDENTITY_SCHEMA_REVISION) return;
+    // This step only creates empty tables, so a full logical-state comparison
+    // with the backup would scan data the migration cannot change.
+    database.exec(PROJECT_IDENTITY_SCHEMA_SQL);
+    if ((database.pragma('foreign_key_check') as unknown[]).length > 0) throw new Error('SQLite revision 13 migration failed foreign-key verification');
+    database.prepare('INSERT INTO schema_migrations(version,applied_at) VALUES(?,?)').run(PROJECT_IDENTITY_SCHEMA_REVISION, new Date().toISOString());
+  }).immediate();
+  return backup;
+}
+
 export function migrateCurrentSchema(database: Database.Database, hooks: MigrationHooks = {}): MigrationReport {
   database.pragma('foreign_keys = ON');
   const report: MigrationReport = { fromRevision: SQLITE_SCHEMA_REVISION, toRevision: SQLITE_SCHEMA_REVISION, backups: [], removedSessions: 0, removedReceipts: 0 };
@@ -658,6 +687,10 @@ export function migrateCurrentSchema(database: Database.Database, hooks: Migrati
   }
   if (currentRevision(database) < STATELESS_SESSION_SCHEMA_REVISION) {
     const backup = migrationStep(STATELESS_SESSION_SCHEMA_REVISION, () => migrateRevisionEleven(database, hooks));
+    if (backup) report.backups.push(backup);
+  }
+  if (currentRevision(database) < PROJECT_IDENTITY_SCHEMA_REVISION) {
+    const backup = migrationStep(PROJECT_IDENTITY_SCHEMA_REVISION, () => migrateRevisionTwelve(database));
     if (backup) report.backups.push(backup);
   }
   return report;

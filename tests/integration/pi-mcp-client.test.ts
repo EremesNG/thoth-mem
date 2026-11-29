@@ -61,11 +61,14 @@ lines.on('line', (line) => {
     await expect(timed.callTool('mem_get', {})).rejects.toThrow(/timed out/u);
   });
 
-  it('aborts a bounded request and releases the stale owned connection', async () => {
+  it('aborts a dispatched request and releases the stale owned connection', async () => {
     const close = vi.fn(async () => undefined);
-    const client = createPiMcpClient({ connect: async () => ({ callTool: async () => new Promise(() => undefined), close }), timeoutMs: 1_000 });
+    const dispatched = Promise.withResolvers<void>();
+    const callTool = async () => { dispatched.resolve(); return new Promise(() => undefined); };
+    const client = createPiMcpClient({ connect: async () => ({ callTool, close }), timeoutMs: 1_000 });
     const controller = new AbortController();
     const pending = client.callTool('mem_recall', {}, controller.signal);
+    await dispatched.promise;
     controller.abort();
     await expect(pending).rejects.toThrow(/aborted/u);
     expect(close).toHaveBeenCalledTimes(1);

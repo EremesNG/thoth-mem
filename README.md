@@ -109,6 +109,19 @@ Optionally paste this snippet into your `AGENTS.md` or `CLAUDE.md` for proactive
 - Skip memory for trivial or purely conversational turns.
 ```
 
+### Recover memory after re-cloning
+
+A fresh Git clone can recover memories from the same local `memory.sqlite` on its first native session, even in a different folder. Each clone keeps its own local ID. Automatic recovery requires exactly one other project with the same observed `origin` (`host/owner/repo` after normalization), no conflict between known root commit sets, and no evidence or memories of the clone's own. A fork with a different remote stays separate.
+
+After upgrading, run `thoth-mem migrate` on the existing database before opening the new clone. Migration does not backfill remote observations: if the old checkout is still available, open it in a native session after upgrading so thoth-mem can observe its remote. If automatic recovery cannot find a match, or both projects already hold data, inspect the candidates and preview an explicit merge:
+
+```sh
+thoth-mem project candidates
+thoth-mem project merge --from "git:<new-clone-uuid>" --into "git:<existing-project-uuid>" --dry-run
+```
+
+Use exact project keys or path aliases, not display names. Candidates are read-only suggestions for projects that share an observed remote. If none are listed, you can still select two known projects explicitly using `mem_project action=list` to find their keys. Review the counts and current-topic collisions, then rerun the merge without `--dry-run` only if the projects should share memory. Apply creates a verified backup first, keeps the original records and their history, and directs future writes to `--into`. Both commands accept `--json` and `--data-dir <dir>`.
+
 ### Check adoption
 
 Run `thoth-mem adoption --project <exact-key-or-alias> [--json] [--data-dir <dir>]` against an existing database for a read-only baseline. It never creates or migrates a database. It reports open handoffs with ages in seconds, replaced handoffs (superseded by another handoff), and closed handoffs (superseded by a non-handoff under the same topic key). Session totals include zero-save sessions and per-session counts of distinct agent `explicit_save`/`handoff` evidence IDs; automatic captures and unattributed evidence are excluded. Recall usage is not measured.
@@ -187,14 +200,14 @@ Protocol sources: [LongMemEval repository](https://github.com/xiaowu0162/LongMem
 
 All harnesses resolve one data directory in this order: an explicit command value, `THOTH_MEM_DATA_DIR`, strict provider configuration, then `~/.thoth-mem`. The database is always `memory.sqlite` inside the selected directory.
 
-Git repositories keep a stable project ID in the shared Git common directory: worktrees share memory, while independent clones remain separate. Folder renames do not change the display name; use `thoth-mem project rename --project <exact-key-or-alias> --name <display-name> [--data-dir <dir>]` to change it explicitly.
+Git repositories keep a stable project ID in the shared Git common directory: worktrees share that ID, while independent clones have distinct local IDs and can [recover shared memory](#recover-memory-after-re-cloning). Folder renames do not change the display name; use `thoth-mem project rename --project <exact-key-or-alias> --name <display-name> [--data-dir <dir>]` to change it explicitly.
 
 <details>
-<summary><strong>Provider configuration and revision-12 migration</strong></summary>
+<summary><strong>Provider configuration and schema migrations</strong></summary>
 
 The provider file lives below `XDG_CONFIG_HOME/thoth-mem/config.json` when XDG configuration is set, or below `~/.config/thoth-mem/config.json` otherwise. Malformed, unreadable, schema-invalid, or missing-runtime configuration fails closed.
 
-Hosts automatically migrate supported older schemas to revision 12 at startup; `thoth-mem migrate` completes pending migrations manually and reports the changes. On large databases, backups and migration can exceed host timeouts; use that manual path instead. Revision 12 creates or verifies `memory.sqlite.pre-v12.bak`, rechecks the revision and live source under an immediate write-excluding lock, removes session state and end-time columns, and merges existing summaries into one version lineage per session while keeping IDs. Integrity and foreign-key checks must pass; a mismatched backup or source drift fails closed before mutation.
+Hosts automatically migrate supported older schemas to revision 13 at startup; `thoth-mem migrate` completes pending migrations manually and reports the changes. On large databases, backups and migration can exceed host timeouts; use that manual path instead. Revision 13 retains a verified `memory.sqlite.pre-v13.bak` and adds project identity tables without rewriting existing records. Revision 12 creates or verifies `memory.sqlite.pre-v12.bak`, rechecks the revision and live source under an immediate write-excluding lock, removes session state and end-time columns, and merges existing summaries into one version lineage per session while keeping IDs. Integrity and foreign-key checks must pass; a mismatched backup or source drift fails closed before mutation.
 
 Older databases first apply the revision-10 Pi harness migration (`memory.sqlite.pre-v10.bak`) and revision-11 empty-session cleanup (`memory.sqlite.pre-v11.bak`) as needed. That cleanup removes only unreferenced non-import host sessions and their lifecycle receipts that cite neither evidence nor a summary; all other sessions, receipts, evidence, and memories are preserved.
 

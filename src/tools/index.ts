@@ -189,8 +189,12 @@ const memSessionInputSchema = z.object({
   harness: z.enum(HARNESS_VALUES).describe('Verified native harness.'),
   project_key: projectKeySchema,
   project_name: projectNameSchema,
+  fingerprints: z.object({
+    remote: z.string().min(1).optional(),
+    rootCommits: z.array(z.string().regex(/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/u)).optional(),
+  }).strict().optional(),
   root_session_key: z.string().min(1).describe('Stable verified root session key.'),
-  event_key: z.string().min(1).describe('Stable lifecycle key; retries must resend identical content/summary.'),
+  event_key: z.string().min(1).describe('Stable lifecycle key; resend identical content/summary on retry.'),
   content: z.string().optional(),
   summary: sessionSummarySchema.optional().describe('Session summary.'),
 }).strict();
@@ -294,6 +298,7 @@ function recordSourceIds(record: Record<string, unknown>): string[] {
 
 export interface ToolSessionPolicy {
   connectionSession(projectKey: string): SessionIdentityInput | undefined;
+  nativeHarness?: 'opencode' | 'codex' | 'claude' | 'pi';
 }
 
 export function createToolHandlers(service: MemoryService, sessions?: ToolSessionPolicy): ToolHandlers {
@@ -373,7 +378,19 @@ export function createToolHandlers(service: MemoryService, sessions?: ToolSessio
       if (action === 'observations') { const result = service.listObservations({ projectKey: string(parsed.project_key, 'project_key', `project_key is required for action="${action}"`), ...(identity ?? {}), temporal: parsed.temporal, state: parsed.state, limit: parsed.limit, budgetChars: number(parsed.budget_chars, 4_000) }); return success('mem_project', { action, items: result.items }, { sources: result.items.map((item) => item.id), budget: { requested_chars: result.requestedChars, returned_chars: result.returnedChars }, warnings: result.truncated ? ['payload_truncated'] : [] }); }
       return failure(`Unsupported mem_project action: ${action}`);
     }),
-    mem_session: guarded(async (input) => { const parsed = parseToolInput(memSessionInputSchema, input); requireRoot({ rootSessionKey: parsed.root_session_key, harness: parsed.harness }); const data = service.lifecycle({ operation: parsed.operation, harness: parsed.harness, project: { key: parsed.project_key, name: parsed.project_name }, rootSessionKey: parsed.root_session_key, eventKey: parsed.event_key, content: optionalString(parsed.content), ...(parsed.summary ? { summary: internalSummary(parsed.summary) } : {}) }); return success('mem_session', data, { sources: [data.projectId, data.sessionId, ...(data.evidenceId ? [data.evidenceId] : []), ...(data.summaryId ? [data.summaryId] : [])], lanes: { structured: 'ready' }, warnings: [] }); }),
+    mem_session: guarded(async (input) => {
+      const parsed = parseToolInput(memSessionInputSchema, input);
+      const session = { rootSessionKey: parsed.root_session_key, harness: parsed.harness };
+      const fingerprintsAdmitted = sessions?.nativeHarness === session.harness && !session.rootSessionKey.startsWith(MCP_CONNECTION_SESSION_PREFIX);
+      if (parsed.fingerprints && !fingerprintsAdmitted) throw new Error('Project fingerprints require a matching native launcher and verified root session pair.');
+      requireRoot(session);
+      const data = service.lifecycle({
+        ...session, operation: parsed.operation, eventKey: parsed.event_key, content: optionalString(parsed.content),
+        project: { key: parsed.project_key, name: parsed.project_name, ...(parsed.fingerprints ? { fingerprints: parsed.fingerprints } : {}) },
+        ...(parsed.summary ? { summary: internalSummary(parsed.summary) } : {}),
+      }, fingerprintsAdmitted);
+      return success('mem_session', data, { sources: [data.projectId, data.sessionId, ...(data.evidenceId ? [data.evidenceId] : []), ...(data.summaryId ? [data.summaryId] : [])], lanes: { structured: 'ready' }, warnings: [] });
+    }),
   };
 }
 
@@ -382,7 +399,9 @@ export function registerTools(server: McpServer, service: MemoryService, session
   for (const item of MEMORY_TOOL_CATALOG) {
     // Metadata changes JSON Schema publication only. Keep the SDK's original
     // pre-validation (including text-only errors) and strict nested objects.
-    const inputSchema = z.object(TOOL_SCHEMA_SHAPES[item.name]).meta(item.inputSchema);
+    const shape = TOOL_SCHEMA_SHAPES[item.name];
+    // Refuse fingerprints on other tools instead of silently stripping the reserved input.
+    const inputSchema = z.object(item.name === 'mem_session' ? shape : { ...shape, fingerprints: z.never().optional() }).meta(item.inputSchema);
     server.registerTool(item.name, { description: item.description, inputSchema }, async (args) => handlers[item.name](args));
   }
 }

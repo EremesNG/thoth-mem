@@ -260,61 +260,13 @@ Public, service, rebuild, and SQLite boundaries MUST enforce the same closed obs
 
 ### Requirement: Save Paths MUST Use One Explicit Identity Contract
 
-All save, lifecycle, recall, context, project, and session paths MUST resolve canonical keys and exact aliases deterministically, prefer an alias binding over a superseded path-key row, adopt at most one deterministic existing path project for a newly resolved Git UUID, and MUST NOT perform fuzzy, basename, remote, branch, or automatic duplicate-content merging.
+All save, lifecycle, recall, context, project, and session paths MUST resolve canonical keys, exact aliases and merged projects deterministically to one canonical project, prefer an alias binding over a superseded path-key row, adopt at most one deterministic existing path project for a newly resolved Git UUID, bind a native Git key by remote fingerprint only under the unique-match rule, and MUST NOT perform fuzzy, basename, display-name, branch, network, or automatic duplicate-content merging.
 
-#### Scenario: US1 - Keep one project across moves, renames, and worktrees 1
+#### Scenario: Save Paths MUST Use One Explicit Identity Contract
 
-- **GIVEN** a Git repository without a thoth-mem identity
-- **WHEN** verified native identity resolves concurrently for the first time
-- **THEN** exactly one fully written UUID marker is published atomically without replacement in the Git common directory and every caller returns `git:<uuid>`
-
-#### Scenario: US1 - Keep one project across moves, renames, and worktrees 2
-
-- **GIVEN** a repository with an existing local UUID
-- **WHEN** its working directory is moved from one path or drive to another
-- **THEN** the UUID-backed project key remains unchanged and the new path is recorded as an alias
-
-#### Scenario: US1 - Keep one project across moves, renames, and worktrees 3
-
-- **GIVEN** a repository folder renamed from `thoth-mem` to `thoth-memory`
-- **WHEN** lifecycle resumes
-- **THEN** the project key remains unchanged and its persisted display name changes only through the explicit rename CLI
-
-#### Scenario: US1 - Keep one project across moves, renames, and worktrees 4
-
-- **GIVEN** a main worktree and linked worktrees such as `thoth-mem-imp-size`
-- **WHEN** any worktree runs lifecycle, save, or recall
-- **THEN** all use the same canonical project while their exact paths remain separately observable aliases
-
-#### Scenario: US1 - Keep one project across moves, renames, and worktrees 5
-
-- **GIVEN** two independent clones of the same remote
-- **WHEN** each resolves identity
-- **THEN** each receives a different local UUID unless a future explicit linking operation is requested
-
-#### Scenario: US3 - Adopt existing path projects without destructive merging 1
-
-- **GIVEN** a file-backed revision-6 database
-- **WHEN** revision 7 starts
-- **THEN** a verified recoverable backup is created before project-alias schema changes commit
-
-#### Scenario: US3 - Adopt existing path projects without destructive merging 2
-
-- **GIVEN** an existing project whose key exactly matches the Git main-worktree path
-- **WHEN** the local UUID is first resolved
-- **THEN** that project is transactionally re-keyed to the UUID and its prior path plus known worktree paths become aliases
-
-#### Scenario: US3 - Adopt existing path projects without destructive merging 3
-
-- **GIVEN** multiple existing project rows matching worktrees of the same repository
-- **WHEN** adoption runs
-- **THEN** the main-worktree match wins deterministically, future exact aliases resolve to it, and the other rows remain untouched and reportable for later reconciliation
-
-#### Scenario: US3 - Adopt existing path projects without destructive merging 4
-
-- **GIVEN** an alias already bound to another canonical project or an injected migration/adoption failure
-- **WHEN** the operation runs
-- **THEN** it fails closed without partial keys, aliases, row moves, or FTS changes
+- **GIVEN** two independent clones of the same remote with one known project
+- **WHEN** the second clone's native session starts with a matching unique remote fingerprint
+- **THEN** its new key resolves to the known project while its local UUID marker stays distinct
 
 ### Requirement: Startup Migrations MUST Be Structured and Idempotent
 
@@ -508,37 +460,13 @@ The importer and retrieval path MUST keep every eligible imported current/histor
 
 ### Requirement: Git Repositories MUST Use One Stable Local Project Identity
 
-The system MUST publish one fully written UUID marker atomically without replacing an existing marker in the verified Git common directory, make concurrent losers reread the complete winner, ignore crash-left unpublished temporary files, use `git:<uuid>` as the opaque canonical key for every worktree, preserve it across directory moves/renames, and keep independent clones distinct by default; malformed or unavailable marker state MUST fail closed without a path fallback.
+The system MUST publish one fully written UUID marker atomically without replacing an existing marker in the verified Git common directory, make concurrent losers reread the complete winner, ignore crash-left unpublished temporary files, use `git:<uuid>` as the opaque canonical key for every worktree, preserve it across directory moves/renames, and give each independent clone its own local UUID, whose binding to an existing project is governed only by the fingerprint unique-match rule; malformed or unavailable marker state MUST fail closed without a path fallback.
 
-#### Scenario: US1 - Keep one project across moves, renames, and worktrees 1
-
-- **GIVEN** a Git repository without a thoth-mem identity
-- **WHEN** verified native identity resolves concurrently for the first time
-- **THEN** exactly one fully written UUID marker is published atomically without replacement in the Git common directory and every caller returns `git:<uuid>`
-
-#### Scenario: US1 - Keep one project across moves, renames, and worktrees 2
-
-- **GIVEN** a repository with an existing local UUID
-- **WHEN** its working directory is moved from one path or drive to another
-- **THEN** the UUID-backed project key remains unchanged and the new path is recorded as an alias
-
-#### Scenario: US1 - Keep one project across moves, renames, and worktrees 3
-
-- **GIVEN** a repository folder renamed from `thoth-mem` to `thoth-memory`
-- **WHEN** lifecycle resumes
-- **THEN** the project key remains unchanged and its persisted display name changes only through the explicit rename CLI
-
-#### Scenario: US1 - Keep one project across moves, renames, and worktrees 4
-
-- **GIVEN** a main worktree and linked worktrees such as `thoth-mem-imp-size`
-- **WHEN** any worktree runs lifecycle, save, or recall
-- **THEN** all use the same canonical project while their exact paths remain separately observable aliases
-
-#### Scenario: US1 - Keep one project across moves, renames, and worktrees 5
+#### Scenario: Git Repositories MUST Use One Stable Local Project Identity
 
 - **GIVEN** two independent clones of the same remote
 - **WHEN** each resolves identity
-- **THEN** each receives a different local UUID unless a future explicit linking operation is requested
+- **THEN** each receives a different local UUID marker
 
 ### Requirement: Session Summaries MUST Be Derived Deterministically When Not Supplied
 
@@ -599,3 +527,23 @@ The schema migration that removes session state MUST, after the standard pre-mig
 - **GIVEN** a database at the preceding revision with about 8,000 sessions in every state and one session whose checkpoint and final summaries interleave in coverage, two of them with equal coverage
 - **WHEN** the migration runs
 - **THEN** no session records a state or end time, that session has one lineage whose versions follow coverage then event order with the later equal-coverage summary current, every summary, claim, and receipt link keeps its identifier, a backup exists, and rerunning it changes nothing
+
+### Requirement: Git Fingerprints MUST Bind Fresh Clones Only on a Unique Match
+
+The system MUST record normalized remote and root-commit fingerprints as non-authoritative observations and MUST bind an unknown or data-free native Git key to an existing project only when exactly one canonical project shares its remote and their root commits are not disjoint; otherwise it MUST create or keep a separate project and expose the match as a read-only merge candidate.
+
+#### Scenario: Git Fingerprints MUST Bind Fresh Clones Only on a Unique Match
+
+- **GIVEN** a fork whose remote differs by owner from a known project
+- **WHEN** its native session starts
+- **THEN** a separate project is created and no memories of the known project are visible
+
+### Requirement: Project Merges MUST Be Logical, Previewable, and Backed Up
+
+An explicit merge MUST preview without writing, create a verified backup before applying, link the source into the target without rewriting immutable rows, resolve the source key and aliases to the target, include source records in target reads, supersede the older side of each current-topic collision with provenance, and fail closed on self, unknown, cyclic, or already-merged selections; legacy import MUST refuse targets that belong to a merge group.
+
+#### Scenario: Project Merges MUST Be Logical, Previewable, and Backed Up
+
+- **GIVEN** projects A and B both holding a current memory on topic `t`
+- **WHEN** `project merge --from A --into B` applies
+- **THEN** recall under B returns the newer `t` as current, the older as superseded, and A's key resolves to B

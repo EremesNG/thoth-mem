@@ -5,6 +5,7 @@ import { hashContent, stableUuid } from '../sqlite/ledger.js';
 import { SQLITE_SCHEMA_REVISION } from '../sqlite/migrations.js';
 import { canonicalJson, classifyLegacyMemory, hashCanonical, legacyObservationVersion, type EntityDispositionCounts, type ImportPlan, type ImportReport, type LegacyEntity, type ProjectMapping, type RowDisposition, type RowReason } from './contracts.js';
 import { currentBaselineManifest, inspectLegacyForApply, type LegacyDataset } from './inspect.js';
+import { assertUnmergedImportTargets, mergedProjectIds } from './merge-boundary.js';
 
 const ENTITIES: LegacyEntity[] = ['session', 'prompt', 'session_summary', 'observation_version', 'observation'];
 const KEY_SEPARATOR = '\u0000';
@@ -198,7 +199,10 @@ function expectedReceipts(plan: ImportPlan, dataset: LegacyDataset, importedAt: 
 }
 
 function verifyTemporalLineage(database: Database.Database, importId: string): boolean {
-  const memories = database.prepare('SELECT id,project_id,topic_key,status,valid_from,invalid_at,supersedes_id FROM memories').all() as Array<{ id: string; project_id: string; topic_key: string | null; status: string; valid_from: string; invalid_at: string | null; supersedes_id: string | null }>;
+  const merged = mergedProjectIds(database);
+  const rows = database.prepare('SELECT id,project_id,topic_key,status,valid_from,invalid_at,supersedes_id FROM memories').all() as Array<{ id: string; project_id: string; topic_key: string | null; status: string; valid_from: string; invalid_at: string | null; supersedes_id: string | null }>;
+  // Merged owners are not import targets; preserve their rows as baseline without interpreting native merge lineage.
+  const memories = rows.filter((memory) => !merged.has(memory.project_id));
   const byId = new Map(memories.map((memory) => [memory.id, memory]));
   const imported = importedMemoryIds(database, importId);
   const successors = new Map<string, typeof memories>();
@@ -233,6 +237,9 @@ function verifyTemporalLineage(database: Database.Database, importId: string): b
 
 function baselinePreserved(database: Database.Database, baseline: Record<string, unknown[]>): boolean {
   const current = currentBaselineManifest(database);
+  for (const table of ['project_merges', 'project_key_bindings']) {
+    if (canonicalJson(current[table] ?? []) !== canonicalJson(baseline[table] ?? [])) return false;
+  }
   return Object.entries(baseline).every(([table, rows]) => {
     const currentRows = new Set((current[table] ?? []).map((row) => canonicalJson(row)));
     return rows.every((row) => currentRows.has(canonicalJson(row)));
@@ -279,6 +286,8 @@ export function verifyImportedDatabase(options: {
   const database = new Database(options.path, { readonly: true, fileMustExist: true });
   try {
     database.pragma('query_only = ON');
+    // Replay verifies the live target, not the isolated import candidate.
+    if (options.replay) assertUnmergedImportTargets(database, options.plan.projectMappings);
     const revision = Number((database.prepare('SELECT max(version) AS version FROM schema_migrations').get() as { version: number }).version);
     const sqlite = (database.pragma('integrity_check') as Array<{ integrity_check: string }>).every((row) => row.integrity_check === 'ok');
     const foreignKeys = (database.pragma('foreign_key_check') as unknown[]).length === 0;

@@ -364,7 +364,33 @@ CREATE TRIGGER legacy_import_cohorts_immutable_update BEFORE UPDATE ON legacy_im
 CREATE TRIGGER legacy_import_cohorts_immutable_delete BEFORE DELETE ON legacy_import_cohorts BEGIN SELECT RAISE(ABORT, 'legacy import cohort is immutable'); END;
 `;
 
-export const CURRENT_SCHEMA_SQL = `
+export const PROJECT_IDENTITY_SCHEMA_SQL = `
+CREATE TABLE project_fingerprints(
+  project_id TEXT NOT NULL REFERENCES projects(id),
+  fingerprint_kind TEXT NOT NULL CHECK(fingerprint_kind IN ('remote','root_commit')),
+  fingerprint_value TEXT NOT NULL,
+  first_seen_at TEXT NOT NULL,
+  last_seen_at TEXT NOT NULL,
+  PRIMARY KEY(project_id,fingerprint_kind,fingerprint_value)
+);
+CREATE INDEX project_fingerprints_lookup ON project_fingerprints(fingerprint_kind,fingerprint_value);
+
+CREATE TABLE project_key_bindings(
+  binding_key TEXT PRIMARY KEY NOT NULL CHECK(binding_key GLOB 'git:?*'),
+  project_id TEXT NOT NULL REFERENCES projects(id),
+  binding_kind TEXT NOT NULL CHECK(binding_kind IN ('fingerprint','merge')),
+  created_at TEXT NOT NULL
+);
+
+CREATE TABLE project_merges(
+  source_project_id TEXT PRIMARY KEY NOT NULL REFERENCES projects(id),
+  target_project_id TEXT NOT NULL REFERENCES projects(id),
+  merged_at TEXT NOT NULL,
+  CHECK(source_project_id<>target_project_id)
+);
+`;
+
+export const REVISION_TWELVE_SCHEMA_SQL = `
 ${SHARED_SCHEMA_PREFIX}
 ${PROJECT_ALIAS_SCHEMA_SQL}
 CREATE TABLE sessions(id TEXT PRIMARY KEY, project_id TEXT NOT NULL REFERENCES projects(id), root_session_key TEXT NOT NULL, harness TEXT NOT NULL CHECK(harness IN (${sqlValues(HARNESS_VALUES)})), started_at TEXT NOT NULL, next_event_sequence INTEGER NOT NULL DEFAULT 0 CHECK(next_event_sequence >= 0), UNIQUE(project_id, root_session_key, harness));
@@ -376,3 +402,5 @@ ${LEGACY_IMPORT_COHORT_SCHEMA_SQL}
 ${TAXONOMY_GUARD_SQL}
 ${IMMUTABILITY_TRIGGER_SQL}
 `;
+
+export const CURRENT_SCHEMA_SQL = `${REVISION_TWELVE_SCHEMA_SQL}${PROJECT_IDENTITY_SCHEMA_SQL}`;

@@ -20,6 +20,7 @@ import {
   parseImportPlan,
 } from './contracts.js';
 import { currentBaselineManifest, currentLogicalFingerprint, inspectLegacyForApply } from './inspect.js';
+import { assertUnmergedImportTargets } from './merge-boundary.js';
 
 const ENTITIES: LegacyEntity[] = ['session', 'prompt', 'session_summary', 'observation_version', 'observation'];
 
@@ -95,13 +96,16 @@ export function writeLegacyImportCandidate(options: WriteLegacyImportCandidateOp
   const database = new Database(candidatePath, { fileMustExist: true });
   try {
     database.pragma('foreign_keys = ON');
-    const revision = Number((database.prepare('SELECT max(version) AS value FROM schema_migrations').get() as { value: number | null }).value);
-    if (revision !== SQLITE_SCHEMA_REVISION) throw new Error('Import candidate schema revision is unsupported');
-    const candidateMatchesBase = plan.target.absent
-      ? Object.values(currentBaselineManifest(database)).every((rows) => rows.length === 0)
-      : currentLogicalFingerprint(database) === plan.target.logicalFingerprint;
-    if (!candidateMatchesBase) throw new Error('Import candidate does not match the target base');
-    return database.transaction(() => writeCandidateTransaction(database, plan, inspected.dataset, options.importedAt))();
+    return database.transaction(() => {
+      const revision = Number((database.prepare('SELECT max(version) AS value FROM schema_migrations').get() as { value: number | null }).value);
+      if (revision !== SQLITE_SCHEMA_REVISION) throw new Error('Import candidate schema revision is unsupported');
+      assertUnmergedImportTargets(database, plan.projectMappings);
+      const candidateMatchesBase = plan.target.absent
+        ? Object.values(currentBaselineManifest(database)).every((rows) => rows.length === 0)
+        : currentLogicalFingerprint(database) === plan.target.logicalFingerprint;
+      if (!candidateMatchesBase) throw new Error('Import candidate does not match the target base');
+      return writeCandidateTransaction(database, plan, inspected.dataset, options.importedAt);
+    }).immediate();
   } finally {
     database.close();
   }
