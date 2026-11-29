@@ -18,6 +18,7 @@ Preceding question (verbatim): "De que se trataba la proteccion al guardar entre
 - Plan review round 1 (Oracle, REJECT, valid verdict): all four save branches can run admission before their first write and rejection can be zero-row. Blockers: (1) the intent rules disagreed (the delta let `create` authorize an existing foreign project; Decisions exempted an unregistered pinned key, which would let an implicit first save on a fresh clone create evidence that later blocks fingerprint binding); (2) the production child client throws on MCP `isError` and OpenCode rewrites it as a retryable `tool_request_failed`, hiding the admission codes; (3) a static launch pin goes stale in the same directory (e.g., `git init` turns a path key into a Git key; an initially unresolved identity leaves the guard off after it resolves). Repaired: one existence × pin × intent matrix with no pinned-unregistered exception (unknown keys always need `create`; registered foreign needs `foreign`); S-3 surfaces the two admission errors as bounded non-retryable results on both hosts, verified through the production child client; hosts re-resolve local identity before each forwarded call and replace the child when the pin changes (including absent ↔ resolved), clearing any inherited pin.
 - Plan review round 2 (Oracle, REJECT, valid verdict): matrix and native error findings resolved. Remaining: per-call rotation contradicts Pi, whose lifecycle binds `state.project` at session_start for the whole run; rotating Pi's pin after a `git init` would reject saves to the verified run project, and redirecting its lifecycle could leave the original session unfinalized. Repaired: host-specific pin lifetimes — OpenCode keeps per-call re-resolution and child replacement (its lifecycle resolves at each dispatch); Pi pins the project verified at session_start for the whole run, replaces the child only at a new run's session_start when the pin changes, and reports in-run directory drift with a bounded diagnostic without changing the pin or lifecycle.
 - Plan review round 3 (Oracle, OKAY, valid verdict): Pi/OpenCode pin lifetimes resolved; no regressions.
+- S-1 done: optional `policy?: ProjectAdmissionPolicy` ({intent?, workspaceProjectKey?}) on save/submitObservation/reviewObservation/promoteObservation; `ProjectAdmissionError` with `code` project_not_found|project_mismatch (fixed messages, no key echo); 56 new tests; memory-core 552 passed.
 
 ## Specs
 
@@ -66,7 +67,7 @@ Preceding question (verbatim): "De que se trataba la proteccion al guardar entre
 
 Approach: add a read-only admission check to the service save operations (policy object passed explicitly; absent policy = current behavior), evaluated inside each transaction before `ensureProject`; wire the MCP handler to always pass the policy with `project_intent` and the env-pinned workspace key, validating the env at server startup; have Pi and OpenCode set the env on child launch from their resolved local identity; then guidance and docs. TDD per unit, then `simplify`. Broader checks: `pnpm run build`, suite excluding the two packed smoke files, packed smoke separately with `--maxWorkers 1`, `pnpm run integration:verify`.
 
-- [ ] S-1: Service-level project admission policy for save operations
+- [x] S-1: Service-level project admission policy for save operations
   - Outcome: four save operations honor an explicit admission policy per S-1 with zero side effects on rejection
   - Known entrypoints: src/memory-core/service.ts (save ~592-654, submitObservation ~663, reviewObservation ~753, promoteObservation ~786-810), src/memory-core/sqlite/ledger.ts (resolveProjectIdentityKey ~54-62, ensureProject ~269-315), src/memory-core/contracts.ts (save input types), tests/memory-core/project-identity.test.ts, tests/memory-core/project-merge.test.ts
   - SKILLS: tdd C:\Users\EremesNG\.pi\agent\skills\tdd\SKILL.md; SQLite C:\DEV\Proyectos\Webstorm\thoth-mem\.agents\skills\sqlite\SKILL.md; simplify C:\Users\EremesNG\.pi\agent\skills\simplify\SKILL.md
@@ -79,7 +80,7 @@ Approach: add a read-only admission check to the service save operations (policy
   - Focused check and PASS evidence: `pnpm vitest run tests/memory-core --maxWorkers 3 --testTimeout 40000` passes
   - Return milestone: memory-core tests green
   - Stop / reassessment: a branch cannot evaluate the policy before its first write without restructuring shared transaction helpers
-  - Commit: PENDING
+  - Commit: d902210
 - [ ] S-2: MCP `project_intent`, env workspace pin, bounded rejections and re-pinned budgets
   - Outcome: `mem_save` handler always applies the policy; server reads and validates `THOTH_MEM_WORKSPACE_PROJECT_KEY`; tests updated
   - Known entrypoints: src/tools/index.ts (save branches ~143-155, ~389-419, ~485-499; error envelope ~254-255), src/server.ts (~16-50), tests/tools/mcp.test.ts, tests/tools/connection-session.test.ts, tests/tools/published-schema.test.ts, tests/tools/tool-budget.test.ts, tests/integration.test.ts, tests/integration/mcp-stdin-eof.test.ts, tests/integration/pi-tool-budget.test.ts, docs/agent/testing.md
