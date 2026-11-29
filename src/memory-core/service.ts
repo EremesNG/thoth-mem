@@ -28,6 +28,7 @@ import {
   type PromoteObservationResult,
   type RecallItem,
   type RecallResult,
+  type RecallScope,
   type ReviewObservationInput,
   type ReviewObservationResult,
   type SaveMemoryInput,
@@ -48,8 +49,8 @@ import { canonicalizeObservation, canonicalizeObservationReview, insertObservati
 import { sanitizePrivateContent } from './privacy.js';
 import { canonicalizeSessionSummary, insertSessionSummaryProjection, sessionSummaryFromId } from './session-summaries.js';
 import { buildDerivedSessionSummary, deriveSessionSummary, parseHostCompactionClaims } from './session-summary-derivation.js';
-import { DEFAULT_LEXICAL_QUERY_STRATEGY, STABLE_LEXICAL_QUERY_STRATEGY, buildFtsQueryPlan, surgicalSnippet, surgicalSnippetWithMetrics, type LexicalQueryStrategyId } from './sqlite/fts.js';
-import { appendSessionEvent, ensureProject, ensureSession, eventForEvidence, evidenceFromRow, hashContent, hydrateMemoryRows, listProjectMergeCandidates, memoryFromRow, now, previousSessionByActivity, projectIdentityFromId, projectReadScope, projectSessionFilter, resolveProjectIdentityKey, resolveProjectMergeSelector, resolveSession, sessionActivityWatermark, stableUuid, type ProjectMergeCandidate, type StoredProjectIdentity } from './sqlite/ledger.js';
+import { DEFAULT_LEXICAL_QUERY_STRATEGY, STABLE_LEXICAL_QUERY_STRATEGY, buildFtsQueryPlan, surgicalSnippet, surgicalSnippetWithMetrics, type LexicalQueryPlan, type LexicalQueryStrategyId } from './sqlite/fts.js';
+import { appendSessionEvent, canonicalProjectId, ensureProject, ensureSession, eventForEvidence, evidenceFromRow, hashContent, hydrateMemoryRows, listProjectMergeCandidates, memoryFromRow, now, previousSessionByActivity, projectGroupIds, projectIdReadScope, projectIdentityFromId, projectReadScope, projectSessionFilter, resolveProjectIdentityKey, resolveProjectMergeSelector, resolveSession, sessionActivityWatermark, stableUuid, type ProjectMergeCandidate, type StoredProjectIdentity } from './sqlite/ledger.js';
 import { ensureBackup, migrateCurrentSchema, MigrationError, SQLITE_SCHEMA_REVISION, type MigrationBackup, type MigrationReport } from './sqlite/migrations.js';
 import { fuseLexicalRanks } from './retrieval/rank-fusion.js';
 import { ProjectionRegistry } from './retrieval/projections.js';
@@ -91,7 +92,7 @@ export interface RecallDiagnostic {
   };
 }
 interface ServiceOptions { databasePath: string; readonly?: boolean; requireExisting?: boolean; requireCurrent?: boolean; recallObserver?: (observation: RecallDiagnostic) => void }
-interface RecallInput { projectKey: string; query: string; mode?: 'compact' | 'context'; history?: boolean; budgetChars?: number; limit?: number; correlationId?: string; lexicalStrategy?: LexicalQueryStrategyId }
+interface RecallInput { projectKey: string; query: string; mode?: 'compact' | 'context'; history?: boolean; budgetChars?: number; limit?: number; correlationId?: string; lexicalStrategy?: LexicalQueryStrategyId; scope?: RecallScope }
 interface ContextInput { projectKey: string; rootSessionKey?: string; harness?: LifecycleInput['harness']; budgetChars?: number; correlationId?: string }
 type ContextSelection = 'explicit' | 'recovery';
 export interface RetrievalTelemetry { stage: 'compact' | 'context' | 'full_fetch'; finalized: boolean; escalated: boolean; avoided: boolean; full_fetches: 0 | 1; avoided_full_fetches: 0 | 1 }
@@ -852,25 +853,137 @@ export class MemoryService {
   }
 
   recall(input: RecallInput): RecallResult {
+    // Resolve, rank, and label against one snapshot even if another process merges projects.
+    return input.scope === undefined ? this.recallInScope(input) : this.database.transaction(() => this.recallInScope(input))();
+  }
+
+  private recallInScope(input: RecallInput): RecallResult {
     const totalStart = performance.now();
     const strategyId = input.lexicalStrategy ?? DEFAULT_LEXICAL_QUERY_STRATEGY;
     const limit = input.limit ?? 10;
     const plan = buildFtsQueryPlan(input.query, strategyId);
-    const stages: RecallDiagnosticStage[] = [];
     const exactStart = performance.now();
     const project = resolveProjectIdentityKey(this.database, input.projectKey);
-    const requested = Math.max(64, Math.min(input.budgetChars ?? (input.mode === 'context' ? 4000 : 1200), 20_000));
+    const scoped = input.scope !== undefined;
+    const budget = Math.min(input.budgetChars ?? (input.mode === 'context' ? 4000 : 1200), 20_000);
+    const requested = scoped ? Math.max(0, Math.floor(budget)) : Math.max(64, budget);
     const correlationId = input.correlationId ?? randomUUID();
-    if (!project) {
-      stages.push({ kind: 'exact', executed: true, elapsedMs: performance.now() - exactStart, rows: 0 });
-      stages.push({ kind: 'strict', executed: false, elapsedMs: 0, rows: 0, reason: 'project_not_found' });
-      stages.push({ kind: 'relaxed', executed: false, elapsedMs: 0, rows: 0, reason: 'project_not_found' });
-      stages.push({ kind: 'post_query', executed: false, elapsedMs: 0, rows: 0, reason: 'project_not_found' });
+    if (!project && !scoped) {
+      const stages: RecallDiagnosticStage[] = [
+        { kind: 'exact', executed: true, elapsedMs: performance.now() - exactStart, rows: 0 },
+        { kind: 'strict', executed: false, elapsedMs: 0, rows: 0, reason: 'project_not_found' },
+        { kind: 'relaxed', executed: false, elapsedMs: 0, rows: 0, reason: 'project_not_found' },
+        { kind: 'post_query', executed: false, elapsedMs: 0, rows: 0, reason: 'project_not_found' },
+      ];
       const result = { items: [], budget: measure(requested, 0, 0, 0), lanes: { lexical: 'ready' as const, ...this.projections.effectiveStates() }, warnings: [], correlationId };
       this.recallObserver?.({ strategyId, configHash: plan?.configHash ?? null, planHash: plan?.planHash ?? null, totalElapsedMs: performance.now() - totalStart, stages, work: { rankedFtsRows: 0, fusedLexicalRows: 0, hydratedMemoryRows: 0, hydratedEvidenceLinks: 0, memoryHydrationStatements: 0, evidenceHydrationStatements: 0, snippetTokenChecks: 0, returnedRows: 0, sourceChars: 0, evidenceChars: 0, returnedChars: 0 }, result: { requestedLimit: limit, maxLexicalResults: plan?.maxLexicalResults ?? null, returnedCount: 0, budget: result.budget } });
       return result;
     }
-    const scope = projectReadScope(this.database, project.id);
+    const currentIds = project ? projectGroupIds(this.database, project.id) : [];
+    const warnings: string[] = [];
+    const foreignScope = input.scope === 'all'
+      ? projectIdReadScope(currentIds, true)
+      : input.scope === undefined ? undefined : this.namedRecallScope(input.scope.projects, project?.id, warnings);
+    const current = project ? this.rankRecallPool(input, plan, limit, projectIdReadScope(currentIds), exactStart) : undefined;
+    const foreign = foreignScope ? this.rankRecallPool(input, plan, limit, foreignScope, performance.now()) : undefined;
+    const stages = current?.stages ?? foreign?.stages ?? [];
+    if (current && foreign) {
+      for (const [index, stage] of stages.entries()) {
+        const other = foreign.stages[index]!;
+        stage.elapsedMs += other.elapsedMs;
+        stage.rows += other.rows;
+        stage.executed ||= other.executed;
+        if (stage.executed) delete stage.reason;
+      }
+    }
+
+    const postStart = performance.now();
+    const currentRows = current?.rows ?? [];
+    const foreignRows = foreign?.rows ?? [];
+    const rankedRows = [...currentRows, ...foreignRows];
+    const rankedFtsRows = (current?.rankedFtsRows ?? 0) + (foreign?.rankedFtsRows ?? 0);
+    const fusedLexicalRows = rankedRows.filter((row) => row.lane === 'lexical').length;
+    const selectedIds = rankedRows.map((row) => String(row.id));
+    const selectedRows = selectedIds.length === 0
+      ? []
+      : this.database.prepare(`SELECT * FROM memories WHERE id IN (${selectedIds.map(() => '?').join(',')})`).all(...selectedIds) as Array<Record<string, unknown>>;
+    const hydration = hydrateMemoryRows(this.database, selectedRows);
+    const sourceChars = selectedRows.reduce((sum, row) => sum + String(row.content).length, 0);
+    const evidenceChars = hydration.evidenceChars;
+    const currentItems: RecallItem[] = [];
+    const foreignItems: RecallItem[] = [];
+    const labels = new Map<string, NonNullable<RecallItem['project']>>();
+    let snippetTokenChecks = 0;
+
+    const labelFor = (id: string): NonNullable<RecallItem['project']> => {
+      const cached = labels.get(id);
+      if (cached) return cached;
+      const { key, name } = projectIdentityFromId(this.database, canonicalProjectId(this.database, id));
+      const label = { key, name };
+      labels.set(id, label);
+      return label;
+    };
+    const deliver = (rows: typeof rankedRows, items: RecallItem[], quota: number, remaining: number): number => {
+      while (items.length < quota && items.length < rows.length) {
+        if (remaining < 32) break;
+        const row = rows[items.length]!;
+        const record = hydration.records.get(String(row.id));
+        if (!record) throw new Error('Ranked memory disappeared during hydration');
+        const allowance = Math.min(remaining, input.mode === 'context' ? 1000 : 240);
+        const { snippet, tokenChecks } = surgicalSnippetWithMetrics(record.content, input.query, allowance);
+        snippetTokenChecks += tokenChecks;
+        remaining -= snippet.length;
+        items.push({ id: record.id, title: record.title, kind: record.kind, topicKey: record.topicKey, outcome: record.outcome, status: record.status, snippet, ...(input.mode === 'context' ? { content: snippet } : {}), score: Number(row.raw_score) + (record.status === 'current' ? 1 : 0) + (record.outcome === 'failed' ? -0.25 : 0), scoreComponents: { exact: row.lane === 'structured' ? 1 : 0, lexical: Number(row.raw_score), temporal: record.status === 'current' ? 1 : 0 }, lane: row.lane as RecallItem['lane'], evidenceIds: record.evidenceIds, ...(scoped ? { project: labelFor(record.projectId) } : {}) });
+      }
+      return remaining;
+    };
+    if (!scoped || foreignRows.length === 0 || (limit === 1 && currentRows.length > 0)) {
+      deliver(currentRows, currentItems, currentRows.length, requested);
+    } else if (currentRows.length === 0) {
+      deliver(foreignRows, foreignItems, limit, requested);
+    } else {
+      const currentQuota = Math.ceil(limit / 2);
+      const currentBudget = Math.ceil(requested / 2);
+      const currentSpare = deliver(currentRows, currentItems, currentQuota, currentBudget);
+      const foreignSpare = deliver(foreignRows, foreignItems, limit - currentQuota, requested - currentBudget);
+      // Reserve both initial shares before either pool borrows. Resume at the next ranked item.
+      const spare = deliver(currentRows, currentItems, limit - foreignItems.length, currentSpare + foreignSpare);
+      deliver(foreignRows, foreignItems, limit - currentItems.length, spare);
+    }
+    const items = [...currentItems, ...foreignItems];
+    const returned = items.reduce((sum, item) => sum + item.snippet.length, 0);
+    if (scoped && items.length === 0) warnings.unshift('budget_exhausted');
+    if (returned < sourceChars) warnings.unshift('payload_truncated');
+    const result = { items, budget: measure(requested, sourceChars, evidenceChars, returned), lanes: { lexical: 'ready' as const, ...this.projections.effectiveStates() }, warnings, correlationId };
+    stages.push({ kind: 'post_query', executed: true, elapsedMs: performance.now() - postStart, rows: rankedRows.length });
+    this.recallObserver?.({
+      strategyId,
+      configHash: plan?.configHash ?? null,
+      planHash: plan?.planHash ?? null,
+      totalElapsedMs: performance.now() - totalStart,
+      stages,
+      work: { rankedFtsRows, fusedLexicalRows, hydratedMemoryRows: selectedRows.length, hydratedEvidenceLinks: hydration.evidenceLinks, memoryHydrationStatements: selectedRows.length > 0 ? 1 : 0, evidenceHydrationStatements: selectedRows.length > 0 ? 1 : 0, snippetTokenChecks, returnedRows: items.length, sourceChars, evidenceChars, returnedChars: returned },
+      result: { requestedLimit: limit, maxLexicalResults: plan?.maxLexicalResults ?? null, returnedCount: items.length, budget: result.budget },
+    });
+    return result;
+  }
+
+  private namedRecallScope(keys: string[], currentId: string | undefined, warnings: string[]) {
+    if (!Array.isArray(keys) || keys.length < 1 || keys.length > 10 || keys.some((key) => typeof key !== 'string')) {
+      throw new Error('scope.projects must contain 1 to 10 project keys');
+    }
+    const canonicalIds = new Set<string>();
+    for (const key of new Set(keys)) {
+      const project = resolveProjectIdentityKey(this.database, key);
+      if (!project) warnings.push(`project_not_found:${key}`);
+      else if (project.id !== currentId) canonicalIds.add(project.id);
+    }
+    if (canonicalIds.size === 0) return undefined;
+    return projectIdReadScope([...canonicalIds].flatMap((id) => projectGroupIds(this.database, id)));
+  }
+
+  private rankRecallPool(input: RecallInput, plan: LexicalQueryPlan | null, limit: number, scope: ReturnType<typeof projectReadScope>, exactStart: number) {
+    const stages: RecallDiagnosticStage[] = [];
     const projectFilter = scope.where('m.project_id');
     const exact = this.database.prepare(`SELECT m.id,m.created_at,1000 AS raw_score,'structured' AS lane FROM memories m WHERE ${projectFilter} AND (m.id=? OR m.topic_key=?) ${input.history ? '' : "AND m.status='current'"} ORDER BY m.created_at DESC,m.id ASC LIMIT ?`).all(scope.parameter, input.query, input.query, limit) as Array<Record<string, unknown>>;
     stages.push({ kind: 'exact', executed: true, elapsedMs: performance.now() - exactStart, rows: exact.length });
@@ -880,7 +993,7 @@ export class MemoryService {
       unique.set(String(row.id), row);
     }
     let rankedFtsRows = 0;
-    if (plan?.fusion && strategyId === STABLE_LEXICAL_QUERY_STRATEGY) {
+    if (plan?.fusion && plan.strategyId === STABLE_LEXICAL_QUERY_STRATEGY) {
       this.stableLexicalRanker.beginQuery(input.query);
       const exactIds = [...unique.keys()];
       const lexicalLimit = Math.min(limit - unique.size, plan.maxLexicalResults ?? limit);
@@ -991,43 +1104,7 @@ export class MemoryService {
         }
       }
     }
-    const postStart = performance.now();
-    const rankedRows = [...unique.values()];
-    const fusedLexicalRows = rankedRows.filter((row) => row.lane === 'lexical').length;
-    const selectedIds = rankedRows.map((row) => String(row.id));
-    const selectedRows = selectedIds.length === 0
-      ? []
-      : this.database.prepare(`SELECT * FROM memories WHERE id IN (${selectedIds.map(() => '?').join(',')})`).all(...selectedIds) as Array<Record<string, unknown>>;
-    const hydration = hydrateMemoryRows(this.database, selectedRows);
-    const sourceChars = selectedRows.reduce((sum, row) => sum + String(row.content).length, 0);
-    const evidenceChars = hydration.evidenceChars;
-    let remaining = requested;
-    const items: RecallItem[] = [];
-    let snippetTokenChecks = 0;
-    for (const row of rankedRows) {
-      if (remaining < 32) break;
-      const record = hydration.records.get(String(row.id));
-      if (!record) throw new Error('Ranked memory disappeared during hydration');
-      const allowance = Math.min(remaining, input.mode === 'context' ? 1000 : 240);
-      const snippetResult = surgicalSnippetWithMetrics(record.content, input.query, allowance);
-      const snippet = snippetResult.snippet;
-      snippetTokenChecks += snippetResult.tokenChecks;
-      remaining -= snippet.length;
-      items.push({ id: record.id, title: record.title, kind: record.kind, topicKey: record.topicKey, outcome: record.outcome, status: record.status, snippet, ...(input.mode === 'context' ? { content: snippet } : {}), score: Number(row.raw_score) + (record.status === 'current' ? 1 : 0) + (record.outcome === 'failed' ? -0.25 : 0), scoreComponents: { exact: row.lane === 'structured' ? 1 : 0, lexical: Number(row.raw_score), temporal: record.status === 'current' ? 1 : 0 }, lane: row.lane as RecallItem['lane'], evidenceIds: record.evidenceIds });
-    }
-    const returned = items.reduce((sum, item) => sum + item.snippet.length, 0);
-    const result = { items, budget: measure(requested, sourceChars, evidenceChars, returned), lanes: { lexical: 'ready' as const, ...this.projections.effectiveStates() }, warnings: returned < sourceChars ? ['payload_truncated'] : [], correlationId };
-    stages.push({ kind: 'post_query', executed: true, elapsedMs: performance.now() - postStart, rows: rankedRows.length });
-    this.recallObserver?.({
-      strategyId,
-      configHash: plan?.configHash ?? null,
-      planHash: plan?.planHash ?? null,
-      totalElapsedMs: performance.now() - totalStart,
-      stages,
-      work: { rankedFtsRows, fusedLexicalRows, hydratedMemoryRows: selectedRows.length, hydratedEvidenceLinks: hydration.evidenceLinks, memoryHydrationStatements: selectedRows.length > 0 ? 1 : 0, evidenceHydrationStatements: selectedRows.length > 0 ? 1 : 0, snippetTokenChecks, returnedRows: items.length, sourceChars, evidenceChars, returnedChars: returned },
-      result: { requestedLimit: limit, maxLexicalResults: plan?.maxLexicalResults ?? null, returnedCount: items.length, budget: result.budget },
-    });
-    return result;
+    return { rows: [...unique.values()], rankedFtsRows, stages };
   }
 
   get(input: { id: string; history?: boolean }): { record: MemoryRecord | EvidenceRecord | SessionSummaryRecord | ObservationRecord; lineage: Array<MemoryRecord | SessionSummaryRecord | ObservationRecord> } {
