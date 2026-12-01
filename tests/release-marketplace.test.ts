@@ -144,7 +144,7 @@ describe('thoth-mem marketplace publication', () => {
     expect(setupAction).toContain('uses: actions/setup-node@v6');
     expect(setupAction).toContain('pnpm install --frozen-lockfile');
     expect(setupNpm).toBeGreaterThan(setupNode);
-    expect(workflow.slice(setupNode, setupNpm)).toContain('node-version: 22.14');
+    expect(workflow.slice(setupNode, setupNpm)).toContain('node-version: 22.19');
     expect(npmPublish).toBeGreaterThan(setupNpm);
     expect(createRelease).toBeGreaterThan(npmPublish);
     expect(createToken).toBeGreaterThan(createRelease);

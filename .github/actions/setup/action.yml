@@ -3,7 +3,7 @@ description: Install pinned runtimes and frozen workspace dependencies
 inputs:
   node-version:
     description: Node.js version
-    default: '22.13'
+    default: '22.19'
   registry-url:
     description: Optional npm registry for publication
     default: ''
