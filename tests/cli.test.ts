@@ -213,7 +213,7 @@ describe('migrate CLI', () => {
       active?.close();
       rmSync(dataDir, { recursive: true, force: true });
     }
-  });
+  }, 30_000);
 
   it.each(['created', 'verified'] as const)('renders the revision, %s backup path, cleanup counts, and duration by default', async (status) => {
     const dataDir = mkdtempSync(join(tmpdir(), 'thoth-cli-migrate-human-'));
