@@ -1,6 +1,6 @@
 {
   "name": "thoth-mem",
-  "version": "0.8.1",
+  "version": "0.8.2",
   "description": "Local-first persistent memory for Codex coding sessions.",
   "author": {
     "name": "thoth-mem contributors"
