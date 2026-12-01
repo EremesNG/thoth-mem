@@ -451,7 +451,7 @@ function registerOpenCodeFixtureProject(dataDir: string, key: string) {
 }
 
 describe('OpenCode workspace pin', () => {
-  it('reports a stale supersedes_id as non-retryable with the server message', async () => {
+  it('reports a stale supersedes_id as non-retryable with the winner and read guidance', async () => {
     const root = mkdtempSync(join(tmpdir(), 'thoth-opencode-stale-save-'));
     const fixture = lifecycleFixture();
     fixture.context.location.directory = root;
@@ -468,10 +468,14 @@ describe('OpenCode workspace pin', () => {
       const first = await saveTopic('Result: Use the initial build policy.');
       expect(first).toMatchObject({ data: { memory: { id: expect.any(String) } } });
       const oldId = (first as { data: { memory: { id: string } } }).data.memory.id;
-      await expect(saveTopic('Result: Use the revised build policy.', oldId)).resolves.toMatchObject({ data: { memory: { id: expect.any(String) } } });
+      const winner = await saveTopic('Result: Use the revised build policy.', oldId);
+      expect(winner).toMatchObject({ data: { memory: { id: expect.any(String) } } });
+      const winnerId = (winner as { data: { memory: { id: string } } }).data.memory.id;
       await expect(saveTopic('Result: Replace an outdated build policy.', oldId)).resolves.toEqual({
         schema: 'thoth-mem.mcp.error', error: {
-          code: 'invalid_request', message: 'Supersedes ID must name the current project-group topic winner', retryable: false,
+          code: 'invalid_request',
+          message: `Supersedes ID must name the current project-group topic winner ${winnerId}; read it with mem_get before superseding.`,
+          retryable: false,
         },
       });
     } finally { await cleanup?.(); rmSync(root, { recursive: true, force: true }); }

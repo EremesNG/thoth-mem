@@ -297,7 +297,9 @@ function supersedeCurrentTopic(
   const winner = topicKey === null ? undefined : database.prepare<[string, string], { id: string }>(`
     SELECT id FROM memories WHERE ${scope.where('project_id')} AND topic_key=? AND status='current'
   `).get(scope.parameter, topicKey);
-  if (winner && requestedId && winner.id !== requestedId) throw new Error('Supersedes ID must name the current project-group topic winner');
+  if (winner && requestedId && winner.id !== requestedId) {
+    throw new Error(`Supersedes ID must name the current project-group topic winner ${winner.id}; read it with mem_get before superseding.`);
+  }
   const id = winner?.id ?? requestedId;
   if (!id) return null;
   const changed = database.prepare(`

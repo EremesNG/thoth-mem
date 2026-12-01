@@ -189,18 +189,40 @@ describe('merged project writes and replays', () => {
       expect(service.get({ id: promoted.memory.id }).record).toMatchObject({ projectId: original.candidate.projectId, status: 'superseded' });
     } finally { service.close(); }
   });
-  it('supersedes the source-owned winner with a canonical write, retaining its ownership and lineage', () => {
-    const { service, merge } = fixture();
+  it('identifies the source-owned topic winner without exposing an unrelated project ID or persisting rejected evidence', () => {
+    const { service, merge, inspect } = fixture();
     try {
       const source = service.save({ project: from, evidence: evidence('source'), memory: decision('source') });
       const target = service.save({ project: into, evidence: evidence('target') });
       const other = service.save({ project: control, evidence: evidence('unrelated'), memory: decision('unrelated') });
       merge();
+      const rejected = { project: into, evidence: evidence('rejected'), memory: { ...decision('rejected'), supersedesId: other.memory!.id } };
+      expect(() => service.save(rejected)).toThrow(new Error(
+        `Supersedes ID must name the current project-group topic winner ${source.memory!.id}; read it with mem_get before superseding.`,
+      ));
+      inspect((database) => {
+        expect(database.prepare('SELECT id FROM evidence WHERE content=?').get(rejected.evidence.content)).toBeUndefined();
+      });
       const next = service.save({ project: into, evidence: evidence('canonical'), memory: decision('canonical') });
       expect(next.memory).toMatchObject({ projectId: target.projectId, supersedesId: source.memory!.id });
       expect(service.get({ id: source.memory!.id }).record).toMatchObject({ projectId: source.projectId, status: 'superseded' });
       expect(service.get({ id: other.memory!.id }).record).toMatchObject({ status: 'current' });
       expect(service.recall({ projectKey: from.key, query: 'group-topic' }).items.map(({ id }) => id)).toEqual([next.memory!.id]);
+    } finally { service.close(); }
+  });
+
+  it('keeps the supersession error generic when the project group has no current topic winner', () => {
+    const { service, merge } = fixture();
+    try {
+      const prior = service.save({ project: from, evidence: evidence('source'), memory: decision('source') });
+      service.retract({ id: prior.memory!.id, evidence: evidence('retraction') });
+      service.save({ project: into, evidence: evidence('target') });
+      const other = service.save({ project: control, evidence: evidence('unrelated'), memory: decision('unrelated') });
+      merge();
+      for (const supersedesId of ['missing', prior.memory!.id, other.memory!.id]) {
+        expect(() => service.save({ project: into, evidence: evidence('rejected'), memory: { ...decision('rejected'), supersedesId } }))
+          .toThrow(new Error('Superseded memory is not current in this project group'));
+      }
     } finally { service.close(); }
   });
 
