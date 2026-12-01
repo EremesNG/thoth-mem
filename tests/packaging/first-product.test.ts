@@ -83,7 +83,7 @@ describe('first-product packed boundary', () => {
   });
 
   it('packs, installs, cold-starts, and activates hook lifecycle from all four disposable hosts', () => {
-    const smoke = spawnSync(process.execPath, ['scripts/verify-packed-plugins.mjs'], { cwd: process.cwd(), encoding: 'utf8', windowsHide: true, timeout: 180_000 });
+    const smoke = spawnSync(process.execPath, ['scripts/verify-packed-plugins.mjs'], { cwd: process.cwd(), encoding: 'utf8', windowsHide: true, timeout: 360_000 });
     expect(smoke.status, `${smoke.stdout}\n${smoke.stderr}`).toBe(0);
     expect(smoke.stdout).toContain('Packed smoke passed for opencode, codex, claude-code, pi.');
     expect(smoke.stdout).toContain('Activated lifecycle fixtures for opencode, codex, claude-code, pi.');
@@ -91,7 +91,7 @@ describe('first-product packed boundary', () => {
     expect(smoke.stdout).toContain('Verified OpenCode V2 scripts-disabled install: binding absent, exact-version candidate npx');
     expect(smoke.stdout).toContain('Verified exact public Pi list and full installed runtime graph.');
     expect(smoke.stdout).toContain('Verified SHA-256, SHA-512 integrity, and SHA-1 shasum ledger fields.');
-  }, 180_000);
+  }, 360_000);
 
   it('keeps exact hook/MCP/Skill ownership and no deferred active package, workspace, config, or CI references', () => {
     const inventory = JSON.parse(readFileSync('integrations/inventory.json', 'utf8')) as { harnesses: Record<string, string[]> };

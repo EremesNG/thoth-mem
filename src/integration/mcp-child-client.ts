@@ -5,6 +5,7 @@ import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
 
 import { ProjectAdmissionError } from '../memory-core/contracts.js';
+import { sanitizePrivateContent } from '../memory-core/privacy.js';
 import type { MemoryToolName } from '../tools/index.js';
 
 const DEFAULT_TIMEOUT_MS = 5_000;
@@ -85,21 +86,33 @@ export function createWorkspaceMcpClient(createClient: (projectKey: string | und
   };
 }
 
-export function projectAdmissionEnvelope(result: Record<string, unknown>) {
-  const payload = result.structuredContent;
-  if (result.isError !== true || !payload || typeof payload !== 'object' || !('schema' in payload)
-    || payload.schema !== 'thoth-mem.mcp.error' || !('error' in payload)) return undefined;
-  const error = payload.error;
-  if (!error || typeof error !== 'object' || !('code' in error) || !('retryable' in error) || error.retryable !== false) return undefined;
-  const { code } = error;
-  if (code !== 'project_not_found' && code !== 'project_mismatch') return undefined;
-  // Only fixed admission messages cross this boundary, not arbitrary MCP text.
-  return { schema: payload.schema, error: { code, message: new ProjectAdmissionError(code).message, retryable: false } };
+function boundErrorMessage(message: string): string {
+  return Array.from(message).slice(0, 300).join('');
+}
+
+function asRecord(value: unknown): Record<string, unknown> | undefined {
+  return value && typeof value === 'object' && !Array.isArray(value) ? value as Record<string, unknown> : undefined;
+}
+
+export function mcpToolErrorEnvelope(result: Record<string, unknown>) {
+  if (result.isError !== true) return undefined;
+  const payload = asRecord(result.structuredContent);
+  if (payload?.schema !== 'thoth-mem.mcp.error') return undefined;
+  const error = asRecord(payload.error);
+  if (!error) return undefined;
+  const { code, message, retryable } = error;
+  if (typeof code !== 'string' || !/^[A-Za-z0-9_.-]{1,100}$/u.test(code)
+    || typeof message !== 'string' || typeof retryable !== 'boolean') return undefined;
+  // Keep the fixed admission messages. Normalize controls before credential redaction.
+  const safeMessage = code === 'project_not_found' || code === 'project_mismatch'
+    ? new ProjectAdmissionError(code).message
+    : boundErrorMessage(sanitizePrivateContent(message.replace(/[\p{Cc}\p{Bidi_Control}]/gu, ' ')).trimStart()).trimEnd();
+  return { schema: payload.schema, error: { code, message: safeMessage || 'Memory tool returned an error.', retryable } };
 }
 
 function boundedError(error: unknown, options: McpChildClientOptions): Error {
   const message = error instanceof Error ? error.message : String(error);
-  const bounded = `${options.errorPrefix}: ${Array.from(message).slice(0, 300).join('')}`;
+  const bounded = `${options.errorPrefix}: ${boundErrorMessage(message)}`;
   if (error instanceof McpChildStartupTimeoutError) {
     return options.startupTimeoutError?.(bounded) ?? new McpChildStartupTimeoutError(bounded);
   }
@@ -230,11 +243,11 @@ export function createMcpChildClient(options: McpChildClientOptions): McpChildCl
         const value = await timed(active.callTool(name, arguments_, signal), signal);
         const serialized = JSON.stringify(value);
         if (Buffer.byteLength(serialized, 'utf8') > maxOutputBytes) throw new Error('response exceeded output limit');
-        if (!value || typeof value !== 'object' || Array.isArray(value)) throw new Error('response envelope is invalid');
-        const record = value as Record<string, unknown>;
+        const record = asRecord(value);
+        if (!record) throw new Error('response envelope is invalid');
         if (record.isError === true) {
-          const admission = name === 'mem_save' ? projectAdmissionEnvelope(record) : undefined;
-          if (admission) return { isError: true, structuredContent: admission, content: [{ type: 'text', text: JSON.stringify(admission) }] };
+          const envelope = mcpToolErrorEnvelope(record);
+          if (envelope) return { isError: true, structuredContent: envelope, content: [{ type: 'text', text: JSON.stringify(envelope) }] };
           const text = Array.isArray(record.content) && typeof (record.content[0] as { text?: unknown } | undefined)?.text === 'string'
             ? String((record.content[0] as { text: string }).text)
             : 'memory tool returned an error';

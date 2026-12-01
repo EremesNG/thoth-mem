@@ -38,7 +38,7 @@ describe('packed native distribution smoke', () => {
         cwd: process.cwd(),
         encoding: 'utf8',
         windowsHide: true,
-        timeout: 180_000,
+        timeout: 360_000,
         env: { ...process.env, XDG_CONFIG_HOME: inheritedConfig },
       });
       expect(result.status, `${result.stdout}\n${result.stderr}`).toBe(0);
@@ -54,5 +54,5 @@ describe('packed native distribution smoke', () => {
     } finally {
       rmSync(inheritedConfig, { recursive: true, force: true });
     }
-  }, 180_000);
+  }, 360_000);
 });

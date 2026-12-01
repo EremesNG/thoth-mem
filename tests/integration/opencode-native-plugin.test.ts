@@ -210,13 +210,18 @@ describe('native OpenCode V2 entry', () => {
       .mockResolvedValueOnce({ content: [{ type: 'text', text: 'x'.repeat(15_000) }, { type: 'text', text: 'y'.repeat(15_000) }] })
       .mockRejectedValueOnce(new Error('secret child stack and database path'))
       .mockResolvedValueOnce({ structuredContent: { data: 'reconnected' } });
+    const client = createMcpChildClient({
+      command: 'node', args: [], clientIdentity: { name: 'test-host', version: '1' }, nativeHost: 'opencode',
+      label: 'test MCP', errorPrefix: 'test bridge failed', diagnosticPrefix: 'test_mcp',
+      connect: async () => ({ callTool, close: async () => undefined }),
+    });
     const context = fakeContext();
     const tools: Info[] = [];
     vi.mocked(context.tool.transform).mockImplementation(async (transform) => {
       transform({ add: (tool: Info) => tools.push(tool) } as ToolEditor);
       return { dispose: async () => undefined };
     });
-    const cleanup = await createThothMemPlugin({ client: { callTool, close: async () => undefined } }).setup(context);
+    const cleanup = await createThothMemPlugin({ client }).setup(context);
     const caller = { signal: new AbortController().signal, sessionID: 'root' } as ToolContext;
     const oversized = await tools[0]!.execute({}, caller);
     expect(oversized).toEqual({ content: [{ type: 'text', text: JSON.stringify({
@@ -418,17 +423,18 @@ function openCodeSave(fixture: ReturnType<typeof lifecycleFixture>) {
     return { dispose: async () => undefined };
   });
   vi.mocked(fixture.context.session.get).mockResolvedValue({ id: 'root' } as Awaited<ReturnType<typeof fixture.context.session.get>>);
+  const execute = async (input: Record<string, unknown>, signal = new AbortController().signal) => {
+    const result = await tools.get('mem_save')!.execute(input, { sessionID: 'root', signal } as ToolContext);
+    const content = Array.isArray(result.content) ? result.content[0] : result.content;
+    const text = typeof content === 'object' && content && 'text' in content ? content.text : content;
+    if (typeof text !== 'string') throw new Error('Missing OpenCode tool result text');
+    return JSON.parse(text) as unknown;
+  };
   return {
-    tools,
-    save: async (project_key: string, project_intent?: 'foreign', signal = new AbortController().signal) => {
-      const result = await tools.get('mem_save')!.execute({
-        project_key, project_name: 'Fixture', evidence: { kind: 'explicit_save', content: 'Verified OpenCode workspace result.' }, ...(project_intent ? { project_intent } : {}),
-      }, { sessionID: 'root', signal } as ToolContext);
-      const content = Array.isArray(result.content) ? result.content[0] : result.content;
-      const text = typeof content === 'object' && content && 'text' in content ? content.text : content;
-      if (typeof text !== 'string') throw new Error('Missing OpenCode tool result text');
-      return JSON.parse(text) as unknown;
-    },
+    tools, execute,
+    save: (project_key: string, project_intent?: 'foreign', signal?: AbortSignal) => execute({
+      project_key, project_name: 'Fixture', evidence: { kind: 'explicit_save', content: 'Verified OpenCode workspace result.' }, ...(project_intent ? { project_intent } : {}),
+    }, signal),
   };
 }
 
@@ -445,6 +451,32 @@ function registerOpenCodeFixtureProject(dataDir: string, key: string) {
 }
 
 describe('OpenCode workspace pin', () => {
+  it('reports a stale supersedes_id as non-retryable with the server message', async () => {
+    const root = mkdtempSync(join(tmpdir(), 'thoth-opencode-stale-save-'));
+    const fixture = lifecycleFixture();
+    fixture.context.location.directory = root;
+    const { execute } = openCodeSave(fixture);
+    let cleanup: (() => Promise<void>) | undefined;
+    try {
+      const project_key = resolveLocalProjectIdentity(root).key;
+      registerOpenCodeFixtureProject(root, project_key);
+      cleanup = await createThothMemPlugin({ runtimeConfig: { explicitDataDir: root } }).setup(fixture.context);
+      const saveTopic = (content: string, supersedes_id?: string) => execute({
+        project_key, project_name: 'Fixture', evidence: { kind: 'explicit_save', content },
+        memory: { kind: 'decision', title: 'Build policy', topic_key: 'build-policy', content, supersedes_id },
+      });
+      const first = await saveTopic('Result: Use the initial build policy.');
+      expect(first).toMatchObject({ data: { memory: { id: expect.any(String) } } });
+      const oldId = (first as { data: { memory: { id: string } } }).data.memory.id;
+      await expect(saveTopic('Result: Use the revised build policy.', oldId)).resolves.toMatchObject({ data: { memory: { id: expect.any(String) } } });
+      await expect(saveTopic('Result: Replace an outdated build policy.', oldId)).resolves.toEqual({
+        schema: 'thoth-mem.mcp.error', error: {
+          code: 'invalid_request', message: 'Supersedes ID must name the current project-group topic winner', retryable: false,
+        },
+      });
+    } finally { await cleanup?.(); rmSync(root, { recursive: true, force: true }); }
+  });
+
   it('guards native saves while admitting both the workspace clone key and its canonical key', async () => {
     const root = mkdtempSync(join(tmpdir(), 'thoth-opencode-save-pin-'));
     let cleanup: (() => Promise<void>) | undefined;

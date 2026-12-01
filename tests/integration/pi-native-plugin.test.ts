@@ -526,10 +526,11 @@ describe('Pi native extension', () => {
       await sdk.connect(clientTransport);
       const tool = tools.find((item) => item.name === testCase.name)!;
       const input = testCase.input ?? { project_key: 'repo:pi-strict', project_name: 'pi-strict', root_session_key: 'root', harness: 'pi', event_key: 'invalid', ...testCase.branch };
-      const expected = testCase.handler
-        ? 'thoth-mem Pi bridge failed: {"schema":"thoth-mem.mcp.error","error":{"code":"invalid_request","message":"memory: structured support evidence cannot include memory","retryable":false}}'
-        : `thoth-mem Pi bridge failed: MCP error -32602: Input validation error: Invalid arguments for tool ${testCase.name}:`;
-      await expect(tool.execute('invalid', input)).rejects.toThrow(expected);
+      if (testCase.handler) {
+        await expect(tool.execute('invalid', input)).rejects.toMatchObject(admissionError('invalid_request', 'memory: structured support evidence cannot include memory'));
+      } else {
+        await expect(tool.execute('invalid', input)).rejects.toThrow(`thoth-mem Pi bridge failed: MCP error -32602: Input validation error: Invalid arguments for tool ${testCase.name}:`);
+      }
       expect(z.fromJSONSchema(tool.parameters).safeParse(input).success).toBe(true);
     } finally {
       await bridge.close();

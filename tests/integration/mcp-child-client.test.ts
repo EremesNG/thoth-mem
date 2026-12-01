@@ -204,7 +204,7 @@ describe('shared owned MCP client', () => {
     expect(close).toHaveBeenCalledTimes(1);
   });
 
-  it('keeps a real child connected after a bounded mem_save admission rejection', async () => {
+  it('keeps a real child connected after structured mem_save and mem_get rejections', async () => {
     const directory = await mkdtemp(join(tmpdir(), 'thoth-mcp-admission-'));
     const client = createMcpChildClient({
       command: process.execPath, args: [join(process.cwd(), 'dist', 'index.js'), 'mcp', '--data-dir', directory, '--no-http'],
@@ -219,14 +219,42 @@ describe('shared owned MCP client', () => {
       const rejected = await client.callTool('mem_save', { project_key: 'missing', project_name: 'Fixture', evidence: { kind: 'explicit_save', content: 'Test admission.' } });
       expect(rejected).toEqual({ isError: true, structuredContent: envelope, content: [{ type: 'text', text: JSON.stringify(envelope) }] });
       await expect(client.callTool('mem_project', { action: 'list' })).resolves.toMatchObject({ structuredContent: { data: { projects: [] } } });
+      await expect(client.callTool('mem_get', { id: 'missing' })).resolves.toMatchObject({
+        isError: true, structuredContent: { schema: 'thoth-mem.mcp.error', error: {
+          code: 'invalid_request', retryable: false,
+          message: 'id: no memory, summary, observation, or evidence record exists for "missing"; send an id returned by a prior tool result',
+        } },
+      });
       expect(start).toHaveBeenCalledTimes(1);
-      // Missing mem_get still rejects via the ordinary MCP failure path.
-      await expect(client.callTool('mem_get', { id: 'missing' })).rejects.toThrow(/^test bridge failed:/u);
     } finally {
       start.mockRestore();
       await client.close();
       await rm(directory, { recursive: true, force: true });
     }
+  });
+
+  it('sanitizes and bounds a structured retryable error without retiring the connection', async () => {
+    const callTool = vi.fn<PiMcpConnection['callTool']>().mockResolvedValueOnce({
+      isError: true,
+      structuredContent: { schema: 'thoth-mem.mcp.error', error: {
+        code: 'conflict', message: `Conflict.\0<private>hidden detail</private>Bearer\0abcdefghijklmnop ${'🙂'.repeat(300)}`, retryable: true,
+      }, debug: 'internal diagnostics' },
+      content: [{ type: 'text', text: 'untrusted duplicate text' }],
+    }).mockResolvedValueOnce({ content: [], structuredContent: { ok: true } });
+    const connect = vi.fn(async () => ({ callTool, close: async () => undefined }));
+    const onDiagnostic = vi.fn();
+    const client = createPiMcpClient({ connect, onDiagnostic });
+    const envelope = { schema: 'thoth-mem.mcp.error', error: {
+      code: 'conflict', message: `Conflict. [REDACTED] ${'🙂'.repeat(279)}`, retryable: true,
+    } };
+    try {
+      await expect(client.callTool('mem_project', {})).resolves.toEqual({
+        isError: true, structuredContent: envelope, content: [{ type: 'text', text: JSON.stringify(envelope) }],
+      });
+      await expect(client.callTool('mem_project', {})).resolves.toMatchObject({ structuredContent: { ok: true } });
+      expect(connect).toHaveBeenCalledTimes(1);
+      expect(onDiagnostic).not.toHaveBeenCalled();
+    } finally { await client.close(); }
   });
 
   it('bounds launch, protocol, and MCP error failures and reconnects after each', async () => {
@@ -236,7 +264,10 @@ describe('shared owned MCP client', () => {
     const connect = vi.fn()
       .mockRejectedValueOnce(new Error('launch secret'))
       .mockResolvedValueOnce({ callTool: async () => 'invalid envelope', close: closeInvalid })
-      .mockResolvedValueOnce({ callTool: async () => ({ isError: true, content: [{ type: 'text', text: 'bounded MCP rejection' }] }), close: closeMcpError })
+      .mockResolvedValueOnce({ callTool: async () => ({
+        isError: true, content: [{ type: 'text', text: 'bounded MCP rejection' }],
+        structuredContent: { schema: 'thoth-mem.mcp.error', error: { code: 'invalid_request', retryable: false } },
+      }), close: closeMcpError })
       .mockResolvedValueOnce(healthy);
     const client = createPiMcpClient({ connect });
     await expect(client.callTool('mem_get', {})).rejects.toThrow(/Pi bridge failed/iu);

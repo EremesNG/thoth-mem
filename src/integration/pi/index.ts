@@ -2,7 +2,7 @@ import type { LifecycleResult } from '../../memory-core/contracts.js';
 import { TOOL_OUTPUT_MAX_CHARS } from '../../tools/bounded-json.js';
 import type { MemoryToolName } from '../../tools/index.js';
 import { parsePiExposure, resolvePiExposure, PI_MEMORY_GUIDELINE, PI_TOOL_CATALOG, PI_TOOL_NAMESPACE, type PiToolName, type PiToolExposure } from './tool-surface.js';
-import { createWorkspaceMcpClient, projectAdmissionEnvelope, type WorkspaceMcpClient } from '../mcp-child-client.js';
+import { createWorkspaceMcpClient, mcpToolErrorEnvelope, type WorkspaceMcpClient } from '../mcp-child-client.js';
 import { resolveLocalProjectIdentity } from '../project-identity.js';
 import { recoveryWithProvenance, type RecoveryBlock } from '../recovery.js';
 import { createPiMcpClient, PiMcpStartupTimeoutError, type PiMcpClient, type PiMcpClientOptions } from './mcp-client.js';
@@ -140,8 +140,11 @@ export function createPiExtension(options: PiExtensionOptions = {}): (pi: PiExte
     };
 
     const dispatch = async (input: ReturnType<typeof piSessionStartInput>, context?: PiExtensionContext, target = bridge): Promise<LifecycleResult | undefined> => {
-      try { return lifecycleResult(await target.callTool(input.project.key, 'mem_session', lifecycleArguments(input))); }
-      catch (error) { report(error instanceof PiMcpStartupTimeoutError ? 'pi_mcp_startup_timeout' : 'pi_lifecycle_request_failed', context); return undefined; }
+      try {
+        const result = await target.callTool(input.project.key, 'mem_session', lifecycleArguments(input));
+        if (result.isError === true) throw new Error('Lifecycle request failed');
+        return lifecycleResult(result);
+      } catch (error) { report(error instanceof PiMcpStartupTimeoutError ? 'pi_mcp_startup_timeout' : 'pi_lifecycle_request_failed', context); return undefined; }
     };
 
     const exposures = new Map<PiToolName, PiToolExposure>();
@@ -164,11 +167,11 @@ export function createPiExtension(options: PiExtensionOptions = {}): (pi: PiExte
             if (error instanceof PiMcpStartupTimeoutError) report('pi_mcp_startup_timeout', context);
             else report('pi_tool_request_failed');
             const message = error instanceof Error ? error.message : 'memory tool failed';
-            // Pi derives tool-result error status from execute rejection.
             throw new Error(Array.from(message).slice(0, 500).join(''));
           }
-          const admission = tool.name === 'mem_save' ? projectAdmissionEnvelope(result) : undefined;
-          if (admission) throw new Error(JSON.stringify(admission));
+          const envelope = mcpToolErrorEnvelope(result);
+          // Pi derives tool-result error status from execute rejection.
+          if (envelope) throw new Error(JSON.stringify(envelope));
           return { content: textContent(result, tool.name), details: result.structuredContent as Record<string, unknown> | undefined };
         },
       });
