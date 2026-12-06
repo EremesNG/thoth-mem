@@ -127,21 +127,18 @@ export function createPiExtension(options: PiExtensionOptions = {}): (pi: PiExte
     let delivery: { recovery: RecoveryBlock; fallbackDelivered: boolean } | undefined;
     let retryAttempt = 0;
     let workspaceWarned = false;
-    // Settles once the latest session_start has resolved its project identity (or failed to).
+    // Waiters belong to the start they observed. If superseded, lifecycle hooks
+    // skip memory work (input still continues) and leave the successor untouched.
     let identityReady: Promise<void> = Promise.resolve();
     let starts = 0;
 
-    const checkWorkspace = async (context?: PiExtensionContext): Promise<void> => {
+    const workspaceDiagnostic = async (run: PiLifecycleState | undefined, context?: PiExtensionContext): Promise<string | undefined> => {
       if (workspaceWarned || options.client) return;
-      const run = state;
-      if (run) {
-        let currentKey: string | undefined;
-        try { currentKey = (await resolveLocalProjectIdentityAsync(context?.cwd ?? run.directory)).key; } catch { /* Unresolved is also drift. */ }
-        // Concurrent tool calls may have warned while this resolution was pending.
-        if (currentKey === run.project.key || workspaceWarned) return;
-      }
-      workspaceWarned = true;
-      report(run ? 'pi_workspace_project_drift' : 'pi_workspace_project_unresolved', context);
+      if (!run) return 'pi_workspace_project_unresolved';
+      try {
+        if ((await resolveLocalProjectIdentityAsync(context?.cwd ?? run.directory)).key === run.project.key) return;
+      } catch { /* Unresolved is also drift. */ }
+      return 'pi_workspace_project_drift';
     };
 
     const dispatch = async (input: ReturnType<typeof piSessionStartInput>, context?: PiExtensionContext, target = bridge): Promise<LifecycleResult | undefined> => {
@@ -164,11 +161,25 @@ export function createPiExtension(options: PiExtensionOptions = {}): (pi: PiExte
         defaultActive: exposure === 'direct',
         ...createToolRenderers(tool.name),
         async execute(_toolCallId, params, signal, _onUpdate, context) {
+          const start = starts;
+          const target = bridge;
+          // Fail closed rather than warning about or routing a stale call to a new workspace.
+          const assertCurrent = (): void => {
+            if (start !== starts || target !== bridge) throw new Error('Pi session changed before the memory tool could run');
+          };
           await identityReady;
-          await checkWorkspace(context);
+          assertCurrent();
+          const run = state;
+          const diagnostic = await workspaceDiagnostic(run, context);
+          assertCurrent();
+          if (diagnostic && !workspaceWarned) {
+            workspaceWarned = true;
+            report(diagnostic, context);
+            assertCurrent();
+          }
           let result: Record<string, unknown>;
           try {
-            result = await bridge.callTool(state?.project.key, tool.name, params, signal);
+            result = await target.callTool(run?.project.key, tool.name, params, signal);
           } catch (error) {
             if (error instanceof PiMcpStartupTimeoutError) report('pi_mcp_startup_timeout', context);
             else report('pi_tool_request_failed');
@@ -230,15 +241,16 @@ export function createPiExtension(options: PiExtensionOptions = {}): (pi: PiExte
         markIdentityReady();
         const reason = typeof event.reason === 'string' ? event.reason : 'startup';
         await dispatch(piSessionStartInput(run, reason), context);
-        if (state !== run) return;
+        if (start !== starts || state !== run) return;
         const recovered = await dispatch(piRecoveryInput(run, 'start'), context);
-        if (state !== run) return;
+        if (start !== starts || state !== run) return;
         const recovery = reason === 'reload' && hasRecoverySinceCompaction(context)
           ? undefined
           : recoveryWithProvenance(recovered, run.rootSessionKey, run.project, 'pi');
         delivery = recovery ? { recovery, fallbackDelivered: false } : undefined;
       } catch {
-        if ((run || start === starts) && state === (run ?? previousRun)) {
+        if (start !== starts) return;
+        if (state === (run ?? previousRun)) {
           // Once verified, the run owns the workspace pin and shutdown even if recovery fails.
           if (!run) state = undefined;
           delivery = undefined;
@@ -247,8 +259,9 @@ export function createPiExtension(options: PiExtensionOptions = {}): (pi: PiExte
       } finally { markIdentityReady(); }
     });
     pi.on('input', async (event, context) => {
+      const start = starts;
       await identityReady;
-      if (!state) return { action: 'continue' };
+      if (start !== starts || !state) return { action: 'continue' };
       try {
         const mapped = piInputCapture(state, context, {
           text: typeof event.text === 'string' ? event.text : '',
@@ -260,8 +273,10 @@ export function createPiExtension(options: PiExtensionOptions = {}): (pi: PiExte
       return { action: 'continue' };
     });
     pi.on('before_agent_start', async (event, context) => {
+      const start = starts;
       reconcileExposure(context);
       await identityReady;
+      if (start !== starts) return undefined;
       const promptOptions = asRecord(event.systemPromptOptions);
       if (promptOptions) {
         const guidelines = Array.isArray(promptOptions.promptGuidelines) ? promptOptions.promptGuidelines : [];
@@ -274,7 +289,7 @@ export function createPiExtension(options: PiExtensionOptions = {}): (pi: PiExte
       let recovery = pending.recovery;
       if (pending.fallbackDelivered) {
         const recovered = await dispatch(piRecoveryInput(run, 'context', ++retryAttempt), context);
-        if (state !== run || delivery !== pending) return undefined;
+        if (start !== starts || state !== run || delivery !== pending) return undefined;
         const retry = recoveryWithProvenance(recovered, run.rootSessionKey, run.project, 'pi');
         if (!retry) { delivery = undefined; return undefined; }
         if (retry.source === 'fallback') return undefined;
@@ -284,23 +299,25 @@ export function createPiExtension(options: PiExtensionOptions = {}): (pi: PiExte
       return { message: { customType: 'thoth-mem-recovery', content: recovery.block, display: false } };
     });
     pi.on('session_before_compact', async (event, context) => {
+      const start = starts;
       await identityReady;
-      if (!state) return;
+      if (start !== starts || !state) return;
       try {
         const preparation = asRecord(event.preparation) ?? {};
         await dispatch(piPreCompactInput(state, { firstKeptEntryId: typeof preparation.firstKeptEntryId === 'string' ? preparation.firstKeptEntryId : undefined, reason: typeof event.reason === 'string' ? event.reason : 'manual', isRetry: event.willRetry === true }), context);
       } catch { report('pi_pre_compact_failed', context); }
     });
     pi.on('session_compact', async (event, context) => {
+      const start = starts;
       await identityReady;
       const run = state;
-      if (!run) return;
+      if (start !== starts || !run) return;
       delivery = undefined;
       try {
         const entry = asRecord(event.compactionEntry) ?? {};
         const guidance = piPostCompactInput(run, { compactionEntryId: typeof entry.id === 'string' ? entry.id : undefined, summary: typeof entry.summary === 'string' ? entry.summary : undefined, reason: typeof event.reason === 'string' ? event.reason : 'manual', isRetry: event.willRetry === true });
         const result = await dispatch(guidance, context);
-        if (state !== run) return;
+        if (start !== starts || state !== run) return;
         const recovery = recoveryWithProvenance(result, run.rootSessionKey, run.project, 'pi');
         delivery = recovery ? { recovery, fallbackDelivered: false } : undefined;
       } catch { report('pi_post_compact_failed', context); }
@@ -308,7 +325,9 @@ export function createPiExtension(options: PiExtensionOptions = {}): (pi: PiExte
     pi.on('session_compact_failed', (_event, context) => { report('pi_compact_failed', context); });
     pi.on('agent_settled', () => undefined);
     pi.on('session_shutdown', async (event, context) => {
+      const start = starts;
       await identityReady;
+      if (start !== starts) return;
       const run = state;
       const stoppingBridge = bridge;
       // Finalization and teardown belong to the stopped run, not a later start.

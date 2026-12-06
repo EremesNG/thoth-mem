@@ -13,7 +13,7 @@ import {
   writeFileSync,
 } from 'node:fs';
 import { basename, dirname, join, resolve } from 'node:path';
-import { execFile, spawnSync } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 
 import type { ProjectIdentityInput } from '../memory-core/contracts.js';
 
@@ -39,7 +39,8 @@ interface GitRequest {
 // Resolution steps yield Git requests so one implementation serves both drivers.
 type GitSteps<T> = Generator<GitRequest, T, string | null>;
 
-const GIT_OPTIONS = { encoding: 'utf8', maxBuffer: 1024 * 1024, windowsHide: true } as const;
+const GIT_MAX_BUFFER = 1024 * 1024;
+const GIT_OPTIONS = { encoding: 'utf8', maxBuffer: GIT_MAX_BUFFER, windowsHide: true } as const;
 
 function gitUnavailable(message: string): Error {
   return new Error(`Git project identity is unavailable: ${message}`);
@@ -60,12 +61,31 @@ function runGitSync(request: GitRequest): string | null {
 
 function runGitAsync(request: GitRequest): Promise<string | null> {
   return new Promise((resolvePromise, reject) => {
-    execFile('git', ['-C', request.directory, ...request.args], { ...GIT_OPTIONS, env: request.env }, (error, stdout, stderr) => {
+    const child = spawn('git', ['-C', request.directory, ...request.args], {
+      env: request.env, windowsHide: GIT_OPTIONS.windowsHide, stdio: ['ignore', 'pipe', 'pipe'],
+    });
+    const stdout: Buffer[] = [];
+    const stderr: Buffer[] = [];
+    let bytes = 0;
+    const collect = (chunks: Buffer[]) => (chunk: Buffer): void => {
+      if (bytes > GIT_MAX_BUFFER) return;
+      // spawnSync limits the combined raw bytes, unlike execFile's per-stream cap.
+      bytes += chunk.length;
+      if (bytes > GIT_MAX_BUFFER) {
+        reject(gitUnavailable('spawn git ENOBUFS'));
+        child.kill();
+        return;
+      }
+      chunks.push(chunk);
+    };
+    child.stdout.on('data', collect(stdout));
+    child.stderr.on('data', collect(stderr));
+    child.once('error', (error) => reject(gitUnavailable(error.message)));
+    child.once('close', (status) => {
+      if (bytes > GIT_MAX_BUFFER) return;
+      const output = Buffer.concat(stdout).toString('utf8');
       try {
-        if (!error) { resolvePromise(stdout); return; }
-        // A string code is a spawn or buffer failure; a numeric or null code is a non-zero exit or signal.
-        if (typeof (error as { code?: unknown }).code === 'string') throw gitUnavailable(error.message);
-        resolvePromise(gitExitResult(request, stdout, stderr));
+        resolvePromise(status === 0 ? output : gitExitResult(request, output, Buffer.concat(stderr).toString('utf8')));
       } catch (failure) { reject(failure); }
     });
   });
