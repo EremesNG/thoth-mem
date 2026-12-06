@@ -3,7 +3,7 @@ import { TOOL_OUTPUT_MAX_CHARS } from '../../tools/bounded-json.js';
 import type { MemoryToolName } from '../../tools/index.js';
 import { parsePiExposure, resolvePiExposure, PI_MEMORY_GUIDELINE, PI_TOOL_CATALOG, PI_TOOL_NAMESPACE, type PiToolName, type PiToolExposure } from './tool-surface.js';
 import { createWorkspaceMcpClient, mcpToolErrorEnvelope, type WorkspaceMcpClient } from '../mcp-child-client.js';
-import { resolveLocalProjectIdentity } from '../project-identity.js';
+import { resolveLocalProjectIdentityAsync } from '../project-identity.js';
 import { recoveryWithProvenance, type RecoveryBlock } from '../recovery.js';
 import { createPiMcpClient, PiMcpStartupTimeoutError, type PiMcpClient, type PiMcpClientOptions } from './mcp-client.js';
 import { createToolRenderers } from './render.js';
@@ -127,16 +127,21 @@ export function createPiExtension(options: PiExtensionOptions = {}): (pi: PiExte
     let delivery: { recovery: RecoveryBlock; fallbackDelivered: boolean } | undefined;
     let retryAttempt = 0;
     let workspaceWarned = false;
+    // Settles once the latest session_start has resolved its project identity (or failed to).
+    let identityReady: Promise<void> = Promise.resolve();
+    let starts = 0;
 
-    const checkWorkspace = (context?: PiExtensionContext): void => {
+    const checkWorkspace = async (context?: PiExtensionContext): Promise<void> => {
       if (workspaceWarned || options.client) return;
-      if (state) {
+      const run = state;
+      if (run) {
         let currentKey: string | undefined;
-        try { currentKey = resolveLocalProjectIdentity(context?.cwd ?? state.directory).key; } catch { /* Unresolved is also drift. */ }
-        if (currentKey === state.project.key) return;
+        try { currentKey = (await resolveLocalProjectIdentityAsync(context?.cwd ?? run.directory)).key; } catch { /* Unresolved is also drift. */ }
+        // Concurrent tool calls may have warned while this resolution was pending.
+        if (currentKey === run.project.key || workspaceWarned) return;
       }
       workspaceWarned = true;
-      report(state ? 'pi_workspace_project_drift' : 'pi_workspace_project_unresolved', context);
+      report(run ? 'pi_workspace_project_drift' : 'pi_workspace_project_unresolved', context);
     };
 
     const dispatch = async (input: ReturnType<typeof piSessionStartInput>, context?: PiExtensionContext, target = bridge): Promise<LifecycleResult | undefined> => {
@@ -159,7 +164,8 @@ export function createPiExtension(options: PiExtensionOptions = {}): (pi: PiExte
         defaultActive: exposure === 'direct',
         ...createToolRenderers(tool.name),
         async execute(_toolCallId, params, signal, _onUpdate, context) {
-          checkWorkspace(context);
+          await identityReady;
+          await checkWorkspace(context);
           let result: Record<string, unknown>;
           try {
             result = await bridge.callTool(state?.project.key, tool.name, params, signal);
@@ -208,13 +214,20 @@ export function createPiExtension(options: PiExtensionOptions = {}): (pi: PiExte
       workspaceWarned = false;
       reconcileExposure(context);
       const previousRun = state;
+      const start = ++starts;
+      let markIdentityReady!: () => void;
+      identityReady = new Promise<void>((resolve) => { markIdentityReady = resolve; });
       let run: PiLifecycleState | undefined;
       try {
-        run = createPiLifecycleState(context, options.createRunNonce);
+        // Git identity resolves off the event loop; later events await identityReady instead.
+        const created = await createPiLifecycleState(context, options.createRunNonce);
+        if (start !== starts) return;
+        run = created;
         if (run.rootSessionKey !== previousRun?.rootSessionKey) startupTimeoutWarned = false;
         state = run;
         delivery = undefined;
         retryAttempt = 0;
+        markIdentityReady();
         const reason = typeof event.reason === 'string' ? event.reason : 'startup';
         await dispatch(piSessionStartInput(run, reason), context);
         if (state !== run) return;
@@ -225,15 +238,16 @@ export function createPiExtension(options: PiExtensionOptions = {}): (pi: PiExte
           : recoveryWithProvenance(recovered, run.rootSessionKey, run.project, 'pi');
         delivery = recovery ? { recovery, fallbackDelivered: false } : undefined;
       } catch {
-        if (state === (run ?? previousRun)) {
+        if ((run || start === starts) && state === (run ?? previousRun)) {
           // Once verified, the run owns the workspace pin and shutdown even if recovery fails.
           if (!run) state = undefined;
           delivery = undefined;
         }
         report('pi_session_start_failed', context);
-      }
+      } finally { markIdentityReady(); }
     });
     pi.on('input', async (event, context) => {
+      await identityReady;
       if (!state) return { action: 'continue' };
       try {
         const mapped = piInputCapture(state, context, {
@@ -247,6 +261,7 @@ export function createPiExtension(options: PiExtensionOptions = {}): (pi: PiExte
     });
     pi.on('before_agent_start', async (event, context) => {
       reconcileExposure(context);
+      await identityReady;
       const promptOptions = asRecord(event.systemPromptOptions);
       if (promptOptions) {
         const guidelines = Array.isArray(promptOptions.promptGuidelines) ? promptOptions.promptGuidelines : [];
@@ -269,6 +284,7 @@ export function createPiExtension(options: PiExtensionOptions = {}): (pi: PiExte
       return { message: { customType: 'thoth-mem-recovery', content: recovery.block, display: false } };
     });
     pi.on('session_before_compact', async (event, context) => {
+      await identityReady;
       if (!state) return;
       try {
         const preparation = asRecord(event.preparation) ?? {};
@@ -276,6 +292,7 @@ export function createPiExtension(options: PiExtensionOptions = {}): (pi: PiExte
       } catch { report('pi_pre_compact_failed', context); }
     });
     pi.on('session_compact', async (event, context) => {
+      await identityReady;
       const run = state;
       if (!run) return;
       delivery = undefined;
@@ -291,6 +308,7 @@ export function createPiExtension(options: PiExtensionOptions = {}): (pi: PiExte
     pi.on('session_compact_failed', (_event, context) => { report('pi_compact_failed', context); });
     pi.on('agent_settled', () => undefined);
     pi.on('session_shutdown', async (event, context) => {
+      await identityReady;
       const run = state;
       const stoppingBridge = bridge;
       // Finalization and teardown belong to the stopped run, not a later start.

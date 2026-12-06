@@ -2,7 +2,7 @@ import { createHash, randomUUID } from 'node:crypto';
 
 import type { LifecycleInput, ProjectIdentityInput } from '../../memory-core/contracts.js';
 import { sanitizePrivateContent } from '../../memory-core/privacy.js';
-import { resolveLocalProjectIdentity } from '../project-identity.js';
+import { resolveLocalProjectIdentityAsync } from '../project-identity.js';
 
 const MAX_IDENTIFIER_CODE_POINTS = 200;
 
@@ -43,10 +43,11 @@ function kindFor(operation: LifecycleInput['operation']): string {
   return values[operation];
 }
 
-export function createPiLifecycleState(context: PiLifecycleContext, createRunNonce: () => string = randomUUID): PiLifecycleState {
+export async function createPiLifecycleState(context: PiLifecycleContext, createRunNonce: () => string = randomUUID): Promise<PiLifecycleState> {
   const directory = identifier(context.cwd, 'working directory');
   const rootSessionKey = identifier(context.sessionManager.getSessionId(), 'root session');
-  return { directory, rootSessionKey, runNonce: createRunNonce(), project: resolveLocalProjectIdentity(directory) };
+  const runNonce = createRunNonce();
+  return { directory, rootSessionKey, runNonce, project: await resolveLocalProjectIdentityAsync(directory) };
 }
 
 export function piSessionStartInput(state: PiLifecycleState, reason: string): LifecycleInput {
