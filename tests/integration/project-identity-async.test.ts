@@ -92,14 +92,21 @@ describe('async project identity parity', () => {
 
   it('matches the synchronous resolver for non-Git and missing directories', async () => {
     const plain = temporary('thoth-identity-plain-');
-    const broken = temporary('thoth-identity-broken-');
-    writeFileSync(join(broken, '.git'), 'gitdir: does-not-exist\n');
     const missing = join(plain, 'missing');
-    for (const directory of [plain, broken, missing]) {
+    for (const directory of [plain, missing]) {
       const expected = resolveLocalProjectIdentity(directory);
       expect(expected.key).toMatch(/^path:/u);
       expect(await resolveLocalProjectIdentityAsync(directory)).toEqual(expected);
     }
+  });
+
+  it('matches the synchronous resolver for a broken gitfile', async () => {
+    const broken = temporary('thoth-identity-broken-');
+    writeFileSync(join(broken, '.git'), 'gitdir: does-not-exist\n');
+    // Git versions can report this as a non-repository or as an invalid gitfile.
+    const expected = await settle(() => resolveLocalProjectIdentity(broken));
+    const actual = await settle(() => resolveLocalProjectIdentityAsync(broken));
+    expect(actual).toEqual(expected);
   });
 
   it('fails with the same diagnostic when Git is unavailable', async () => {
