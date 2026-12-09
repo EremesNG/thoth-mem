@@ -498,14 +498,13 @@ describe('native Codex and Claude manager setup', () => {
   });
 });
 
-// Temporary guard: replaced by the Claude project-scope unit.
-describe('Claude project scope guard', () => {
-  test('a valid project scope throws before any manager command or write', () => {
-    const homeDir = temporaryHome('project-guard');
-    const projectRoot = temporaryHome('project-guard-root');
-    const executor = new FakeManager('claude');
-    expect(() => setupNativeManager({ host: 'claude', homeDir, executor, scope: { kind: 'project', root: projectRoot } }))
-      .toThrow('project scope setup for claude is not implemented yet');
+describe('native manager project scope', () => {
+  test('rejects Codex project scope before any manager command or write', () => {
+    const homeDir = temporaryHome('codex-project');
+    const projectRoot = temporaryHome('codex-project-root');
+    const executor = new FakeManager('codex');
+    expect(() => setupNativeManager({ host: 'codex', homeDir, executor, scope: { kind: 'project', root: projectRoot } }))
+      .toThrow('project scope is not supported for codex');
     expect(executor.calls).toEqual([]);
     expect(readdirSync(projectRoot)).toEqual([]);
     expect(readdirSync(homeDir)).toEqual([]);
