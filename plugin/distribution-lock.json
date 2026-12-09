@@ -1,14 +1,14 @@
 {
   "schemaVersion": 1,
   "assets": {
-    "plugin/.claude-plugin/plugin.json": "c774ba65f4cf429208334a834b0345baa26ef31b48ca5c4582885ebdfa7d755c",
-    "plugin/.codex-plugin/plugin.json": "463d4682d8151896d3481c4fffe8201cb08430a7f0cad9f05745a5b0fc2a9400",
+    "plugin/.claude-plugin/plugin.json": "928bd0f98ffd80f2c38ac3434a205d23faaab3fe9ecd08cf2b667924c1cf2aa8",
+    "plugin/.codex-plugin/plugin.json": "d50d5b23c8d0aad1d2e1bfff763e360d1bedeae034d3a2eb13994c5c578af358",
     "plugin/.mcp.json": "c17846df19f06d1a587e02d393597183c8c927707ee8e52b52e6ac4d6e79dd5f",
     "plugin/codex.mcp.json": "8dbe27a78f01e335049f2050b0733d434f2c32c90cb4cd1e39f9346f72c45bc1",
     "plugin/hooks/codex-hooks.json": "aeaf59bfc1a0d04ce0739b962d0d324fb2c376f0c084279c95b013794264d0b7",
     "plugin/hooks/hooks.json": "88bb6801cc76b38b84bfa98957eccbbb724bc538c3ef856b9a0f3ec76690b2b5",
     "plugin/runners/public-runner.mjs": "310ffa36e841ba864743db43622d205fc4b0fbccebbe4b92a5763288957055aa",
-    "plugin/runtime.json": "466027a2ec9fffe0337cd1ed691a3cb86be91408dede6db58e41aa1832216a05",
+    "plugin/runtime.json": "bdf6972ddd5d44031f6ec2d8a3475736979e719b35727696baf736bf29f2ea9d",
     "plugin/skills/thoth-mem/SKILL.md": "30c2d5e9d608debb6944f7635fbb056871d0a8e1d46963f835ce2d95d148ad00",
     "plugin/skills/thoth-mem/references/claude-code.md": "6db493777b74c38be8cb7281f51f61801e7a7c043a176a60fc23b18db4693b0e",
     "plugin/skills/thoth-mem/references/codex.md": "ed56c8e74dfd38febdc49c329bc9bc33abca58a8464c125773fc49a25cdf5676",
