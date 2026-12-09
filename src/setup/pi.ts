@@ -1,5 +1,5 @@
 import { spawnSync } from 'node:child_process';
-import { createHash, randomUUID } from 'node:crypto';
+import { randomUUID } from 'node:crypto';
 import { cpSync, existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, readlinkSync, rmSync, statSync } from 'node:fs';
 import { basename, dirname, isAbsolute, join, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
@@ -61,8 +61,6 @@ interface PiJournal {
   priorBackupReady: boolean;
 }
 
-type PiFileFingerprints = Record<string, string>;
-
 interface PiReceipt {
   schemaVersion: 1;
   host: 'pi';
@@ -71,7 +69,6 @@ interface PiReceipt {
   version: string;
   installedPath: string;
   piVersion: string;
-  fileFingerprints?: PiFileFingerprints;
 }
 
 const PI_PACKAGE_RESOURCES = [
@@ -119,15 +116,29 @@ function isRegularFile(path: string): boolean {
   return existsSync(path) && !lstatSync(path).isSymbolicLink() && statSync(path).isFile();
 }
 
-function defaultExtensionProbe(extensionPath: string): PiCommandResult {
+const nodePermissionFlag = ['--permission', '--experimental-permission'].find((flag) => process.allowedNodeEnvironmentFlags.has(flag));
+
+function defaultExtensionProbe(extensionPath: string, readOnly?: { flag: string; cwd: string }): PiCommandResult {
   const expression = `await import(${JSON.stringify(pathToFileURL(extensionPath).href)})`;
-  const result = spawnSync(process.execPath, ['--input-type=module', '--eval', expression], {
+  // Do not let inherited Node startup options grant permissions, preload code or write diagnostic files.
+  const env = readOnly ? Object.fromEntries(Object.entries(process.env).filter(([key]) => !/^NODE_(?:OPTIONS|COMPILE_CACHE|V8_COVERAGE|REDIRECT_WARNINGS)$/iu.test(key))) : undefined;
+  const result = spawnSync(process.execPath, [...(readOnly ? [readOnly.flag, '--allow-fs-read=*'] : []), '--input-type=module', '--eval', expression], {
     encoding: 'utf8',
     maxBuffer: 256_000,
     timeout: 10_000,
     windowsHide: true,
+    ...(readOnly ? { cwd: readOnly.cwd, env } : {}),
   });
   return { status: result.status, stdout: result.stdout ?? '', stderr: result.error?.message ?? result.stderr ?? '' };
+}
+
+function projectPlanExtensionProbe(extensionPath: string, root: string): PiCommandResult {
+  if (!nodePermissionFlag) return { status: null, stdout: '', stderr: 'This Node runtime does not support the permission model required for a read-only probe.' };
+  return defaultExtensionProbe(extensionPath, { flag: nodePermissionFlag, cwd: root });
+}
+
+function probeFailure(result: PiCommandResult): string {
+  return `Pi installed extension load probe failed: ${result.stderr.slice(0, 240)}`;
 }
 
 function verifyInstalledFiles(record: PiPackageRecord, expectedVersion: string): string {
@@ -147,17 +158,15 @@ function verifyInstalledFiles(record: PiPackageRecord, expectedVersion: string):
   return record.installedPath;
 }
 
-function verifyRecord(ctx: PiContext, record: PiPackageRecord, expectedVersion: string, extensionProbe?: PiExtensionProbe): PiFileFingerprints | undefined {
+function probeRecord(ctx: PiContext, record: PiPackageRecord, expectedVersion: string, extensionProbe: PiExtensionProbe): PiCommandResult {
   if (ctx.projectRoot !== null && !isLocalSource(record.source)) assertProjectPackagePath(ctx.projectRoot, record.installedPath);
   const installedPath = verifyInstalledFiles(record, expectedVersion);
-  // Capture the input to the probe, not potentially changed bytes after code ran.
-  const fingerprints = ctx.projectRoot === null ? undefined : Object.fromEntries(['package.json', ...PI_PACKAGE_RESOURCES]
-    .map((file) => [file, createHash('sha256').update(readFileSync(join(installedPath, file))).digest('hex')]));
-  if (extensionProbe) {
-    const probe = extensionProbe(join(installedPath, 'dist', 'pi.js'));
-    if (probe.status !== 0) throw new Error(`Pi installed extension load probe failed: ${probe.stderr.slice(0, 240)}`);
-  }
-  return fingerprints;
+  return extensionProbe(join(installedPath, 'dist', 'pi.js'));
+}
+
+function verifyRecord(ctx: PiContext, record: PiPackageRecord, expectedVersion: string, extensionProbe: PiExtensionProbe): void {
+  const probe = probeRecord(ctx, record, expectedVersion, extensionProbe);
+  if (probe.status !== 0) throw new Error(probeFailure(probe));
 }
 
 function pathIdentity(value: string): string {
@@ -290,19 +299,13 @@ function readReceipt(path: string): PiReceipt | null {
   return value;
 }
 
-function expectedReceipt(source: string, provenance: PiReceipt['provenance'], version: string, installedPath: string, piVersion: string, fileFingerprints?: PiFileFingerprints): PiReceipt {
-  return { schemaVersion: 1, host: 'pi', source, provenance, version, installedPath, piVersion, ...(fileFingerprints ? { fileFingerprints } : {}) };
+function expectedReceipt(source: string, provenance: PiReceipt['provenance'], version: string, installedPath: string, piVersion: string): PiReceipt {
+  return { schemaVersion: 1, host: 'pi', source, provenance, version, installedPath, piVersion };
 }
 
-function sameFingerprints(left: PiFileFingerprints | undefined, right: PiFileFingerprints | undefined): boolean {
-  if (left === right) return true;
-  return !!left && !!right && Object.keys(left).length === Object.keys(right).length
-    && Object.entries(right).every(([file, hash]) => left[file] === hash);
-}
-
-function sameReceipt(left: PiReceipt | null, right: PiReceipt): boolean {
-  return left !== null && Object.keys(left).length === Object.keys(right).length
-    && Object.keys(right).every((key) => key === 'fileFingerprints' ? sameFingerprints(left.fileFingerprints, right.fileFingerprints) : left[key as keyof PiReceipt] === right[key as keyof PiReceipt]);
+function sameReceipt(left: PiReceipt | null, right: PiReceipt, identityOnly = false): boolean {
+  return left !== null && (identityOnly || Object.keys(left).length === Object.keys(right).length)
+    && Object.keys(right).every((key) => left[key as keyof PiReceipt] === right[key as keyof PiReceipt]);
 }
 
 function journalPaths(options: PiSetupOptions): { journalPath: string; receiptPath: string; providerConfigPath: string } {
@@ -475,13 +478,12 @@ function verifyDesiredCommit(ctx: PiContext, journal: PiJournal, receiptPath: st
   const matches = records.filter((record) => isJournalDesired(record, journal, ctx.scope));
   if (matches.length !== 1 || journalRelated(records, journal, ctx.scope).length !== 1
     || (isProjectLocalRegistration(ctx, journal.desiredSource) && !localSourceMatches(matches[0]!, journal.desiredSource))) throw new Error('Pi committed package state is invalid');
-  const fingerprints = verifyRecord(ctx, matches[0]!, version, extensionProbe);
+  verifyRecord(ctx, matches[0]!, version, extensionProbe);
   const installedPath = matches[0]!.installedPath!;
-  const receipt = readReceipt(receiptPath);
-  // A journal committed without fingerprints can finish recovery; normal setup then records them.
-  const wantedReceipt = expectedReceipt(journal.desiredSource, isLocalSource(journal.desiredSource) ? 'local' : 'public', version, installedPath, piVersion,
-    receipt?.fileFingerprints === undefined ? undefined : fingerprints);
-  if (!sameReceipt(receipt, wantedReceipt)) throw new Error('Pi committed receipt is invalid');
+  const wantedReceipt = expectedReceipt(journal.desiredSource, isLocalSource(journal.desiredSource) ? 'local' : 'public', version, installedPath, piVersion);
+  // Project recovery checks identity, not extra receipt metadata. Normal setup refreshes the receipt.
+  const identityOnly = ctx.projectRoot !== null;
+  if (!sameReceipt(readReceipt(receiptPath), wantedReceipt, identityOnly)) throw new Error('Pi committed receipt is invalid');
 }
 
 function cleanupTerminal(ctx: PiContext, journalPath: string, journal: PiJournal, interruptAfter: PiSetupOptions['interruptAfter'], boundary: 'rollback-cleanup' | 'commit-cleanup', journalRemover: NonNullable<PiSetupOptions['journalRemover']>): void {
@@ -563,12 +565,17 @@ export function setupPi(options: PiSetupOptions = {}): PiSetupResult | UserScope
   if (current && !currentMatchesDesired && !receiptOwnsRecord(receipt, current)) throw new Error('Unowned Pi thoth-mem package provenance conflicts with managed setup');
   let currentVerified = false;
   let repairCurrent = false;
-  let currentFingerprints: PiFileFingerprints | undefined;
+  let pendingProbeWarning: string | undefined;
   if (currentMatchesDesired) {
     try {
-      // Project status probes may inspect installed files, but must not execute them.
-      currentFingerprints = verifyRecord(ctx, current, version, projectRoot !== null && options.planOnly ? undefined : extensionProbe);
-      currentVerified = true;
+      if (projectRoot !== null && options.planOnly) {
+        const probe = probeRecord(ctx, current, version, (path) => projectPlanExtensionProbe(path, projectRoot));
+        currentVerified = probe.status === 0;
+        if (!currentVerified) pendingProbeWarning = probeFailure(probe);
+      } else {
+        verifyRecord(ctx, current, version, extensionProbe);
+        currentVerified = true;
+      }
     } catch (error) {
       const planForMissingPayload = options.planOnly && isMissingProjectNpmPayload(current)
         && (receipt?.source === current.source || previousJournal?.desiredSource === current.source);
@@ -582,10 +589,8 @@ export function setupPi(options: PiSetupOptions = {}): PiSetupResult | UserScope
   const needsRemove = current !== undefined && (!currentMatchesDesired || repairCurrent);
   const needsInstall = !current || !currentMatchesDesired || repairCurrent;
   const packageCurrent = currentMatchesDesired && currentVerified;
-  const wantedReceipt = packageCurrent ? expectedReceipt(desiredSource, localRoot ? 'local' : 'public', version, current.installedPath!, piVersion, currentFingerprints) : null;
+  const wantedReceipt = packageCurrent ? expectedReceipt(desiredSource, localRoot ? 'local' : 'public', version, current.installedPath!, piVersion) : null;
   const receiptCurrent = wantedReceipt !== null && sameReceipt(receipt, wantedReceipt);
-  const needsFingerprintVerification = options.planOnly && receipt !== null && currentFingerprints !== undefined
-    && !sameFingerprints(receipt.fileFingerprints, currentFingerprints);
   const packageActions = [
     ...(needsRemove ? [`${command} remove ${removalTarget(current)} ${flagText}`] : []),
     ...(needsInstall ? [`${command} install ${desiredSource} ${flagText}`] : []),
@@ -596,11 +601,11 @@ export function setupPi(options: PiSetupOptions = {}): PiSetupResult | UserScope
       ...(previousJournal && !recovered ? [`recover pending project setup journal ${journalPath}`] : []),
       ...packageActions,
       ...(packageActions.length > 0 ? [`verify ${desiredSource} manifest and resources`] : []),
-      ...(needsFingerprintVerification ? [`verify ${desiredSource} with the extension load probe`] : []),
-      ...(packageActions.length > 0 || !receiptCurrent ? [`write project setup receipt ${receiptPath}`] : []),
+      ...(pendingProbeWarning ? [`verify ${desiredSource} with the extension load probe`] : []),
+      ...(packageActions.length > 0 || (!receiptCurrent && !pendingProbeWarning) ? [`write project setup receipt ${receiptPath}`] : []),
     ];
   const complete = packageCurrent && providerCurrent;
-  if (options.planOnly) return { host: 'pi', status: 'planned', changed: false, source: desiredSource, version, piVersion, actions, receiptPath: null, recovered: false, verification: { package: Boolean(current), source: currentMatchesDesired, manifest: currentVerified }, warnings: [] };
+  if (options.planOnly) return { host: 'pi', status: 'planned', changed: false, source: desiredSource, version, piVersion, actions, receiptPath: null, recovered: false, verification: { package: Boolean(current), source: currentMatchesDesired, manifest: currentVerified }, warnings: pendingProbeWarning ? [pendingProbeWarning] : [] };
 
   if (complete) {
     const receiptChanged = !receiptCurrent;
@@ -639,12 +644,12 @@ export function setupPi(options: PiSetupOptions = {}): PiSetupResult | UserScope
     finalRecords ??= inspect(ctx);
     const matches = finalRecords.filter((record) => record.scope === ctx.scope && sourceMatchesDesired(record, desiredSource, localRoot));
     if (matches.length !== 1) throw new Error('Pi post-install package verification failed');
-    const installedFingerprints = verifyRecord(ctx, matches[0]!, version, extensionProbe);
+    verifyRecord(ctx, matches[0]!, version, extensionProbe);
     const unrelatedBefore = journal.managerRecordsBefore.filter((record) => !isJournalPrior(record, journal, ctx.scope));
     const unrelatedAfter = finalRecords.filter((record) => !isJournalDesired(record, journal, ctx.scope));
     if (!sameRecords(unrelatedBefore, unrelatedAfter)) throw new Error('Pi post-install package reconciliation failed');
     const installedPath = matches[0]!.installedPath!;
-    const committedReceipt = expectedReceipt(desiredSource, localRoot ? 'local' : 'public', version, installedPath, piVersion, installedFingerprints);
+    const committedReceipt = expectedReceipt(desiredSource, localRoot ? 'local' : 'public', version, installedPath, piVersion);
     atomicWriteText(receiptPath, `${JSON.stringify(committedReceipt, null, 2)}\n`);
     if (!sameReceipt(readReceipt(receiptPath), committedReceipt)) throw new Error('Pi setup receipt commit could not be verified');
     writeJournal(journalPath, { ...journal, mutationPhase: 'receipt-committed' });

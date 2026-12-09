@@ -93,7 +93,7 @@ function treeSnapshot(root: string): Array<[string, string]> {
   return entries;
 }
 
-function fixture() {
+function fixture(setup = setupPi) {
   const base = realpathSync.native(mkdtempSync(join(tmpdir(), 'thoth-pi-project-'))); bases.push(base);
   const homeDir = join(base, 'home');
   const piAgentDir = join(homeDir, '.pi', 'agent');
@@ -108,7 +108,7 @@ function fixture() {
   const publicRoot = packageFixture(join(base, 'public'));
   const localRoot = packageFixture(join(base, 'local'));
   const executor = new FakeProjectPi(publicRoot);
-  const run = (extra: Parameters<typeof setupPi>[0] = {}) => setupPi({ homeDir, env, executor, scope: { kind: 'project', root }, ...extra });
+  const run = (extra: Parameters<typeof setupPi>[0] = {}) => setup({ homeDir, env, executor, scope: { kind: 'project', root }, ...extra });
   return { base, homeDir, root, outside, publicRoot, localRoot, executor, run, paths: projectStatePaths(root, 'pi') };
 }
 
@@ -165,54 +165,62 @@ describe('Pi project-scope setup', () => {
     expect(run({ planOnly: true }).actions).toEqual([]);
   });
 
-  it('reports a changed extension as pending without spawning the extension load probe', () => {
-    const { root, executor, run } = fixture();
-    const childInvocations = vi.mocked(spawnSync);
-    childInvocations.mockClear();
-    run();
-    expect(childInvocations).toHaveBeenCalledWith(process.execPath, expect.arrayContaining(['--eval']), expect.any(Object));
+  it('reports a missing runtime dependency of the built Pi bundle as pending', () => {
+    const { base, root, localRoot, run } = fixture();
+    cpSync(join(process.cwd(), 'dist', 'pi.js'), join(localRoot, 'dist', 'pi.js'));
+    mkdirSync(join(localRoot, 'node_modules', '@modelcontextprotocol'), { recursive: true });
+    for (const name of ['zod', '@modelcontextprotocol/sdk']) {
+      symlinkSync(realpathSync.native(join(process.cwd(), 'node_modules', name)), join(localRoot, 'node_modules', name), 'junction');
+    }
+    run({ packageRoot: localRoot });
+    expect(run({ packageRoot: localRoot, planOnly: true })).toMatchObject({ status: 'planned', changed: false, actions: [] });
 
-    childInvocations.mockClear();
-    const extensionPath = join(executor.projectRecords[0]!.installedPath!, 'dist', 'pi.js');
-    writeFileSync(extensionPath, 'throw new Error("must not execute this in a plan");\n');
+    renameSync(join(localRoot, 'node_modules', 'zod'), join(base, 'detached-zod'));
     const before = treeSnapshot(root);
-    expect(run({ planOnly: true })).toMatchObject({ status: 'planned', changed: false, actions: expect.arrayContaining([expect.stringContaining('verify ')]) });
+    expect(run({ packageRoot: localRoot, planOnly: true })).toMatchObject({ status: 'planned', changed: false, actions: expect.arrayContaining([expect.stringContaining('verify ')]), warnings: [expect.stringContaining('ERR_MODULE_NOT_FOUND')] });
     expect(treeSnapshot(root)).toEqual(before);
-    rmSync(extensionPath);
-    expect(run({ planOnly: true })).toMatchObject({ status: 'planned', changed: false, actions: [
-      `pi remove ${npmSource} --local --approve`, `pi install ${npmSource} --local --approve`, expect.stringContaining('verify '), expect.stringContaining('write project setup receipt'),
-    ] });
-    expect(childInvocations).not.toHaveBeenCalled();
   });
 
-  it('requires project receipt fingerprints for the manifest, extension and checked Skill files', () => {
-    const { executor, run, paths } = fixture();
-    const files = [
-      'package.json',
-      'dist/pi.js',
-      'integrations/pi/skills/thoth-mem/SKILL.md',
-      'integrations/pi/skills/thoth-mem/references/observation-review.md',
-      'integrations/pi/skills/thoth-mem/references/pi.md',
-    ];
+  it('blocks writes during the load probe and never probes a project plan unrestricted', () => {
+    const { root, homeDir, executor, run } = fixture();
     run();
-    const installedPath = executor.projectRecords[0]!.installedPath!;
-    const receipt = JSON.parse(readFileSync(paths.receiptPath, 'utf8')) as Record<string, unknown>;
-    expect(receipt.fileFingerprints).toEqual(Object.fromEntries(files.map((file) => [file, createHash('sha256').update(readFileSync(join(installedPath, file))).digest('hex')])));
-    for (const file of files) {
-      const path = join(installedPath, file);
-      const before = readFileSync(path, 'utf8');
-      writeFileSync(path, `${before}\n`);
-      expect(run({ planOnly: true }).actions).not.toEqual([]);
-      writeFileSync(path, before);
-    }
-    expect(run({ planOnly: true }).actions).toEqual([]);
+    const childInvocations = vi.mocked(spawnSync);
+    childInvocations.mockClear();
+    const extensionPath = join(executor.projectRecords[0]!.installedPath!, 'dist', 'pi.js');
+    const writeTarget = join(homeDir, 'must-not-be-created.txt');
+    writeFileSync(extensionPath, `import { writeFileSync } from 'node:fs'; writeFileSync(${JSON.stringify(writeTarget)}, 'changed');\n`);
+    vi.stubEnv('NODE_OPTIONS', '--allow-fs-write=*');
+    const projectBefore = treeSnapshot(root); const homeBefore = treeSnapshot(homeDir);
+    expect(run({ planOnly: true })).toMatchObject({ status: 'planned', changed: false, actions: expect.arrayContaining([expect.stringContaining('verify ')]), warnings: [expect.stringContaining('load probe failed')] });
+    expect(treeSnapshot(root)).toEqual(projectBefore);
+    expect(treeSnapshot(homeDir)).toEqual(homeBefore);
+    expect(childInvocations).toHaveBeenCalledTimes(1);
+    const [command, argv, options] = childInvocations.mock.calls[0]!;
+    expect(command).toBe(process.execPath);
+    expect(argv).toEqual([expect.stringMatching(/^--(?:experimental-)?permission$/u), '--allow-fs-read=*', '--input-type=module', '--eval', expect.stringContaining('await import')]);
+    expect(options).toMatchObject({ cwd: root, timeout: 10_000, maxBuffer: 256_000 });
+    expect(options?.env).not.toHaveProperty('NODE_OPTIONS');
+    expect(childInvocations.mock.results[0]!.value.stderr.toString()).toContain('ERR_ACCESS_DENIED');
+  });
 
-    delete receipt.fileFingerprints;
-    writeFileSync(paths.receiptPath, JSON.stringify(receipt));
-    expect(run({ planOnly: true }).actions).toContainEqual(expect.stringContaining('write project setup receipt'));
-    expect(run()).toMatchObject({ status: 'complete', changed: true });
+  it('recovers a committed receipt after a benign Skill edit without reinstalling', () => {
+    const { executor, run, paths } = fixture();
+    expect(() => run({ interruptAfter: 'commit-cleanup' })).toThrow(/Simulated Pi commit cleanup interruption/u);
+    expect(JSON.parse(readFileSync(paths.journalPath, 'utf8'))).toMatchObject({ mutationPhase: 'receipt-committed' });
+    const installedPath = executor.projectRecords[0]!.installedPath!;
+    const skill = join(installedPath, 'integrations', 'pi', 'skills', 'thoth-mem', 'SKILL.md');
+    const edited = `${readFileSync(skill, 'utf8')}\nBenign edit.\n`;
+    writeFileSync(skill, edited);
+    const receipt = JSON.parse(readFileSync(paths.receiptPath, 'utf8'));
+    expect(Object.keys(receipt).sort()).toEqual(['host', 'installedPath', 'piVersion', 'provenance', 'schemaVersion', 'source', 'version']);
+    // Older receipts can carry extra metadata; committed recovery only checks scope-local identity.
+    writeFileSync(paths.receiptPath, JSON.stringify({ ...receipt, oldMetadata: { example: 'not identity' } }));
+    expect(run()).toMatchObject({ status: 'complete', changed: true, recovered: true });
+    expect(JSON.parse(readFileSync(paths.receiptPath, 'utf8'))).toEqual(receipt);
     expect(executor.mutations).toHaveLength(1);
-    expect(run({ planOnly: true }).actions).toEqual([]);
+    expect(existsSync(paths.journalPath)).toBe(false);
+    expect(readFileSync(skill, 'utf8')).toBe(edited);
+    expect(run({ planOnly: true })).toMatchObject({ status: 'planned', changed: false, actions: [] });
   });
 
   it('plan lists pending recovery of a project journal and leaves it untouched', () => {
@@ -427,5 +435,30 @@ describe('Pi project-scope setup', () => {
     expect(treeSnapshot(homeDir)).toEqual(homeBefore);
     expect(readdirSync(root).sort()).toEqual(['.pi', '.thoth-mem']);
     expect(treeSnapshot(join(root, '.thoth-mem')).map(([path]) => path)).toEqual(['.gitignore', 'receipts/', 'receipts/pi.json']);
+  });
+
+  it('reports pending without executing the extension if Node lacks permission flags', async () => {
+    const allowedFlags = process.allowedNodeEnvironmentFlags;
+    let setup: typeof setupPi;
+    try {
+      Object.defineProperty(process, 'allowedNodeEnvironmentFlags', { value: new Set<string>() });
+      vi.resetModules();
+      ({ setupPi: setup } = await import('../../src/setup/pi.js'));
+    } finally {
+      Object.defineProperty(process, 'allowedNodeEnvironmentFlags', { value: allowedFlags });
+    }
+    const { root, executor, run } = fixture(setup);
+    run();
+    const childInvocations = vi.mocked(spawnSync);
+    childInvocations.mockClear();
+    const before = treeSnapshot(root);
+    expect(run({ planOnly: true })).toMatchObject({
+      status: 'planned', changed: false,
+      actions: [expect.stringContaining('verify ')],
+      warnings: [expect.stringContaining('does not support the permission model')],
+    });
+    expect(childInvocations).not.toHaveBeenCalled();
+    expect(executor.mutations).toHaveLength(1);
+    expect(treeSnapshot(root)).toEqual(before);
   });
 });
