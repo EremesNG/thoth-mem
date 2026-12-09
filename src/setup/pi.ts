@@ -1,5 +1,5 @@
 import { spawnSync } from 'node:child_process';
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { cpSync, existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, readlinkSync, rmSync, statSync } from 'node:fs';
 import { basename, dirname, isAbsolute, join, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
@@ -61,6 +61,8 @@ interface PiJournal {
   priorBackupReady: boolean;
 }
 
+type PiFileFingerprints = Record<string, string>;
+
 interface PiReceipt {
   schemaVersion: 1;
   host: 'pi';
@@ -69,7 +71,15 @@ interface PiReceipt {
   version: string;
   installedPath: string;
   piVersion: string;
+  fileFingerprints?: PiFileFingerprints;
 }
+
+const PI_PACKAGE_RESOURCES = [
+  'dist/pi.js',
+  'integrations/pi/skills/thoth-mem/SKILL.md',
+  'integrations/pi/skills/thoth-mem/references/observation-review.md',
+  'integrations/pi/skills/thoth-mem/references/pi.md',
+];
 
 // Everything that differs between user scope and project scope: argv flags, child cwd, managed record scope and state location.
 interface PiContext {
@@ -120,7 +130,7 @@ function defaultExtensionProbe(extensionPath: string): PiCommandResult {
   return { status: result.status, stdout: result.stdout ?? '', stderr: result.error?.message ?? result.stderr ?? '' };
 }
 
-function verifyInstalled(record: PiPackageRecord, expectedVersion: string, extensionProbe?: PiExtensionProbe): void {
+function verifyInstalledFiles(record: PiPackageRecord, expectedVersion: string): string {
   if (!record.installedPath || !isAbsolute(record.installedPath) || !isRegularDirectory(record.installedPath)) throw new Error('Pi installed package path is invalid');
   const value = manifest(join(record.installedPath, 'package.json'));
   const pi = value.pi && typeof value.pi === 'object' && !Array.isArray(value.pi) ? value.pi as Record<string, unknown> : null;
@@ -131,21 +141,23 @@ function verifyInstalled(record: PiPackageRecord, expectedVersion: string, exten
     || !Array.isArray(skills) || skills.length !== 1 || skills[0] !== './integrations/pi/skills/thoth-mem') throw new Error('Pi installed package manifest or resources are invalid');
   const skillRoot = join(record.installedPath, 'integrations', 'pi', 'skills', 'thoth-mem');
   if (!isRegularDirectory(skillRoot) || !isRegularDirectory(join(skillRoot, 'references'))) throw new Error('Pi installed package Skill directories are invalid');
-  for (const relative of [
-    'dist/pi.js',
-    'integrations/pi/skills/thoth-mem/SKILL.md',
-    'integrations/pi/skills/thoth-mem/references/observation-review.md',
-    'integrations/pi/skills/thoth-mem/references/pi.md',
-  ]) if (!isRegularFile(join(record.installedPath, relative))) throw new Error(`Pi installed package resource is not a regular file: ${relative}`);
-  if (extensionProbe) {
-    const probe = extensionProbe(join(record.installedPath, 'dist', 'pi.js'));
-    if (probe.status !== 0) throw new Error(`Pi installed extension load probe failed: ${probe.stderr.slice(0, 240)}`);
+  for (const relative of PI_PACKAGE_RESOURCES) {
+    if (!isRegularFile(join(record.installedPath, relative))) throw new Error(`Pi installed package resource is not a regular file: ${relative}`);
   }
+  return record.installedPath;
 }
 
-function verifyRecord(ctx: PiContext, record: PiPackageRecord, expectedVersion: string, extensionProbe?: PiExtensionProbe): void {
+function verifyRecord(ctx: PiContext, record: PiPackageRecord, expectedVersion: string, extensionProbe?: PiExtensionProbe): PiFileFingerprints | undefined {
   if (ctx.projectRoot !== null && !isLocalSource(record.source)) assertProjectPackagePath(ctx.projectRoot, record.installedPath);
-  verifyInstalled(record, expectedVersion, extensionProbe);
+  const installedPath = verifyInstalledFiles(record, expectedVersion);
+  // Capture the input to the probe, not potentially changed bytes after code ran.
+  const fingerprints = ctx.projectRoot === null ? undefined : Object.fromEntries(['package.json', ...PI_PACKAGE_RESOURCES]
+    .map((file) => [file, createHash('sha256').update(readFileSync(join(installedPath, file))).digest('hex')]));
+  if (extensionProbe) {
+    const probe = extensionProbe(join(installedPath, 'dist', 'pi.js'));
+    if (probe.status !== 0) throw new Error(`Pi installed extension load probe failed: ${probe.stderr.slice(0, 240)}`);
+  }
+  return fingerprints;
 }
 
 function pathIdentity(value: string): string {
@@ -161,8 +173,14 @@ function assertProjectPackagePath(projectRoot: string, installedPath: string | n
   assertPhysicallyContained(projectRoot, installedPath);
 }
 
+function isThothMemNpmSource(source: string): boolean { return /^npm:thoth-mem(?:@|$)/u.test(source); }
+
 function isRelatedRecord(record: PiPackageRecord, desiredSource: string): boolean {
-  return record.source === desiredSource || /^npm:thoth-mem(?:@|$)/u.test(record.source) || isThothMemLocalRecord(record);
+  return record.source === desiredSource || isThothMemNpmSource(record.source) || isThothMemLocalRecord(record);
+}
+
+function isMissingProjectNpmPayload(record: PiPackageRecord): boolean {
+  return record.scope === 'project' && record.installedPath === null && isThothMemNpmSource(record.source);
 }
 
 function isLocalSource(source: string): boolean {
@@ -272,13 +290,19 @@ function readReceipt(path: string): PiReceipt | null {
   return value;
 }
 
-function expectedReceipt(source: string, provenance: PiReceipt['provenance'], version: string, installedPath: string, piVersion: string): PiReceipt {
-  return { schemaVersion: 1, host: 'pi', source, provenance, version, installedPath, piVersion };
+function expectedReceipt(source: string, provenance: PiReceipt['provenance'], version: string, installedPath: string, piVersion: string, fileFingerprints?: PiFileFingerprints): PiReceipt {
+  return { schemaVersion: 1, host: 'pi', source, provenance, version, installedPath, piVersion, ...(fileFingerprints ? { fileFingerprints } : {}) };
+}
+
+function sameFingerprints(left: PiFileFingerprints | undefined, right: PiFileFingerprints | undefined): boolean {
+  if (left === right) return true;
+  return !!left && !!right && Object.keys(left).length === Object.keys(right).length
+    && Object.entries(right).every(([file, hash]) => left[file] === hash);
 }
 
 function sameReceipt(left: PiReceipt | null, right: PiReceipt): boolean {
   return left !== null && Object.keys(left).length === Object.keys(right).length
-    && Object.keys(right).every((key) => left[key as keyof PiReceipt] === right[key as keyof PiReceipt]);
+    && Object.keys(right).every((key) => key === 'fileFingerprints' ? sameFingerprints(left.fileFingerprints, right.fileFingerprints) : left[key as keyof PiReceipt] === right[key as keyof PiReceipt]);
 }
 
 function journalPaths(options: PiSetupOptions): { journalPath: string; receiptPath: string; providerConfigPath: string } {
@@ -366,14 +390,19 @@ function isJournalPrior(record: PiPackageRecord, journal: PiJournal, scope: PiPa
 }
 
 function journalRelated(records: readonly PiPackageRecord[], journal: PiJournal, scope: PiPackageRecord['scope']): PiPackageRecord[] {
-  const related = records.filter((record) => isJournalDesired(record, journal, scope) || isJournalPrior(record, journal, scope));
-  const unexpected = records.filter((record) => (/^npm:thoth-mem(?:@|$)/u.test(record.source) || isThothMemLocalRecord(record)) && !related.includes(record));
+  const related = records.filter((record) => isJournalDesired(record, journal, scope) || isJournalPrior(record, journal, scope)
+    || (scope === 'project' && record.source === journal.priorSource && isMissingProjectNpmPayload(record)));
+  const unexpected = records.filter((record) => (isThothMemNpmSource(record.source) || isThothMemLocalRecord(record)) && !related.includes(record));
   if (unexpected.length > 0) throw new Error('Pi rollback found ambiguous thoth-mem package state');
   return related;
 }
 
 function removePackage(ctx: PiContext, record: PiPackageRecord, label: string): void {
-  if (ctx.projectRoot !== null && !isLocalSource(record.source)) assertProjectPackagePath(ctx.projectRoot, record.installedPath);
+  if (ctx.projectRoot !== null && !isLocalSource(record.source)) {
+    // Pi still has a scoped registration when the npm payload is missing from its destination.
+    const destination = isMissingProjectNpmPayload(record) ? join(ctx.projectRoot, '.pi', 'npm', 'node_modules', 'thoth-mem') : record.installedPath;
+    assertProjectPackagePath(ctx.projectRoot, destination);
+  }
   checked(ctx, ['remove', removalTarget(record), ...ctx.flags], label);
 }
 
@@ -446,10 +475,13 @@ function verifyDesiredCommit(ctx: PiContext, journal: PiJournal, receiptPath: st
   const matches = records.filter((record) => isJournalDesired(record, journal, ctx.scope));
   if (matches.length !== 1 || journalRelated(records, journal, ctx.scope).length !== 1
     || (isProjectLocalRegistration(ctx, journal.desiredSource) && !localSourceMatches(matches[0]!, journal.desiredSource))) throw new Error('Pi committed package state is invalid');
-  verifyRecord(ctx, matches[0]!, version, extensionProbe);
+  const fingerprints = verifyRecord(ctx, matches[0]!, version, extensionProbe);
   const installedPath = matches[0]!.installedPath!;
-  const wantedReceipt = expectedReceipt(journal.desiredSource, isLocalSource(journal.desiredSource) ? 'local' : 'public', version, installedPath, piVersion);
-  if (!sameReceipt(readReceipt(receiptPath), wantedReceipt)) throw new Error('Pi committed receipt is invalid');
+  const receipt = readReceipt(receiptPath);
+  // A journal committed without fingerprints can finish recovery; normal setup then records them.
+  const wantedReceipt = expectedReceipt(journal.desiredSource, isLocalSource(journal.desiredSource) ? 'local' : 'public', version, installedPath, piVersion,
+    receipt?.fileFingerprints === undefined ? undefined : fingerprints);
+  if (!sameReceipt(receipt, wantedReceipt)) throw new Error('Pi committed receipt is invalid');
 }
 
 function cleanupTerminal(ctx: PiContext, journalPath: string, journal: PiJournal, interruptAfter: PiSetupOptions['interruptAfter'], boundary: 'rollback-cleanup' | 'commit-cleanup', journalRemover: NonNullable<PiSetupOptions['journalRemover']>): void {
@@ -476,7 +508,7 @@ export function setupPi(options: PiSetupOptions = {}): PiSetupResult | UserScope
     if (localValue.name !== 'thoth-mem' || localValue.version !== version
       || !Array.isArray(localPi?.extensions) || localPi.extensions.length !== 1 || localPi.extensions[0] !== './dist/pi.js'
       || !Array.isArray(localPi?.skills) || localPi.skills.length !== 1 || localPi.skills[0] !== './integrations/pi/skills/thoth-mem') throw new Error('Local Pi package manifest or resources are invalid');
-    for (const relative of ['dist/pi.js', 'integrations/pi/skills/thoth-mem/SKILL.md', 'integrations/pi/skills/thoth-mem/references/observation-review.md', 'integrations/pi/skills/thoth-mem/references/pi.md']) {
+    for (const relative of PI_PACKAGE_RESOURCES) {
       if (!isRegularFile(join(localRoot, relative))) throw new Error(`Local Pi package resource is not a regular file: ${relative}`);
     }
   }
@@ -531,13 +563,16 @@ export function setupPi(options: PiSetupOptions = {}): PiSetupResult | UserScope
   if (current && !currentMatchesDesired && !receiptOwnsRecord(receipt, current)) throw new Error('Unowned Pi thoth-mem package provenance conflicts with managed setup');
   let currentVerified = false;
   let repairCurrent = false;
+  let currentFingerprints: PiFileFingerprints | undefined;
   if (currentMatchesDesired) {
     try {
       // Project status probes may inspect installed files, but must not execute them.
-      verifyRecord(ctx, current, version, projectRoot !== null && options.planOnly ? undefined : extensionProbe);
+      currentFingerprints = verifyRecord(ctx, current, version, projectRoot !== null && options.planOnly ? undefined : extensionProbe);
       currentVerified = true;
     } catch (error) {
-      if (!receiptOwnsRecord(receipt, current)) throw new Error(`Unowned matching Pi thoth-mem installation is invalid: ${error instanceof Error ? error.message : String(error)}`);
+      const planForMissingPayload = options.planOnly && isMissingProjectNpmPayload(current)
+        && (receipt?.source === current.source || previousJournal?.desiredSource === current.source);
+      if (!planForMissingPayload && !receiptOwnsRecord(receipt, current)) throw new Error(`Unowned matching Pi thoth-mem installation is invalid: ${error instanceof Error ? error.message : String(error)}`);
       repairCurrent = true;
     }
   }
@@ -547,8 +582,10 @@ export function setupPi(options: PiSetupOptions = {}): PiSetupResult | UserScope
   const needsRemove = current !== undefined && (!currentMatchesDesired || repairCurrent);
   const needsInstall = !current || !currentMatchesDesired || repairCurrent;
   const packageCurrent = currentMatchesDesired && currentVerified;
-  const wantedReceipt = packageCurrent ? expectedReceipt(desiredSource, localRoot ? 'local' : 'public', version, current.installedPath!, piVersion) : null;
+  const wantedReceipt = packageCurrent ? expectedReceipt(desiredSource, localRoot ? 'local' : 'public', version, current.installedPath!, piVersion, currentFingerprints) : null;
   const receiptCurrent = wantedReceipt !== null && sameReceipt(receipt, wantedReceipt);
+  const needsFingerprintVerification = options.planOnly && receipt !== null && currentFingerprints !== undefined
+    && !sameFingerprints(receipt.fileFingerprints, currentFingerprints);
   const packageActions = [
     ...(needsRemove ? [`${command} remove ${removalTarget(current)} ${flagText}`] : []),
     ...(needsInstall ? [`${command} install ${desiredSource} ${flagText}`] : []),
@@ -559,6 +596,7 @@ export function setupPi(options: PiSetupOptions = {}): PiSetupResult | UserScope
       ...(previousJournal && !recovered ? [`recover pending project setup journal ${journalPath}`] : []),
       ...packageActions,
       ...(packageActions.length > 0 ? [`verify ${desiredSource} manifest and resources`] : []),
+      ...(needsFingerprintVerification ? [`verify ${desiredSource} with the extension load probe`] : []),
       ...(packageActions.length > 0 || !receiptCurrent ? [`write project setup receipt ${receiptPath}`] : []),
     ];
   const complete = packageCurrent && providerCurrent;
@@ -601,12 +639,12 @@ export function setupPi(options: PiSetupOptions = {}): PiSetupResult | UserScope
     finalRecords ??= inspect(ctx);
     const matches = finalRecords.filter((record) => record.scope === ctx.scope && sourceMatchesDesired(record, desiredSource, localRoot));
     if (matches.length !== 1) throw new Error('Pi post-install package verification failed');
-    verifyRecord(ctx, matches[0]!, version, extensionProbe);
+    const installedFingerprints = verifyRecord(ctx, matches[0]!, version, extensionProbe);
     const unrelatedBefore = journal.managerRecordsBefore.filter((record) => !isJournalPrior(record, journal, ctx.scope));
     const unrelatedAfter = finalRecords.filter((record) => !isJournalDesired(record, journal, ctx.scope));
     if (!sameRecords(unrelatedBefore, unrelatedAfter)) throw new Error('Pi post-install package reconciliation failed');
     const installedPath = matches[0]!.installedPath!;
-    const committedReceipt = expectedReceipt(desiredSource, localRoot ? 'local' : 'public', version, installedPath, piVersion);
+    const committedReceipt = expectedReceipt(desiredSource, localRoot ? 'local' : 'public', version, installedPath, piVersion, installedFingerprints);
     atomicWriteText(receiptPath, `${JSON.stringify(committedReceipt, null, 2)}\n`);
     if (!sameReceipt(readReceipt(receiptPath), committedReceipt)) throw new Error('Pi setup receipt commit could not be verified');
     writeJournal(journalPath, { ...journal, mutationPhase: 'receipt-committed' });

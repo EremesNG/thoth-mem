@@ -47,7 +47,7 @@ class FakeProjectPi implements PiExecutor {
     if (args[0] === '--version') return { status: 0, stdout: '1.8.0\n', stderr: '' };
     if (args[1] === '--help') return { status: 0, stdout: `${args[0]} --no-approve${this.projectHelp ? ' --local --approve' : ''}\n`, stderr: '' };
     if (args[0] === 'list') {
-      const section = (title: string, records: PiPackageRecord[]) => records.length ? [title, ...records.flatMap((record) => [`  ${record.source}`, `    ${record.installedPath}`])] : [];
+      const section = (title: string, records: PiPackageRecord[]) => records.length ? [title, ...records.flatMap((record) => [`  ${record.source}`, ...(record.installedPath === null ? [] : [`    ${record.installedPath}`])])] : [];
       const lines = [...section('User packages:', this.userRecords), ...(args[1] === '--approve' ? section('Project packages:', this.projectRecords) : [])];
       return { status: 0, stdout: `${(lines.length ? lines : ['No packages installed.']).join('\n')}\n`, stderr: '' };
     }
@@ -67,7 +67,7 @@ class FakeProjectPi implements PiExecutor {
       const index = records.findIndex((record) => record.source === source || record.installedPath === source);
       if (index < 0) return { status: 1, stdout: '', stderr: `No matching package found for ${source}` };
       const [removed] = records.splice(index, 1);
-      if (removed!.source.startsWith('npm:')) rmSync(removed!.installedPath!, { recursive: true, force: true });
+      if (removed!.source.startsWith('npm:') && removed!.installedPath !== null) rmSync(removed!.installedPath, { recursive: true, force: true });
       if (project) this.writeSettings(cwd!);
       return { status: 0, stdout: '', stderr: '' };
     }
@@ -165,7 +165,7 @@ describe('Pi project-scope setup', () => {
     expect(run({ planOnly: true }).actions).toEqual([]);
   });
 
-  it('checks project files in plan without spawning the extension load probe', () => {
+  it('reports a changed extension as pending without spawning the extension load probe', () => {
     const { root, executor, run } = fixture();
     const childInvocations = vi.mocked(spawnSync);
     childInvocations.mockClear();
@@ -176,13 +176,43 @@ describe('Pi project-scope setup', () => {
     const extensionPath = join(executor.projectRecords[0]!.installedPath!, 'dist', 'pi.js');
     writeFileSync(extensionPath, 'throw new Error("must not execute this in a plan");\n');
     const before = treeSnapshot(root);
-    expect(run({ planOnly: true })).toMatchObject({ status: 'planned', changed: false, actions: [] });
+    expect(run({ planOnly: true })).toMatchObject({ status: 'planned', changed: false, actions: expect.arrayContaining([expect.stringContaining('verify ')]) });
     expect(treeSnapshot(root)).toEqual(before);
     rmSync(extensionPath);
     expect(run({ planOnly: true })).toMatchObject({ status: 'planned', changed: false, actions: [
       `pi remove ${npmSource} --local --approve`, `pi install ${npmSource} --local --approve`, expect.stringContaining('verify '), expect.stringContaining('write project setup receipt'),
     ] });
     expect(childInvocations).not.toHaveBeenCalled();
+  });
+
+  it('requires project receipt fingerprints for the manifest, extension and checked Skill files', () => {
+    const { executor, run, paths } = fixture();
+    const files = [
+      'package.json',
+      'dist/pi.js',
+      'integrations/pi/skills/thoth-mem/SKILL.md',
+      'integrations/pi/skills/thoth-mem/references/observation-review.md',
+      'integrations/pi/skills/thoth-mem/references/pi.md',
+    ];
+    run();
+    const installedPath = executor.projectRecords[0]!.installedPath!;
+    const receipt = JSON.parse(readFileSync(paths.receiptPath, 'utf8')) as Record<string, unknown>;
+    expect(receipt.fileFingerprints).toEqual(Object.fromEntries(files.map((file) => [file, createHash('sha256').update(readFileSync(join(installedPath, file))).digest('hex')])));
+    for (const file of files) {
+      const path = join(installedPath, file);
+      const before = readFileSync(path, 'utf8');
+      writeFileSync(path, `${before}\n`);
+      expect(run({ planOnly: true }).actions).not.toEqual([]);
+      writeFileSync(path, before);
+    }
+    expect(run({ planOnly: true }).actions).toEqual([]);
+
+    delete receipt.fileFingerprints;
+    writeFileSync(paths.receiptPath, JSON.stringify(receipt));
+    expect(run({ planOnly: true }).actions).toContainEqual(expect.stringContaining('write project setup receipt'));
+    expect(run()).toMatchObject({ status: 'complete', changed: true });
+    expect(executor.mutations).toHaveLength(1);
+    expect(run({ planOnly: true }).actions).toEqual([]);
   });
 
   it('plan lists pending recovery of a project journal and leaves it untouched', () => {
@@ -198,6 +228,51 @@ describe('Pi project-scope setup', () => {
     expect(run()).toMatchObject({ status: 'complete', changed: true, recovered: true });
     expect(existsSync(paths.journalPath)).toBe(false);
     expect(executor.projectRecords).toHaveLength(1);
+  });
+
+  it('recovers a journal-owned npm registration whose payload disappeared', () => {
+    const { root, executor, run, paths } = fixture();
+    expect(() => run({ interruptAfter: 'install' })).toThrow(/Simulated/u);
+    const configured = executor.projectRecords[0]!;
+    rmSync(configured.installedPath!, { recursive: true });
+    configured.installedPath = null;
+
+    expect(run({ planOnly: true })).toMatchObject({ status: 'planned', changed: false, actions: expect.arrayContaining([expect.stringContaining('recover pending')]) });
+    expect(executor.mutations).toHaveLength(1);
+    expect(run()).toMatchObject({ status: 'complete', changed: true, recovered: true });
+    expect(executor.mutations.slice(1)).toEqual([
+      { args: ['remove', npmSource, '--local', '--approve'], cwd: root },
+      { args: ['install', npmSource, '--local', '--approve'], cwd: root },
+    ]);
+    expect(existsSync(paths.journalPath)).toBe(false);
+  });
+
+  it('recovers when an interrupted switch leaves the prior npm registration without its payload', () => {
+    const { localRoot, executor, run, paths } = fixture();
+    run();
+    expect(() => run({ packageRoot: localRoot, interruptAfter: 'remove' })).toThrow(/Simulated/u);
+    executor.projectRecords.push({ scope: 'project', source: npmSource, installedPath: null });
+
+    expect(run({ packageRoot: localRoot })).toMatchObject({ status: 'complete', recovered: true, source: localRoot });
+    expect(existsSync(paths.journalPath)).toBe(false);
+    expect(executor.mutations.slice(2).map(({ args }) => args.slice(0, 2))).toEqual([
+      ['remove', npmSource], ['install', npmSource], ['remove', npmSource], ['install', localRoot],
+    ]);
+  });
+
+  it('does not remove a missing npm registration when its expected destination escapes the root', () => {
+    const { root, outside, executor, run, paths } = fixture();
+    expect(() => run({ interruptAfter: 'install' })).toThrow(/Simulated/u);
+    const modules = join(root, '.pi', 'npm', 'node_modules');
+    rmSync(modules, { recursive: true });
+    symlinkSync(outside, modules, 'junction');
+    executor.projectRecords[0]!.installedPath = null;
+    const journalBefore = readFileSync(paths.journalPath);
+
+    expect(() => run()).toThrow(/resolves outside the project root/u);
+    expect(executor.mutations).toHaveLength(1);
+    expect(readFileSync(paths.journalPath)).toEqual(journalBefore);
+    expect(treeSnapshot(outside)).toEqual([]);
   });
 
   it.each([false, true])('returns user-scope-active before any mutation or recovery (plan=%s)', (planOnly) => {
