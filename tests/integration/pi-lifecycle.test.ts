@@ -9,17 +9,17 @@ import { createPiLifecycleState, piInputCapture, piPostCompactInput, piPreCompac
 const roots: string[] = [];
 afterEach(() => { for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true }); });
 
-function fixture() {
+async function fixture() {
   const cwd = mkdtempSync(join(tmpdir(), 'thoth-pi-lifecycle-'));
   roots.push(cwd);
   const context = { cwd, sessionManager: { getSessionId: () => 'pi-session-1', getLeafId: () => 'leaf-1' } };
-  return { context, state: createPiLifecycleState(context) };
+  return { context, state: await createPiLifecycleState(context) };
 }
 
 describe('Pi lifecycle mapping', () => {
-  it('keeps recovery retries distinct per attempt and all run-scoped keys distinct across runs of one root', () => {
-    const { context, state } = fixture();
-    const resumed = createPiLifecycleState(context);
+  it('keeps recovery retries distinct per attempt and all run-scoped keys distinct across runs of one root', async () => {
+    const { context, state } = await fixture();
+    const resumed = await createPiLifecycleState(context);
     expect(state.runNonce).toMatch(/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/u);
     expect(resumed.runNonce).not.toBe(state.runNonce);
     const keys = (run: typeof state) => [
@@ -39,10 +39,10 @@ describe('Pi lifecycle mapping', () => {
     }
   });
 
-  it('keeps capture and compaction keys unchanged across run nonces and distinct for new entry IDs', () => {
-    const { context } = fixture();
-    const first = createPiLifecycleState(context, () => 'run-1');
-    const resumed = createPiLifecycleState(context, () => 'run-2');
+  it('keeps capture and compaction keys unchanged across run nonces and distinct for new entry IDs', async () => {
+    const { context } = await fixture();
+    const first = await createPiLifecycleState(context, () => 'run-1');
+    const resumed = await createPiLifecycleState(context, () => 'run-2');
     const input = { text: 'Continue verifying the lifecycle.', source: 'interactive', streamingBehavior: 'steer' };
     const preCompact = { firstKeptEntryId: 'entry-1', reason: 'manual', isRetry: false };
     const postCompact = { compactionEntryId: 'compact-1', summary: '## Goal\nVerify recovery.', reason: 'manual', isRetry: false };
@@ -53,8 +53,8 @@ describe('Pi lifecycle mapping', () => {
     expect(piPostCompactInput(resumed, { ...postCompact, compactionEntryId: 'compact-2' }).eventKey).not.toBe(piPostCompactInput(first, postCompact).eventKey);
   });
 
-  it('sanitizes before deriving distinct same-leaf root input keys and excludes extension input', () => {
-    const { context, state } = fixture();
+  it('sanitizes before deriving distinct same-leaf root input keys and excludes extension input', async () => {
+    const { context, state } = await fixture();
     const first = piInputCapture(state, context, { text: 'first API_KEY=secret-value', source: 'interactive', streamingBehavior: 'steer' })!;
     const retry = piInputCapture(state, context, { text: 'first API_KEY=secret-value', source: 'interactive', streamingBehavior: 'steer' })!;
     const second = piInputCapture(state, context, { text: 'second', source: 'rpc', streamingBehavior: 'steer' })!;
@@ -64,8 +64,8 @@ describe('Pi lifecycle mapping', () => {
     expect(piInputCapture(state, context, { text: 'delegated', source: 'extension' })).toBeUndefined();
   });
 
-  it('maps compaction without raw content and finalizes only true shutdown', () => {
-    const { state } = fixture();
+  it('maps compaction without raw content and finalizes only true shutdown', async () => {
+    const { state } = await fixture();
     expect(piPreCompactInput(state, { firstKeptEntryId: 'entry-1', reason: 'manual' })).not.toHaveProperty('content');
     expect(piPostCompactInput(state, { compactionEntryId: 'compact-1', reason: 'threshold' })).toMatchObject({ operation: 'guide_post_compact', harness: 'pi' });
     expect(piShutdownInput(state, { reason: 'reload' })).toBeUndefined();

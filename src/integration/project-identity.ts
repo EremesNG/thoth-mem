@@ -13,7 +13,7 @@ import {
   writeFileSync,
 } from 'node:fs';
 import { basename, dirname, join, resolve } from 'node:path';
-import { spawnSync } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 
 import type { ProjectIdentityInput } from '../memory-core/contracts.js';
 
@@ -29,20 +29,86 @@ function normalizePath(directory: string): string {
   return resolve(directory).replaceAll('\\', '/').replace(/\/$/u, '');
 }
 
-function runGit(directory: string, args: string[], options: { allowNonRepository?: boolean; env?: NodeJS.ProcessEnv } = {}): string | null {
-  const result = spawnSync('git', ['-C', directory, ...args], {
-    encoding: 'utf8',
-    env: options.env,
-    maxBuffer: 1024 * 1024,
-    windowsHide: true,
-  });
-  if (result.error) throw new Error(`Git project identity is unavailable: ${result.error.message}`);
-  if (result.status !== 0) {
-    const diagnostic = `${result.stderr}\n${result.stdout}`;
-    if (options.allowNonRepository && /not a git repository|outside repository/iu.test(diagnostic)) return null;
-    throw new Error(`Git project identity is unavailable: ${diagnostic.trim().slice(0, 300)}`);
-  }
+interface GitRequest {
+  directory: string;
+  args: string[];
+  allowNonRepository?: boolean;
+  env?: NodeJS.ProcessEnv;
+}
+
+// Resolution steps yield Git requests so one implementation serves both drivers.
+type GitSteps<T> = Generator<GitRequest, T, string | null>;
+
+const GIT_MAX_BUFFER = 1024 * 1024;
+const GIT_OPTIONS = { encoding: 'utf8', maxBuffer: GIT_MAX_BUFFER, windowsHide: true } as const;
+
+function gitUnavailable(message: string): Error {
+  return new Error(`Git project identity is unavailable: ${message}`);
+}
+
+function gitExitResult(request: GitRequest, stdout: string, stderr: string): null {
+  const diagnostic = `${stderr}\n${stdout}`;
+  if (request.allowNonRepository && /not a git repository|outside repository/iu.test(diagnostic)) return null;
+  throw gitUnavailable(diagnostic.trim().slice(0, 300));
+}
+
+function runGitSync(request: GitRequest): string | null {
+  const result = spawnSync('git', ['-C', request.directory, ...request.args], { ...GIT_OPTIONS, env: request.env });
+  if (result.error) throw gitUnavailable(result.error.message);
+  if (result.status !== 0) return gitExitResult(request, result.stdout, result.stderr);
   return result.stdout;
+}
+
+function runGitAsync(request: GitRequest): Promise<string | null> {
+  return new Promise((resolvePromise, reject) => {
+    const child = spawn('git', ['-C', request.directory, ...request.args], {
+      env: request.env, windowsHide: GIT_OPTIONS.windowsHide, stdio: ['ignore', 'pipe', 'pipe'],
+    });
+    const stdout: Buffer[] = [];
+    const stderr: Buffer[] = [];
+    let bytes = 0;
+    const collect = (chunks: Buffer[]) => (chunk: Buffer): void => {
+      if (bytes > GIT_MAX_BUFFER) return;
+      // spawnSync limits the combined raw bytes, unlike execFile's per-stream cap.
+      bytes += chunk.length;
+      if (bytes > GIT_MAX_BUFFER) {
+        reject(gitUnavailable('spawn git ENOBUFS'));
+        child.kill();
+        return;
+      }
+      chunks.push(chunk);
+    };
+    child.stdout.on('data', collect(stdout));
+    child.stderr.on('data', collect(stderr));
+    child.once('error', (error) => reject(gitUnavailable(error.message)));
+    child.once('close', (status) => {
+      if (bytes > GIT_MAX_BUFFER) return;
+      const output = Buffer.concat(stdout).toString('utf8');
+      try {
+        resolvePromise(status === 0 ? output : gitExitResult(request, output, Buffer.concat(stderr).toString('utf8')));
+      } catch (failure) { reject(failure); }
+    });
+  });
+}
+
+function driveSync<T>(steps: GitSteps<T>): T {
+  let step = steps.next();
+  while (!step.done) {
+    let output: string | null;
+    try { output = runGitSync(step.value); } catch (error) { step = steps.throw(error); continue; }
+    step = steps.next(output);
+  }
+  return step.value;
+}
+
+async function driveAsync<T>(steps: GitSteps<T>): Promise<T> {
+  let step = steps.next();
+  while (!step.done) {
+    let output: string | null;
+    try { output = await runGitAsync(step.value); } catch (error) { step = steps.throw(error); continue; }
+    step = steps.next(output);
+  }
+  return step.value;
 }
 
 export function normalizeGitRemote(remote: string): string | undefined {
@@ -63,20 +129,20 @@ export function normalizeGitRemote(remote: string): string | undefined {
   return `${address.hostname.toLowerCase()}${port}/${path}`;
 }
 
-function readGitFingerprint(directory: string, args: string[]): string | undefined {
+function* readGitFingerprint(directory: string, args: string[]): GitSteps<string | undefined> {
   try {
     // Keep the history walk offline even when a partial clone is missing objects.
     const env = { ...process.env, GIT_NO_LAZY_FETCH: '1', GIT_ALLOW_PROTOCOL: '' };
-    return runGit(directory, args, { env })?.replace(/\r?\n$/u, '');
+    return (yield { directory, args, env })?.replace(/\r?\n$/u, '');
   } catch {
     return undefined;
   }
 }
 
-function gitFingerprints(directory: string): ProjectIdentityInput['fingerprints'] {
-  const origin = readGitFingerprint(directory, ['remote', 'get-url', 'origin']);
+function* gitFingerprints(directory: string): GitSteps<ProjectIdentityInput['fingerprints']> {
+  const origin = yield* readGitFingerprint(directory, ['remote', 'get-url', 'origin']);
   const remote = origin && normalizeGitRemote(origin);
-  const roots = readGitFingerprint(directory, ['rev-list', '--max-parents=0', 'HEAD']);
+  const roots = yield* readGitFingerprint(directory, ['rev-list', '--max-parents=0', 'HEAD']);
   if (!remote && !roots) return undefined;
   return {
     ...(remote ? { remote } : {}),
@@ -121,8 +187,8 @@ function publishMarker(commonDirectory: string, options: ProjectIdentityResolver
   }
 }
 
-function worktreePaths(directory: string): string[] {
-  const output = runGit(directory, ['worktree', 'list', '--porcelain', '-z']);
+function* worktreePaths(directory: string): GitSteps<string[]> {
+  const output = yield { directory, args: ['worktree', 'list', '--porcelain', '-z'] };
   if (output === null) return [];
   const paths = output
     .split('\0')
@@ -135,6 +201,15 @@ function worktreePaths(directory: string): string[] {
 }
 
 export function resolveLocalProjectIdentity(directory: string, options: ProjectIdentityResolverOptions = {}): ProjectIdentityInput {
+  return driveSync(resolutionSteps(directory, options));
+}
+
+// Hosts with a live event loop must use this form so Git never blocks it.
+export function resolveLocalProjectIdentityAsync(directory: string, options: ProjectIdentityResolverOptions = {}): Promise<ProjectIdentityInput> {
+  return driveAsync(resolutionSteps(directory, options));
+}
+
+function* resolutionSteps(directory: string, options: ProjectIdentityResolverOptions): GitSteps<ProjectIdentityInput> {
   if (!existsSync(resolve(directory))) {
     const normalized = normalizePath(directory);
     return { key: `path:${normalized}`, name: basename(normalized), aliases: [], rootHint: resolve(directory) };
@@ -142,12 +217,12 @@ export function resolveLocalProjectIdentity(directory: string, options: ProjectI
   // The native API also expands Windows 8.3 names to a stable long path.
   const root = realpathSync.native(resolve(directory));
   if (!statSync(root).isDirectory()) throw new Error('Project workspace must be a directory');
-  const insideWorktree = runGit(root, ['rev-parse', '--is-inside-work-tree'], { allowNonRepository: true });
+  const insideWorktree = yield { directory: root, args: ['rev-parse', '--is-inside-work-tree'], allowNonRepository: true };
   if (insideWorktree === null || insideWorktree.trim() !== 'true') {
     return { key: `path:${normalizePath(root)}`, name: basename(root), aliases: [], rootHint: root };
   }
 
-  const commonOutput = runGit(root, ['rev-parse', '--path-format=absolute', '--git-common-dir']);
+  const commonOutput = yield { directory: root, args: ['rev-parse', '--path-format=absolute', '--git-common-dir'] };
   if (commonOutput === null) throw new Error('Git common directory is unavailable');
   const commonDirectory = realpathSync.native(resolve(root, commonOutput.trim()));
   if (!statSync(commonDirectory).isDirectory()) throw new Error('Git common directory is invalid');
@@ -155,11 +230,11 @@ export function resolveLocalProjectIdentity(directory: string, options: ProjectI
   if (dirname(markerPath) !== commonDirectory) throw new Error('Git project identity marker escaped its boundary');
 
   const uuid = publishMarker(commonDirectory, options);
-  const orderedWorktrees = worktreePaths(root);
+  const orderedWorktrees = yield* worktreePaths(root);
   const currentPath = normalizePath(root);
   const paths = orderedWorktrees.includes(currentPath) ? orderedWorktrees : [currentPath, ...orderedWorktrees];
   const mainWorktree = paths[0] ?? currentPath;
-  const fingerprints = gitFingerprints(root);
+  const fingerprints = yield* gitFingerprints(root);
   return {
     key: `git:${uuid}`,
     name: basename(mainWorktree),
