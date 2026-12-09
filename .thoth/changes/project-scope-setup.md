@@ -267,4 +267,7 @@ After PASS, root pastes the Oracle's unchanged final-verification envelope here.
 - S-8: PENDING | check | evidence
 - Source: .thoth/specs/cli/spec.md | sha256:8e6428a0a4e01380602e2b7fd98229b5eaef7cd4e338cb22557a461facc2c726
 
+- Final verification round 1 (fresh Oracle, FAIL, valid verdict, digest match 5e5640c5…67e1; build + tests/setup 194 passed). Open outcomes: F1 (R-1/R-3) Pi project rollback skips containment for local sources and recursively deletes/replaces the prior installed path, which can be an external local checkout (src/setup/pi.ts ~291–319, 361–379); F2 (R-4) Pi project plan verifies a matching install by importing its extension in a Node subprocess with write access, so plan is not provably read-only (pi.ts ~111–137, 495–525); F3 (R-4) OpenCode plan/setup accept a receipt bound to a config path that no longer exists (renaming opencode.json to opencode.jsonc still reported current) (opencode.ts ~217–266). Repairs routed to the Pi and OpenCode owners.
+- Round 1 repairs: F3 8714e94 (OpenCode project receipt current only when schema-valid and matching the selected config path, plugin entry, scope and root; rename json→jsonc lists a receipt action and setup refreshes it); F1+F2 4026223 (Pi project rollback re-registers local-path sources without touching checkout bytes; npm backup/restore rechecks physical containment; project plan uses non-executing verification, no load-probe child). Root checks: build OK; `tests/setup` 11 files / 207 passed.
+
 **Archive**: PENDING
