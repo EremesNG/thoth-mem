@@ -63,8 +63,16 @@ On Windows, an implicit `codex` manager command follows the operator-visible `cm
 
 Pi setup checks `pi --version`, the `install`, `remove`, and `list` help
 contracts, and an independently parsed `pi list --no-approve` record before
-reporting completion. It is global/user-scoped; project-local Pi state is a
-provenance conflict. Plan mode performs no writes, repeated matching setup is
+reporting completion. User-scope setup treats project-local thoth-mem Pi state
+as a provenance conflict. Project scope (`--scope=project --project-root`) is a
+separate mode: Pi runs with cwd = root and `--local --approve`, verification
+requires the exact source under `Project packages:`, and state lives under
+`<root>/.thoth-mem/` (self-ignoring `.gitignore`). A user-scope thoth-mem Pi
+package yields `user-scope-active` (exit 1, zero mutation), and project
+`--plan --json` returning `planned`/`changed=false`/`actions=[]` is the status
+probe; it writes nothing and load-checks the installed extension under Node's
+permission model (`--permission`, else `--experimental-permission`; filesystem
+writes and child processes denied, no network isolation). Plan mode performs no writes, repeated matching setup is
 `changed=false`, and an interrupted or failed operation rolls back only the
 receipt-owned package/configuration state while preserving unrelated Pi data.
 

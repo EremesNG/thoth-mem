@@ -1,4 +1,4 @@
-import { existsSync, mkdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, readdirSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
@@ -495,5 +495,18 @@ describe('native Codex and Claude manager setup', () => {
     expect(executor.marketplace).toBe(false);
     expect(executor.plugin).toBe(false);
     expect(executor.calls.some(({ args }) => args.join(' ') === 'plugin marketplace remove thoth-plugins')).toBe(true);
+  });
+});
+
+describe('native manager project scope', () => {
+  test('rejects Codex project scope before any manager command or write', () => {
+    const homeDir = temporaryHome('codex-project');
+    const projectRoot = temporaryHome('codex-project-root');
+    const executor = new FakeManager('codex');
+    expect(() => setupNativeManager({ host: 'codex', homeDir, executor, scope: { kind: 'project', root: projectRoot } }))
+      .toThrow('project scope is not supported for codex');
+    expect(executor.calls).toEqual([]);
+    expect(readdirSync(projectRoot)).toEqual([]);
+    expect(readdirSync(homeDir)).toEqual([]);
   });
 });

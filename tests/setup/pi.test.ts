@@ -590,3 +590,17 @@ describe('Pi managed setup', () => {
     expect(executor.calls.filter((args) => ['install', 'remove'].includes(args[0]!) && args[1] !== '--help')).toEqual([]);
   });
 });
+
+describe('Pi user scope with an explicit scope option', () => {
+  it('keeps user argv and children without cwd', () => {
+    const { homeDir, publicRoot } = fixture();
+    const cwds: Array<string | undefined> = [];
+    const inner = new FakePi(publicRoot);
+    const executor: PiExecutor = { run: (command, args, ...rest) => { cwds.push(rest[0]); return inner.run(command, args); } };
+    expect(setupPi({ homeDir, executor, scope: { kind: 'user' } })).toMatchObject({ status: 'complete', changed: true });
+    expect(cwds.every((cwd) => cwd === undefined)).toBe(true);
+    expect(inner.calls).toContainEqual(['install', expect.stringMatching(/^npm:thoth-mem@/u), '--no-approve']);
+    expect(inner.calls).toContainEqual(['list', '--no-approve']);
+    expect(inner.calls.some((args) => args.includes('--local') || args.includes('--approve'))).toBe(false);
+  });
+});
