@@ -5,6 +5,7 @@ import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'nod
 import { fileURLToPath } from 'node:url';
 
 import { getRuntimeConfigPath, loadRuntimeConfig, persistRuntimeConfig } from '../config/runtime.js';
+import { SetupScopeError, assertPhysicallyContained, ensureProjectGitignore, projectStatePaths, userScopeActiveResult, type SetupScope, type UserScopeActiveResult } from './scope.js';
 import { atomicWriteText } from './transaction.js';
 
 export type NativeManagerHost = 'codex' | 'claude';
@@ -42,7 +43,7 @@ export interface ManagerCommandResult {
 }
 
 export interface NativeManagerExecutor {
-  run(command: string, args: string[]): ManagerCommandResult;
+  run(command: string, args: string[], options?: { cwd?: string }): ManagerCommandResult;
 }
 
 export interface NativeManagerInvocationOptions {
@@ -58,6 +59,7 @@ export interface NativeManagerInvocation {
 
 export interface NativeManagerSetupOptions {
   host: NativeManagerHost;
+  scope?: SetupScope;
   homeDir?: string;
   env?: NodeJS.ProcessEnv;
   packageRoot?: string;
@@ -136,7 +138,7 @@ export function getNativeManagerInvocation(
 class ProcessManagerExecutor implements NativeManagerExecutor {
   constructor(private readonly env: NodeJS.ProcessEnv, private readonly implicitCodex: boolean) {}
 
-  run(command: string, args: string[]): ManagerCommandResult {
+  run(command: string, args: string[], options?: { cwd?: string }): ManagerCommandResult {
     const invocation = getNativeManagerInvocation(command, args, {
       commandShell: this.env.ComSpec ?? this.env.COMSPEC,
       implicitCodex: this.implicitCodex,
@@ -144,6 +146,7 @@ class ProcessManagerExecutor implements NativeManagerExecutor {
     const result = spawnSync(invocation.command, invocation.args, {
       encoding: 'utf8',
       env: this.env,
+      ...(options?.cwd ? { cwd: options.cwd } : {}),
       shell: false,
       windowsHide: true,
     });
@@ -374,11 +377,11 @@ function legacyManagerClean(state: ManagerState): boolean {
   return state.legacyPluginIds.length === 0 && state.legacyMarketplaceNames.length === 0 && state.legacyMarketplaceConflicts.length === 0;
 }
 
-function managerCapabilities(host: NativeManagerHost, executor: NativeManagerExecutor, command: string): boolean {
+function managerCapabilities(host: NativeManagerHost, executor: NativeManagerExecutor, command: string, cwd?: { cwd: string }): boolean {
   const commands = host === 'codex'
     ? [['plugin', '--help'], ['plugin', 'marketplace', 'add', '--help'], ['plugin', 'marketplace', 'remove', '--help'], ['plugin', 'add', '--help'], ['plugin', 'remove', '--help'], ['plugin', 'list', '--help']]
     : [['plugin', '--help'], ['plugin', 'marketplace', 'add', '--help'], ['plugin', 'install', '--help'], ['plugin', 'uninstall', '--help'], ['plugin', 'list', '--help']];
-  const text = commands.map((args) => executor.run(command, args)).filter((result) => result.status === 0).map((result) => result.stdout).join('\n');
+  const text = commands.map((args) => executor.run(command, args, cwd)).filter((result) => result.status === 0).map((result) => result.stdout).join('\n');
   const required = host === 'codex' ? ['marketplace add', 'marketplace remove', 'plugin add', 'plugin remove', 'plugin list'] : ['marketplace add', 'plugin install', 'plugin uninstall', 'plugin list'];
   return required.every((fragment) => text.includes(fragment));
 }
@@ -406,11 +409,19 @@ function loadJournal(path: string, host: NativeManagerHost, identity: ManagerIde
   return value;
 }
 
-function writeJournal(path: string, journal: ManagerJournal): void {
+function writeJournal(path: string, journal: ManagerJournal | ProjectJournal): void {
   atomicWriteText(path, `${JSON.stringify(journal, null, 2)}\n`);
 }
 
-export function setupNativeManager(options: NativeManagerSetupOptions): NativeManagerSetupResult {
+export function setupNativeManager(options: Omit<NativeManagerSetupOptions, 'scope'> & { scope: { kind: 'project'; root: string } }): NativeManagerSetupResult | UserScopeActiveResult;
+export function setupNativeManager(options: Omit<NativeManagerSetupOptions, 'scope'> & { scope?: { kind: 'user' } }): NativeManagerSetupResult;
+export function setupNativeManager(options: NativeManagerSetupOptions): NativeManagerSetupResult | UserScopeActiveResult;
+export function setupNativeManager(options: NativeManagerSetupOptions): NativeManagerSetupResult | UserScopeActiveResult {
+  if (options.scope?.kind === 'project') {
+    if (options.host !== 'claude') throw new Error('project scope is not supported for codex; codex supports only user scope');
+    if (options.packageRoot !== undefined || options.dataDir !== undefined) throw new Error('claude project scope does not accept a local package root or data directory');
+    return setupClaudeProject(options, options.scope.root);
+  }
   const packageRoot = resolve(options.packageRoot ?? defaultPackageRoot());
   const version = executingVersion(packageRoot);
   const wantedRuntimeEntry = options.packageRoot ? localRuntimeEntry(packageRoot) : null;
@@ -609,4 +620,190 @@ export function setupNativeManager(options: NativeManagerSetupOptions): NativeMa
   atomicWriteText(receiptPath, `${JSON.stringify({ schemaVersion: 1, host: options.host, source, version, result: 'complete', outcomes: journal.outcomes, ...(cleanupReceipt ? { cleanup: cleanupReceipt } : {}), verification: verification(state, options.host) }, null, 2)}\n`);
   rmSync(journalPath, { force: true });
   return { ...resultBase(options, source, version, state, actions), status: 'complete', changed, strategy: 'plugin_manager', receiptPath, recovered, restartRequired: changed, warnings, diagnostics };
+}
+
+interface ProjectJournal {
+  schemaVersion: 3;
+  operationId: string;
+  host: 'claude';
+  projectRoot: string;
+  pluginId: ManagerIdentity['pluginId'];
+  source: string;
+  version: string;
+  before: { marketplace: boolean; plugin: boolean; enabled: boolean };
+  outcomes: Array<{ operation: string; status: number | null }>;
+}
+
+interface ProjectState {
+  listed: boolean;
+  ambiguous: boolean;
+  declared: boolean;
+  declarationConflict: boolean;
+  settingsEnabled: boolean;
+  record: Record<string, unknown> | null;
+  userActive: boolean;
+}
+
+function comparablePath(path: string): string {
+  let real = resolve(path);
+  try { real = realpathSync.native(real); } catch { /* compare the resolved path */ }
+  return process.platform === 'win32' ? real.toLowerCase() : real;
+}
+
+function asRecord(value: unknown): Record<string, unknown> {
+  return value && typeof value === 'object' && !Array.isArray(value) ? value as Record<string, unknown> : {};
+}
+
+function inspectClaudeProject(executor: NativeManagerExecutor, command: string, root: string, settingsPath: string): ProjectState {
+  const cwd = { cwd: root };
+  const marketplaces = recordArray(parseJson(executor.run(command, ['plugin', 'marketplace', 'list', '--json'], cwd), 'claude marketplace inspection'))
+    .filter((item) => item.name === MARKETPLACE_NAME);
+  const plugins = recordArray(parseJson(executor.run(command, ['plugin', 'list', '--json'], cwd), 'claude plugin inspection'))
+    .filter((item) => item.id === managerIdentity().pluginId);
+  let settings: Record<string, unknown> = {};
+  const file = lstatIfPresent(settingsPath);
+  if (file) settings = parseObjectFile(settingsPath, 'Project .claude/settings.json');
+  const declaration = asRecord(asRecord(settings.extraKnownMarketplaces)[MARKETPLACE_NAME]);
+  const declaredSource = asRecord(declaration.source);
+  const declared = declaredSource.source === 'git' && typeof declaredSource.url === 'string' && normalizeSource(declaredSource.url) === normalizeSource(MARKETPLACE_SOURCE);
+  return {
+    listed: marketplaces.some((item) => marketplaceMatches(item, MARKETPLACE_SOURCE, MARKETPLACE_NAME)),
+    ambiguous: marketplaces.some((item) => !marketplaceMatches(item, MARKETPLACE_SOURCE, MARKETPLACE_NAME)),
+    declared,
+    declarationConflict: Object.keys(declaration).length > 0 && !declared,
+    settingsEnabled: asRecord(settings.enabledPlugins)[managerIdentity().pluginId] === true,
+    record: plugins.find((item) => item.scope === 'project' && typeof item.projectPath === 'string' && comparablePath(item.projectPath) === comparablePath(root)) ?? null,
+    userActive: plugins.some((item) => item.scope === 'user' && item.enabled !== false),
+  };
+}
+
+function setupClaudeProject(options: NativeManagerSetupOptions, root: string): NativeManagerSetupResult | UserScopeActiveResult {
+  const version = executingVersion(resolve(options.packageRoot ?? defaultPackageRoot()));
+  const identity = managerIdentity();
+  const command = commandFor('claude', options.command);
+  const executor = options.executor ?? new ProcessManagerExecutor(managerEnvironment(options), false);
+  const cwd = { cwd: root };
+  const paths = projectStatePaths(root, 'claude');
+  const settingsPath = join(root, '.claude', 'settings.json');
+  const source = MARKETPLACE_SOURCE;
+  const scopedHelp = (args: string[]) => {
+    const help = executor.run(command, [...args, '--help'], cwd);
+    return help.status === 0 && help.stdout.includes('--scope');
+  };
+  const capable = managerCapabilities('claude', executor, command, cwd)
+    && [['plugin', 'marketplace', 'add'], ['plugin', 'install'], ['plugin', 'uninstall'], ['plugin', 'marketplace', 'remove']].every(scopedHelp);
+  const scopedEnable = scopedHelp(['plugin', 'enable']);
+
+  let state: ProjectState;
+  try { state = inspectClaudeProject(executor, command, root, settingsPath); }
+  catch (error) {
+    return unsupportedProjectResult(options, source, version, [(error instanceof Error ? error.message : String(error)).slice(0, 300), 'Native manager capability inspection failed; no legacy fallback was selected.']);
+  }
+  if (state.userActive) return userScopeActiveResult('claude', root);
+
+  const verifiedState = (current: ProjectState): ManagerState => ({
+    ...emptyManagerState(),
+    marketplace: current.listed && current.declared,
+    marketplaceAmbiguous: current.ambiguous,
+    plugin: current.record !== null,
+    enabled: current.record?.enabled === true && current.settingsEnabled,
+    versionExact: current.record?.version === version,
+  });
+  const actionsFor = (current: ProjectState, pendingJournal: boolean, receiptCurrent: boolean): string[] => {
+    const plugin = verifiedState(current);
+    if (centralManagerVerified(plugin) && !pendingJournal && receiptCurrent) return [];
+    return [
+      ...(pendingJournal ? ['recover the pending project journal'] : []),
+      ...(current.listed && current.declared ? [] : [`${command} plugin marketplace add ${source} --scope project`]),
+      ...(plugin.plugin && plugin.versionExact && !plugin.enabled && scopedEnable
+        ? [`${command} plugin enable ${identity.pluginId} --scope project`]
+        : plugin.plugin && plugin.enabled && plugin.versionExact ? [] : [`${command} plugin install ${identity.pluginId} --scope project`]),
+      `verify project .claude/settings.json and enabled ${identity.pluginId} state`,
+      ...(receiptCurrent ? [] : [`write ${paths.receiptPath}`]),
+      'restart Claude Code',
+    ];
+  };
+  const finish = (status: NativeManagerSetupResult['status'], current: ProjectState, extra: Partial<NativeManagerSetupResult>): NativeManagerSetupResult => ({
+    ...resultBase(options, source, version, verifiedState(current), []),
+    status, changed: false, strategy: 'plugin_manager', receiptPath: null, recovered: false, restartRequired: false, warnings: [], diagnostics: [], ...extra,
+  });
+
+  if (!capable) return unsupportedProjectResult(options, source, version, ['claude native manager capability contract is incomplete or unsafe for project scope.']);
+  try { for (const path of [paths.journalPath, paths.receiptPath, paths.gitignorePath, join(root, '.claude'), settingsPath]) assertPhysicallyContained(root, path); }
+  catch (error) {
+    if (!(error instanceof SetupScopeError)) throw error;
+    return finish('requires-user-action', state, { diagnostics: [`${error.message}; no manager mutation was attempted.`] });
+  }
+  if (state.ambiguous || state.declarationConflict) {
+    return finish('requires-user-action', state, { diagnostics: [`A ${identity.marketplaceName} marketplace with different provenance already exists; no manager mutation was attempted.`] });
+  }
+  const current = verifiedState(state);
+  if (current.plugin && current.versionExact && !current.enabled && !scopedEnable) {
+    return finish('requires-user-action', state, { diagnostics: ['The project thoth-mem plugin is disabled and this Claude Code cannot enable it with --scope project; enable it manually.'] });
+  }
+  const pendingJournal = existsSync(paths.journalPath);
+  const receiptCurrent = projectReceiptCurrent(paths.receiptPath, root, source, version);
+  const pending = actionsFor(state, pendingJournal, receiptCurrent);
+  if (options.planOnly) return finish('planned', state, { actions: pending });
+
+  const ready = centralManagerVerified(current);
+  if (ready && !pendingJournal && receiptCurrent) return finish('complete', state, {});
+  ensureProjectGitignore(root);
+  let journal: ProjectJournal | null = null;
+  if (pendingJournal) {
+    journal = JSON.parse(readFileSync(paths.journalPath, 'utf8')) as ProjectJournal;
+    if (journal.schemaVersion !== 3 || journal.host !== 'claude' || journal.projectRoot !== root || journal.pluginId !== identity.pluginId || journal.source !== source || !Array.isArray(journal.outcomes)) throw new Error('claude in-progress manager receipt is invalid');
+  }
+  const recovered = journal !== null;
+  const writeReceipt = (result: 'complete' | 'requires-user-action', outcomes: ProjectJournal['outcomes'], final: ProjectState) => {
+    atomicWriteText(paths.receiptPath, `${JSON.stringify({ schemaVersion: 1, host: 'claude', scope: 'project', projectRoot: root, source, version, result, outcomes, verification: verification(verifiedState(final), 'claude') }, null, 2)}\n`);
+    rmSync(paths.journalPath, { force: true });
+  };
+  if (ready) {
+    writeReceipt('complete', journal?.outcomes ?? [], state);
+    return finish('complete', state, { changed: true, actions: pending, receiptPath: paths.receiptPath, recovered, restartRequired: recovered });
+  }
+
+  const active: ProjectJournal = journal ?? {
+    schemaVersion: 3, operationId: randomUUID(), host: 'claude', projectRoot: root, pluginId: identity.pluginId, source, version,
+    before: { marketplace: state.declared, plugin: state.record !== null, enabled: current.enabled }, outcomes: [],
+  };
+  if (!journal) writeJournal(paths.journalPath, active);
+  const mutate = (operation: string, args: string[]) => {
+    active.outcomes.push({ operation, status: executor.run(command, args, cwd).status });
+    writeJournal(paths.journalPath, active);
+    state = inspectClaudeProject(executor, command, root, settingsPath);
+  };
+  if (!(state.listed && state.declared)) {
+    mutate('marketplace-add', ['plugin', 'marketplace', 'add', source, '--scope', 'project']);
+    if (options.interruptAfter === 'marketplace') throw new Error('Simulated manager interruption after marketplace');
+  }
+  const afterMarketplace = verifiedState(state);
+  if (afterMarketplace.marketplace && !centralManagerVerified(afterMarketplace)) {
+    const enableOnly = afterMarketplace.plugin && afterMarketplace.versionExact && !afterMarketplace.enabled && scopedEnable;
+    mutate(enableOnly ? 'plugin-enable' : 'plugin-install', enableOnly ? ['plugin', 'enable', identity.pluginId, '--scope', 'project'] : ['plugin', 'install', identity.pluginId, '--scope', 'project']);
+  }
+
+  if (centralManagerVerified(verifiedState(state))) {
+    writeReceipt('complete', active.outcomes, state);
+    return finish('complete', state, { changed: true, actions: pending, receiptPath: paths.receiptPath, recovered, restartRequired: true });
+  }
+  if (!active.before.plugin && state.record) mutate('rollback-uninstall', ['plugin', 'uninstall', identity.pluginId, '--scope', 'project', '--yes']);
+  if (!active.before.marketplace && state.declared && !state.record) mutate('rollback-marketplace-remove', ['plugin', 'marketplace', 'remove', identity.marketplaceName, '--scope', 'project']);
+  writeReceipt('requires-user-action', active.outcomes, state);
+  return finish('requires-user-action', state, { changed: true, actions: pending, receiptPath: paths.receiptPath, recovered, diagnostics: ['Native manager post-state remained incomplete; project state introduced by this run was rolled back.'] });
+}
+
+function unsupportedProjectResult(options: NativeManagerSetupOptions, source: string, version: string, diagnostics: string[]): NativeManagerSetupResult {
+  return {
+    ...resultBase(options, source, version, emptyManagerState(), []),
+    status: 'unsupported', changed: false, strategy: 'unsupported', receiptPath: null, recovered: false, restartRequired: false, warnings: [], diagnostics,
+  };
+}
+
+function projectReceiptCurrent(path: string, root: string, source: string, version: string): boolean {
+  try {
+    const receipt = asRecord(JSON.parse(readFileSync(path, 'utf8')) as unknown);
+    return receipt.result === 'complete' && receipt.scope === 'project' && receipt.projectRoot === root && receipt.source === source && receipt.version === version;
+  } catch { return false; }
 }

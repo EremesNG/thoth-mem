@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto';
-import { chmodSync, cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { chmodSync, cpSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, readlinkSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { basename, delimiter, dirname, join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
@@ -409,6 +409,42 @@ process.stdout.write('native-pi-ok');
   assert(requests.length > 0 && requests.every((request) => request.startsWith('/')), 'Registry request log is invalid.');
   assertRealPiUnchanged(realPiHome, realPiBefore);
 
+  // Independent lane: Pi project scope against a disposable project, separate from the disposable home.
+  const piProject = isolatedPiEnvironment('project-scope');
+  loopbackPiEnvironment(piProject, registry.url);
+  const projectDir = joinDirectory(piProject.root, 'project');
+  const projectRoot = realpathSync(projectDir);
+  const homeDir = piProject.env.HOME;
+  // Host-owned npm cache/npmrc live under <root>/npm and are outside the digested trees; the disposable home, agent and session dirs are digested.
+  // Pi itself creates auth.json and models-store.json in its agent dir on first run; they are host-owned and excluded (asserted thoth-free below).
+  const hostOwned = new Set(['auth.json', 'models-store.json'].map((name) => join(piProject.agent, name)));
+  const digestTrees = () => treeDigest([homeDir, piProject.agent, piProject.sessions, piProject.data], hostOwned);
+  const homeBefore = digestTrees();
+  const filesBefore = treeFiles([homeDir, piProject.agent, piProject.sessions, piProject.data], hostOwned);
+  const projectSetup = jsonOutput(run(process.execPath, [cli, 'setup', 'pi', '--scope=project', `--project-root=${projectDir}`, '--json'], { cwd: tmpdir(), env: piProject.env }));
+  assert(projectSetup.status === 'complete' && projectSetup.scope === 'project' && projectSetup.projectRoot === projectRoot, 'Packed Pi project setup did not complete with the realpath project root.');
+  assert(projectSetup.source === `npm:thoth-mem@${manifest.version}`, 'Packed Pi project setup did not use the exact public candidate source.');
+  const projectSettings = json(join(projectRoot, '.pi', 'settings.json'));
+  assert(Array.isArray(projectSettings.packages) && projectSettings.packages.length === 1 && (typeof projectSettings.packages[0] === 'string' ? projectSettings.packages[0] : projectSettings.packages[0]?.source) === projectSetup.source, 'Project .pi/settings.json does not list exactly the candidate source.');
+  assert(statSync(join(projectRoot, '.pi', 'npm', 'node_modules', 'thoth-mem')).isDirectory(), 'Pi project package is not installed under <project>/.pi/.');
+  const projectState = join(projectRoot, '.thoth-mem');
+  assert(readFileSync(join(projectState, '.gitignore'), 'utf8').trim() === '*' && existsSync(join(projectState, 'receipts', 'pi.json')), 'Project thoth-mem state lacks its self-ignoring .gitignore or Pi receipt.');
+  assert(!existsSync(join(piProject.env.XDG_CONFIG_HOME, 'thoth-mem')) && !existsSync(join(homeDir, '.thoth-mem')) && !existsSync(join(piProject.agent, 'thoth-mem')), 'Project scope wrote thoth-mem state into the disposable home.');
+  assert(!existsSync(join(piProject.data, 'memory.sqlite')), 'Project setup wrote runtime memory data.');
+  const projectRepeat = jsonOutput(run(process.execPath, [cli, 'setup', 'pi', '--scope=project', `--project-root=${projectDir}`, '--json'], { cwd: tmpdir(), env: piProject.env }));
+  assert(projectRepeat.status === 'complete' && projectRepeat.changed === false, 'Repeated Pi project setup was not a no-op.');
+  const projectPlan = jsonOutput(run(process.execPath, [cli, 'setup', 'pi', '--scope=project', `--project-root=${projectDir}`, '--plan', '--json'], { cwd: tmpdir(), env: piProject.env }));
+  assert(projectPlan.status === 'planned' && projectPlan.changed === false && Array.isArray(projectPlan.actions) && projectPlan.actions.length === 0, 'Pi project status probe did not report current.');
+  const projectList = runPi(['list', '--approve'], { cwd: projectRoot, env: piProject.env }).stdout.replaceAll('\r\n', '\n').split('\n').filter(Boolean);
+  assert(projectList[0] === 'Project packages:' && projectList[1] === `  npm:thoth-mem@${manifest.version}` && !projectList.includes('User packages:'), 'Pi list --approve did not show the candidate only under Project packages.');
+  runPi(['--list-models', '--offline', '--approve'], { cwd: projectRoot, env: piProject.env });
+  const filesAfter = treeFiles([homeDir, piProject.agent, piProject.sessions, piProject.data], hostOwned);
+  const homeChanged = [...new Set([...filesBefore.keys(), ...filesAfter.keys()])].filter((path) => filesBefore.get(path) !== filesAfter.get(path));
+  assert(digestTrees() === homeBefore, `Pi project lane changed the disposable home, agent, session or data directories: ${homeChanged.join(', ')}`);
+  for (const path of hostOwned) if (existsSync(path)) assert(!/thoth/iu.test(readFileSync(path, 'utf8')), `Host-owned Pi file ${path} contains thoth-mem state.`);
+  assertRealPiUnchanged(realPiHome, realPiBefore);
+  process.stdout.write(`Verified Pi project scope: complete, rerun changed=false, plan probe current, settings entry ${projectSetup.source}, state under project .thoth-mem, disposable-home digest ${homeBefore.slice(0, 12)} and real Pi home unchanged.\n`);
+
   const publicPluginRoot = join(packageRoot, 'plugin');
   for (const path of [
     '.codex-plugin/plugin.json',
@@ -529,6 +565,37 @@ process.exit(child.status ?? 1);
   writeFileSync(command, `#!/bin/sh\n"${process.execPath}" "${runtime}" "$@"\n`);
   chmodSync(command, 0o755);
   return command;
+}
+
+function loopbackPiEnvironment(piEnv, registryUrl) {
+  Object.assign(piEnv.env, loopbackEnvironment(piEnv.env, registryUrl));
+  writeFileSync(piEnv.env.npm_config_userconfig, `registry=${registryUrl}\ncache=${join(piEnv.root, 'npm', 'cache').replaceAll('\\', '/')}\noffline=false\n`);
+}
+
+function treeFiles(roots, excluded) {
+  const files = new Map();
+  const visit = (path) => {
+    if (excluded.has(path)) return;
+    const stat = lstatSync(path);
+    if (stat.isDirectory()) for (const entry of readdirSync(path).sort()) visit(join(path, entry));
+    else files.set(path, stat.isSymbolicLink() ? readlinkSync(path) : createHash('sha256').update(readFileSync(path)).digest('hex'));
+  };
+  for (const root of roots) if (existsSync(root)) visit(root);
+  return files;
+}
+
+function treeDigest(roots, excluded) {
+  const hash = createHash('sha256');
+  const visit = (path) => {
+    if (excluded.has(path)) return;
+    const stat = lstatSync(path);
+    hash.update(`${stat.isDirectory() ? 'd' : stat.isSymbolicLink() ? 'l' : 'f'}:${path}\0`);
+    if (stat.isDirectory()) for (const entry of readdirSync(path).sort()) visit(join(path, entry));
+    else if (stat.isSymbolicLink()) hash.update(readlinkSync(path));
+    else hash.update(readFileSync(path));
+  };
+  for (const root of roots) if (existsSync(root)) visit(root);
+  return hash.digest('hex');
 }
 
 function joinDirectory(...parts) {

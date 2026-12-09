@@ -34,6 +34,22 @@ export function getOpenCodeConfigPath(options: OpenCodeConfigOptions = {}): stri
   return json;
 }
 
+/** Project target: `opencode.json`, else an existing `opencode.jsonc`, else a new `opencode.json`. */
+export function getProjectOpenCodeConfigPath(root: string): string {
+  const json = join(root, 'opencode.json');
+  const jsonc = join(root, 'opencode.jsonc');
+  return !existsSync(json) && existsSync(jsonc) ? jsonc : json;
+}
+
+/** Every config file in `directory` (opencode.json, opencode.jsonc) that holds a managed thoth-mem entry. */
+export function findManagedOpenCodeConfigs(directory: string): string[] {
+  return ['opencode.json', 'opencode.jsonc'].map((name) => join(directory, name)).filter((path) => {
+    if (!existsSync(path)) return false;
+    const state = inspectOpenCodeConfigAt(path);
+    return state.managedPlugins.length > 0 || state.legacyPlugins.some(isThothMemPluginEntry);
+  });
+}
+
 export function isThothMemPluginEntry(value: unknown): boolean {
   if (Array.isArray(value)) return isThothMemPluginEntry(value[0]);
   if (value && typeof value === 'object') return isThothMemPluginEntry((value as Record<string, unknown>).package);
@@ -69,7 +85,10 @@ function inspectOpenCodeText(text: string): Record<string, unknown> {
 }
 
 export function inspectOpenCodeConfig(options: OpenCodeConfigOptions = {}): OpenCodeConfigState {
-  const path = getOpenCodeConfigPath(options);
+  return inspectOpenCodeConfigAt(getOpenCodeConfigPath(options));
+}
+
+export function inspectOpenCodeConfigAt(path: string): OpenCodeConfigState {
   const text = existsSync(path) ? readFileSync(path, 'utf8') : '{}\n';
   const value = inspectOpenCodeText(text);
   const plugins = (value.plugins ?? []) as unknown[];

@@ -87,6 +87,7 @@ describe('first-product packed boundary', () => {
     expect(smoke.status, `${smoke.stdout}\n${smoke.stderr}`).toBe(0);
     expect(smoke.stdout).toContain('Packed smoke passed for opencode, codex, claude-code, pi.');
     expect(smoke.stdout).toContain('Activated lifecycle fixtures for opencode, codex, claude-code, pi.');
+    expect(smoke.stdout).toContain('Verified Pi project scope: complete, rerun changed=false');
     expect(smoke.stdout).toContain('Verified hermetic public Pi candidate and complete runtime closure.');
     expect(smoke.stdout).toContain('Verified OpenCode V2 scripts-disabled install: binding absent, exact-version candidate npx');
     expect(smoke.stdout).toContain('Verified exact public Pi list and full installed runtime graph.');
