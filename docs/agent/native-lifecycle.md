@@ -70,7 +70,9 @@ requires the exact source under `Project packages:`, and state lives under
 `<root>/.thoth-mem/` (self-ignoring `.gitignore`). A user-scope thoth-mem Pi
 package yields `user-scope-active` (exit 1, zero mutation), and project
 `--plan --json` returning `planned`/`changed=false`/`actions=[]` is the status
-probe. Plan mode performs no writes, repeated matching setup is
+probe; it writes nothing and load-checks the installed extension under Node's
+permission model (`--permission`, else `--experimental-permission`; filesystem
+writes and child processes denied, no network isolation). Plan mode performs no writes, repeated matching setup is
 `changed=false`, and an interrupted or failed operation rolls back only the
 receipt-owned package/configuration state while preserving unrelated Pi data.
 

@@ -68,7 +68,7 @@ thoth-mem installs memory tooling and lifecycle integration—not agents or suba
 - Project JSON always includes `host`, `scope: "project"` and `projectRoot`. Receipts, journals and backups live only under `<root>/.thoth-mem/`, which writes its own `.gitignore` (`*`); the host activation files stay committable. Host-owned caches (npm cache, `.pi/npm`, Claude plugin registries, Pi trust) are not thoth-mem state and live outside it or in the host's own directories.
 - Project setup writes no provider config and never writes the runtime data directory; runtime data selection (`THOTH_MEM_DATA_DIR`, then the global provider, then `~/.thoth-mem`) is unchanged.
 - If the host already has a user-scope thoth-mem activation, setup makes no change, reports `status: "user-scope-active"` naming the host, and exits 1.
-- Status probe: `--plan --json` is read-only; the project is current exactly when it returns `status: "planned"`, `changed: false` and `actions: []`.
+- Status probe: `--plan --json` writes no files and runs no host mutation; the project is current exactly when it returns `status: "planned"`, `changed: false` and `actions: []`. For Pi it load-checks the installed thoth-mem extension under Node's permission model (filesystem writes and child processes denied; no network isolation).
 - Rejected with exit 2 and no mutation: `codex` project scope, `--data-dir` in project scope, and `--local-package-root` for Claude project scope (allowed for OpenCode and Pi).
 - Setup passes `--approve` only to its own Pi commands (`install`/`remove`/`list --local`); when Pi later starts in the project, it loads project packages only after you trust that project through Pi's own trust prompt or saved trust.
 
