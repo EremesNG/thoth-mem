@@ -1,15 +1,15 @@
 import { spawnSync } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
-import { cpSync, existsSync, lstatSync, readFileSync, readdirSync, readlinkSync, rmSync, statSync } from 'node:fs';
+import { cpSync, existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, readlinkSync, rmSync, statSync } from 'node:fs';
 import { basename, dirname, isAbsolute, join, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 
 import { getRuntimeConfigPath, loadRuntimeConfig, persistRuntimeConfig } from '../config/runtime.js';
-import type { SetupScope } from './scope.js';
-import { atomicWriteText } from './transaction.js';
+import { assertPhysicallyContained, ensureProjectGitignore, projectStatePaths, userScopeActiveResult, type SetupScope, type UserScopeActiveResult } from './scope.js';
+import { atomicWriteText, isPathWithin } from './transaction.js';
 
 export interface PiCommandResult { status: number | null; stdout: string; stderr: string }
-export interface PiExecutor { run(command: string, args: string[]): PiCommandResult }
+export interface PiExecutor { run(command: string, args: string[], cwd?: string): PiCommandResult }
 export interface PiPackageRecord { scope: 'user' | 'project'; source: string; installedPath: string | null }
 
 export interface PiSetupOptions {
@@ -70,6 +70,18 @@ interface PiReceipt {
   piVersion: string;
 }
 
+// Everything that differs between user scope and project scope: argv flags, child cwd, managed record scope and state location.
+interface PiContext {
+  executor: PiExecutor;
+  command: string;
+  scope: PiPackageRecord['scope'];
+  projectRoot: string | null;
+  cwd: string | undefined;
+  flags: string[];
+  listFlag: string;
+  backupsDir: string;
+}
+
 function defaultPackageRoot(): string {
   const moduleDirectory = dirname(fileURLToPath(import.meta.url));
   return basename(moduleDirectory) === 'dist' ? dirname(moduleDirectory) : resolve(moduleDirectory, '../..');
@@ -128,12 +140,26 @@ function verifyInstalled(record: PiPackageRecord, expectedVersion: string, exten
   if (probe.status !== 0) throw new Error(`Pi installed extension load probe failed: ${probe.stderr.slice(0, 240)}`);
 }
 
+function verifyRecord(ctx: PiContext, record: PiPackageRecord, expectedVersion: string, extensionProbe: (extensionPath: string) => PiCommandResult): void {
+  if (ctx.projectRoot !== null && !isLocalSource(record.source)) assertProjectPackagePath(ctx.projectRoot, record.installedPath);
+  verifyInstalled(record, expectedVersion, extensionProbe);
+}
+
 function pathIdentity(value: string): string {
   const resolved = resolve(value);
   return process.platform === 'win32' ? resolved.toLowerCase() : resolved;
 }
 
 function samePath(left: string, right: string): boolean { return pathIdentity(left) === pathIdentity(right); }
+
+function assertProjectPackagePath(projectRoot: string, installedPath: string | null): void {
+  if (!installedPath || !isAbsolute(installedPath) || !isPathWithin(join(projectRoot, '.pi'), installedPath)) throw new Error('Pi project package path is outside the project .pi directory');
+  assertPhysicallyContained(projectRoot, installedPath);
+}
+
+function isRelatedRecord(record: PiPackageRecord, desiredSource: string): boolean {
+  return record.source === desiredSource || /^npm:thoth-mem(?:@|$)/u.test(record.source) || isThothMemLocalRecord(record);
+}
 
 function isLocalSource(source: string): boolean {
   return isAbsolute(source) || source === '.' || source === '..' || /^\.\.?[\\/]/u.test(source);
@@ -199,31 +225,36 @@ export function getPiManagerInvocation(command: string, args: readonly string[],
 
 class ProcessPiExecutor implements PiExecutor {
   constructor(private readonly env: NodeJS.ProcessEnv, private readonly implicit: boolean) {}
-  run(command: string, args: string[]): PiCommandResult {
+  run(command: string, args: string[], cwd?: string): PiCommandResult {
     const invocation = getPiManagerInvocation(command, args, { commandShell: this.env.ComSpec ?? this.env.COMSPEC, implicit: this.implicit });
-    const result = spawnSync(invocation.command, invocation.args, { encoding: 'utf8', env: this.env, shell: false, windowsHide: true });
+    const result = spawnSync(invocation.command, invocation.args, { encoding: 'utf8', env: this.env, shell: false, windowsHide: true, ...(cwd ? { cwd } : {}) });
     return { status: result.status, stdout: result.stdout ?? '', stderr: result.error?.message ?? result.stderr ?? '' };
   }
 }
 
-function checked(executor: PiExecutor, command: string, args: string[], label: string): PiCommandResult {
-  const result = executor.run(command, args);
+function exec(ctx: PiContext, args: string[]): PiCommandResult {
+  return ctx.cwd === undefined ? ctx.executor.run(ctx.command, args) : ctx.executor.run(ctx.command, args, ctx.cwd);
+}
+
+function checked(ctx: PiContext, args: string[], label: string): PiCommandResult {
+  const result = exec(ctx, args);
   if (result.status !== 0) throw new Error(`${label} failed: ${result.stderr.slice(0, 240)}`);
   return result;
 }
 
-function inspect(executor: PiExecutor, command: string): PiPackageRecord[] {
-  return parsePiList(checked(executor, command, ['list', '--no-approve'], 'Pi package inspection').stdout);
+function inspect(ctx: PiContext): PiPackageRecord[] {
+  return parsePiList(checked(ctx, ['list', ctx.listFlag], 'Pi package inspection').stdout);
 }
 
-function capabilities(executor: PiExecutor, command: string): boolean {
+function capabilities(ctx: PiContext): boolean {
+  const project = ctx.projectRoot !== null;
   const requirements = [
-    { args: ['install', '--help'], fragments: ['install', '--no-approve'] },
-    { args: ['remove', '--help'], fragments: ['remove', '--no-approve'] },
-    { args: ['list', '--help'], fragments: ['list', '--no-approve'] },
+    { args: ['install', '--help'], fragments: ['install', '--no-approve', ...(project ? ['--local', '--approve'] : [])] },
+    { args: ['remove', '--help'], fragments: ['remove', '--no-approve', ...(project ? ['--local', '--approve'] : [])] },
+    { args: ['list', '--help'], fragments: ['list', '--no-approve', ...(project ? ['--approve'] : [])] },
   ];
   return requirements.every(({ args, fragments }) => {
-    const result = executor.run(command, args);
+    const result = exec(ctx, args);
     const text = `${result.stdout}\n${result.stderr}`.toLowerCase();
     return result.status === 0 && fragments.every((fragment) => text.includes(fragment));
   });
@@ -246,6 +277,10 @@ function sameReceipt(left: PiReceipt | null, right: PiReceipt): boolean {
 }
 
 function journalPaths(options: PiSetupOptions): { journalPath: string; receiptPath: string; providerConfigPath: string } {
+  if (options.scope?.kind === 'project') {
+    const paths = projectStatePaths(options.scope.root, 'pi');
+    return { journalPath: paths.journalPath, receiptPath: paths.receiptPath, providerConfigPath: join(options.scope.root, '.pi', 'settings.json') };
+  }
   const providerConfigPath = getRuntimeConfigPath(options);
   const receipts = join(dirname(providerConfigPath), 'receipts');
   return { journalPath: join(receipts, 'pi.in-progress.json'), receiptPath: join(receipts, 'pi.json'), providerConfigPath };
@@ -253,7 +288,7 @@ function journalPaths(options: PiSetupOptions): { journalPath: string; receiptPa
 
 function writeJournal(path: string, journal: PiJournal): void { atomicWriteText(path, `${JSON.stringify(journal, null, 2)}\n`); }
 
-function loadJournal(path: string, desiredSource: string, providerConfigPath: string): PiJournal | null {
+function loadJournal(ctx: PiContext, path: string, desiredSource: string, providerConfigPath: string): PiJournal | null {
   if (!existsSync(path)) return null;
   const value = JSON.parse(readFileSync(path, 'utf8')) as PiJournal;
   const validRecord = (record: PiPackageRecord): boolean => record !== null && typeof record === 'object'
@@ -262,23 +297,25 @@ function loadJournal(path: string, desiredSource: string, providerConfigPath: st
   if (value.schemaVersion !== 2 || value.host !== 'pi' || value.desiredSource !== desiredSource || value.providerConfigPath !== providerConfigPath
     || typeof value.operationId !== 'string' || !/^[0-9a-f-]{36}$/iu.test(value.operationId)
     || (value.priorSource !== null && typeof value.priorSource !== 'string') || (value.priorInstalledPath !== null && typeof value.priorInstalledPath !== 'string')
-    || (value.priorBackupPath !== null && value.priorBackupPath !== join(dirname(path), `.pi-package-backup-${value.operationId}`)) || typeof value.priorBackupReady !== 'boolean'
+    || (value.priorBackupPath !== null && value.priorBackupPath !== join(ctx.backupsDir, `.pi-package-backup-${value.operationId}`)) || typeof value.priorBackupReady !== 'boolean'
     || typeof value.providerExisted !== 'boolean' || (value.providerBeforeText !== null && typeof value.providerBeforeText !== 'string') || typeof value.providerChanged !== 'boolean'
     || typeof value.receiptExisted !== 'boolean' || (value.receiptBeforeText !== null && typeof value.receiptBeforeText !== 'string')
     || !Array.isArray(value.managerRecordsBefore) || !value.managerRecordsBefore.every(validRecord)
     || !['prepared', 'remove-intent', 'remove-complete', 'install-intent', 'install-complete', 'rollback-verified', 'receipt-committed'].includes(value.mutationPhase)) {
     throw new Error('Pi in-progress setup receipt is invalid');
   }
-  const priorRecords = value.managerRecordsBefore.filter((record) => record.scope === 'user' && record.source === value.priorSource && record.installedPath === value.priorInstalledPath);
+  const priorRecords = value.managerRecordsBefore.filter((record) => record.scope === ctx.scope && record.source === value.priorSource && record.installedPath === value.priorInstalledPath);
   if ((value.priorSource === null) !== (value.priorInstalledPath === null) || (value.priorSource === null ? priorRecords.length !== 0 : priorRecords.length !== 1)) throw new Error('Pi in-progress setup receipt prior state is invalid');
   return value;
 }
 
-function backupPriorPackage(journalPath: string, journal: PiJournal): void {
+function backupPriorPackage(ctx: PiContext, journalPath: string, journal: PiJournal): void {
   if (!journal.priorSource) return;
   if (!journal.priorInstalledPath || !isAbsolute(journal.priorInstalledPath) || !isRegularDirectory(journal.priorInstalledPath)) throw new Error('Pi prior package cannot be backed up exactly');
-  journal.priorBackupPath = join(dirname(journalPath), `.pi-package-backup-${journal.operationId}`);
+  if (ctx.projectRoot !== null && !isLocalSource(journal.priorSource)) assertProjectPackagePath(ctx.projectRoot, journal.priorInstalledPath);
+  journal.priorBackupPath = join(ctx.backupsDir, `.pi-package-backup-${journal.operationId}`);
   writeJournal(journalPath, journal);
+  mkdirSync(ctx.backupsDir, { recursive: true });
   cpSync(journal.priorInstalledPath, journal.priorBackupPath, { recursive: true, errorOnExist: true, dereference: false });
   journal.priorBackupReady = true;
   writeJournal(journalPath, journal);
@@ -304,38 +341,38 @@ function sameRecords(left: readonly PiPackageRecord[], right: readonly PiPackage
   return leftIdentities.length === rightIdentities.length && leftIdentities.every((identity, index) => identity === rightIdentities[index]);
 }
 
-function isJournalDesired(record: PiPackageRecord, journal: PiJournal): boolean {
-  return record.scope === 'user' && (record.source === journal.desiredSource
+function isJournalDesired(record: PiPackageRecord, journal: PiJournal, scope: PiPackageRecord['scope']): boolean {
+  return record.scope === scope && (record.source === journal.desiredSource
     || (isLocalSource(journal.desiredSource) && record.installedPath !== null && isAbsolute(record.installedPath) && samePath(record.installedPath, journal.desiredSource)));
 }
 
-function isJournalPrior(record: PiPackageRecord, journal: PiJournal): boolean {
-  return journal.priorSource !== null && journal.priorInstalledPath !== null && record.scope === 'user' && record.source === journal.priorSource
+function isJournalPrior(record: PiPackageRecord, journal: PiJournal, scope: PiPackageRecord['scope']): boolean {
+  return journal.priorSource !== null && journal.priorInstalledPath !== null && record.scope === scope && record.source === journal.priorSource
     && record.installedPath !== null && isAbsolute(record.installedPath) && samePath(record.installedPath, journal.priorInstalledPath);
 }
 
-function journalRelated(records: readonly PiPackageRecord[], journal: PiJournal): PiPackageRecord[] {
-  const related = records.filter((record) => isJournalDesired(record, journal) || isJournalPrior(record, journal));
+function journalRelated(records: readonly PiPackageRecord[], journal: PiJournal, scope: PiPackageRecord['scope']): PiPackageRecord[] {
+  const related = records.filter((record) => isJournalDesired(record, journal, scope) || isJournalPrior(record, journal, scope));
   const unexpected = records.filter((record) => (/^npm:thoth-mem(?:@|$)/u.test(record.source) || isThothMemLocalRecord(record)) && !related.includes(record));
   if (unexpected.length > 0) throw new Error('Pi rollback found ambiguous thoth-mem package state');
   return related;
 }
 
-function restorePriorPackage(executor: PiExecutor, command: string, journal: PiJournal): void {
+function restorePriorPackage(ctx: PiContext, journal: PiJournal): void {
   if (!journal.priorSource) return;
   if (!journal.priorBackupReady || !journal.priorBackupPath || !journal.priorInstalledPath || !isRegularDirectory(journal.priorBackupPath)) throw new Error('Pi rollback backup is unavailable');
-  let records = inspect(executor, command);
-  const exactPrior = records.filter((record) => isJournalPrior(record, journal));
-  for (const record of journalRelated(records, journal)) {
+  let records = inspect(ctx);
+  const exactPrior = records.filter((record) => isJournalPrior(record, journal, ctx.scope));
+  for (const record of journalRelated(records, journal, ctx.scope)) {
     if (exactPrior.length === 1 && record === exactPrior[0]) continue;
-    checked(executor, command, ['remove', removalTarget(record), '--no-approve'], 'Pi rollback remove');
+    checked(ctx, ['remove', removalTarget(record), ...ctx.flags], 'Pi rollback remove');
   }
-  records = inspect(executor, command);
-  if (records.filter((record) => isJournalPrior(record, journal)).length === 0) {
-    checked(executor, command, ['install', isLocalSource(journal.priorSource) ? journal.priorInstalledPath : journal.priorSource, '--no-approve'], 'Pi rollback reinstall');
-    records = inspect(executor, command);
+  records = inspect(ctx);
+  if (records.filter((record) => isJournalPrior(record, journal, ctx.scope)).length === 0) {
+    checked(ctx, ['install', isLocalSource(journal.priorSource) ? journal.priorInstalledPath : journal.priorSource, ...ctx.flags], 'Pi rollback reinstall');
+    records = inspect(ctx);
   }
-  const restored = records.filter((record) => isJournalPrior(record, journal));
+  const restored = records.filter((record) => isJournalPrior(record, journal, ctx.scope));
   if (restored.length !== 1) throw new Error('Pi rollback could not resolve the exact prior installed package path');
   rmSync(journal.priorInstalledPath, { recursive: true, force: true });
   cpSync(journal.priorBackupPath, journal.priorInstalledPath, { recursive: true, errorOnExist: true, dereference: false });
@@ -346,20 +383,20 @@ function removePriorBackup(journal: PiJournal): void {
   if (journal.priorBackupPath) rmSync(journal.priorBackupPath, { recursive: true, force: true });
 }
 
-function verifyRestoredState(executor: PiExecutor, command: string, journal: PiJournal, receiptPath: string): void {
-  if (!sameRecords(inspect(executor, command), journal.managerRecordsBefore)) throw new Error('Pi rollback could not verify exact package-manager state');
-  if (journal.providerExisted ? !existsSync(journal.providerConfigPath) || readFileSync(journal.providerConfigPath, 'utf8') !== journal.providerBeforeText : existsSync(journal.providerConfigPath)) throw new Error('Pi rollback could not verify exact provider state');
+function verifyRestoredState(ctx: PiContext, journal: PiJournal, receiptPath: string): void {
+  if (!sameRecords(inspect(ctx), journal.managerRecordsBefore)) throw new Error('Pi rollback could not verify exact package-manager state');
+  if (ctx.projectRoot === null && (journal.providerExisted ? !existsSync(journal.providerConfigPath) || readFileSync(journal.providerConfigPath, 'utf8') !== journal.providerBeforeText : existsSync(journal.providerConfigPath))) throw new Error('Pi rollback could not verify exact provider state');
   if (journal.receiptExisted ? !existsSync(receiptPath) || readFileSync(receiptPath, 'utf8') !== journal.receiptBeforeText : existsSync(receiptPath)) throw new Error('Pi rollback could not verify exact receipt state');
   if (journal.priorBackupPath && existsSync(journal.priorBackupPath)
     && (!journal.priorInstalledPath || !treesEqual(journal.priorBackupPath, journal.priorInstalledPath))) throw new Error('Pi rollback could not reverify the exact prior package tree');
 }
 
-function rollback(executor: PiExecutor, command: string, journalPath: string, journal: PiJournal, receiptPath: string): void {
+function rollback(ctx: PiContext, journalPath: string, journal: PiJournal, receiptPath: string): void {
   const commandMayHaveMutated = journal.mutationPhase !== 'prepared';
   if (commandMayHaveMutated) {
-    if (journal.priorSource) restorePriorPackage(executor, command, journal);
+    if (journal.priorSource) restorePriorPackage(ctx, journal);
     else {
-      for (const record of journalRelated(inspect(executor, command), journal)) checked(executor, command, ['remove', removalTarget(record), '--no-approve'], 'Pi rollback remove');
+      for (const record of journalRelated(inspect(ctx), journal, ctx.scope)) checked(ctx, ['remove', removalTarget(record), ...ctx.flags], 'Pi rollback remove');
     }
   }
   if (journal.providerChanged) {
@@ -368,16 +405,16 @@ function rollback(executor: PiExecutor, command: string, journalPath: string, jo
   }
   if (journal.receiptExisted && journal.receiptBeforeText !== null) atomicWriteText(receiptPath, journal.receiptBeforeText);
   else rmSync(receiptPath, { force: true });
-  verifyRestoredState(executor, command, journal, receiptPath);
+  verifyRestoredState(ctx, journal, receiptPath);
   journal.mutationPhase = 'rollback-verified';
   writeJournal(journalPath, journal);
 }
 
-function verifyDesiredCommit(executor: PiExecutor, command: string, journal: PiJournal, receiptPath: string, version: string, piVersion: string, extensionProbe: (extensionPath: string) => PiCommandResult): void {
-  const records = inspect(executor, command);
-  const matches = records.filter((record) => isJournalDesired(record, journal));
-  if (matches.length !== 1 || journalRelated(records, journal).length !== 1) throw new Error('Pi committed package state is invalid');
-  verifyInstalled(matches[0]!, version, extensionProbe);
+function verifyDesiredCommit(ctx: PiContext, journal: PiJournal, receiptPath: string, version: string, piVersion: string, extensionProbe: (extensionPath: string) => PiCommandResult): void {
+  const records = inspect(ctx);
+  const matches = records.filter((record) => isJournalDesired(record, journal, ctx.scope));
+  if (matches.length !== 1 || journalRelated(records, journal, ctx.scope).length !== 1) throw new Error('Pi committed package state is invalid');
+  verifyRecord(ctx, matches[0]!, version, extensionProbe);
   const installedPath = matches[0]!.installedPath!;
   const wantedReceipt = expectedReceipt(journal.desiredSource, isLocalSource(journal.desiredSource) ? 'local' : 'public', version, installedPath, piVersion);
   if (!sameReceipt(readReceipt(receiptPath), wantedReceipt)) throw new Error('Pi committed receipt is invalid');
@@ -389,8 +426,8 @@ function cleanupTerminal(journalPath: string, journal: PiJournal, interruptAfter
   journalRemover(journalPath);
 }
 
-export function setupPi(options: PiSetupOptions = {}): PiSetupResult {
-  if (options.scope?.kind === 'project') throw new Error('project scope setup for pi is not implemented yet');
+export function setupPi(options: PiSetupOptions = {}): PiSetupResult | UserScopeActiveResult {
+  const projectRoot = options.scope?.kind === 'project' ? options.scope.root : null;
   const executingRoot = defaultPackageRoot();
   const version = executingVersion(executingRoot);
   const localRoot = options.packageRoot;
@@ -410,31 +447,48 @@ export function setupPi(options: PiSetupOptions = {}): PiSetupResult {
   }
   const desiredSource = localRoot ?? `npm:thoth-mem@${version}`;
   const command = options.command ?? 'pi';
-  const executor = options.executor ?? new ProcessPiExecutor({ ...(options.env ?? process.env), ...(options.homeDir ? { HOME: options.homeDir, USERPROFILE: options.homeDir } : {}) }, options.command === undefined);
-  const versionResult = checked(executor, command, ['--version'], 'Pi version inspection');
+  const projectPaths = projectRoot === null ? null : projectStatePaths(projectRoot, 'pi');
+  if (projectRoot !== null && projectPaths) {
+    for (const path of [projectPaths.journalPath, projectPaths.receiptPath, projectPaths.backupsDir, join(projectRoot, '.pi', 'settings.json'), join(projectRoot, '.pi', 'npm')]) assertPhysicallyContained(projectRoot, path);
+  }
+  const { journalPath, receiptPath, providerConfigPath } = journalPaths(options);
+  const ctx: PiContext = {
+    executor: options.executor ?? new ProcessPiExecutor({ ...(options.env ?? process.env), ...(options.homeDir ? { HOME: options.homeDir, USERPROFILE: options.homeDir } : {}) }, options.command === undefined),
+    command,
+    scope: projectRoot === null ? 'user' : 'project',
+    projectRoot,
+    cwd: projectRoot ?? undefined,
+    flags: projectRoot === null ? ['--no-approve'] : ['--local', '--approve'],
+    listFlag: projectRoot === null ? '--no-approve' : '--approve',
+    backupsDir: projectPaths?.backupsDir ?? dirname(journalPath),
+  };
+  const flagText = ctx.flags.join(' ');
+  const versionResult = checked(ctx, ['--version'], 'Pi version inspection');
   const piVersion = versionResult.stdout.trim();
   if (!/^\d+\.\d+\.\d+$/u.test(piVersion)) throw new Error('Pi version output is malformed');
-  if (!capabilities(executor, command)) throw new Error('Pi package manager capability contract is incomplete');
-  let initial = inspect(executor, command);
-  const { journalPath, receiptPath, providerConfigPath } = journalPaths(options);
-  const previousJournal = loadJournal(journalPath, desiredSource, providerConfigPath);
+  if (!capabilities(ctx)) throw new Error('Pi package manager capability contract is incomplete');
+  let initial = inspect(ctx);
+  if (projectRoot !== null && initial.some((record) => record.scope === 'user' && isRelatedRecord(record, desiredSource))) return userScopeActiveResult('pi', projectRoot);
+  const ensureProjectState = (): void => { if (projectRoot !== null) ensureProjectGitignore(projectRoot); };
+  const previousJournal = loadJournal(ctx, journalPath, desiredSource, providerConfigPath);
   let recovered = false;
   if (previousJournal && !options.planOnly) {
+    ensureProjectState();
     if (previousJournal.mutationPhase === 'rollback-verified') {
-      verifyRestoredState(executor, command, previousJournal, receiptPath);
+      verifyRestoredState(ctx, previousJournal, receiptPath);
       cleanupTerminal(journalPath, previousJournal, options.interruptAfter, 'rollback-cleanup', journalRemover);
     } else if (previousJournal.mutationPhase === 'receipt-committed') {
-      verifyDesiredCommit(executor, command, previousJournal, receiptPath, version, piVersion, extensionProbe);
+      verifyDesiredCommit(ctx, previousJournal, receiptPath, version, piVersion, extensionProbe);
       cleanupTerminal(journalPath, previousJournal, options.interruptAfter, 'commit-cleanup', journalRemover);
     } else {
-      rollback(executor, command, journalPath, previousJournal, receiptPath);
+      rollback(ctx, journalPath, previousJournal, receiptPath);
       cleanupTerminal(journalPath, previousJournal, options.interruptAfter, 'rollback-cleanup', journalRemover);
     }
     recovered = true;
-    initial = inspect(executor, command);
+    initial = inspect(ctx);
   }
-  const related = initial.filter((record) => record.source === desiredSource || /^npm:thoth-mem(?:@|$)/u.test(record.source) || isThothMemLocalRecord(record));
-  if (related.some((record) => record.scope !== 'user')) throw new Error('Project-local thoth-mem Pi state conflicts with global managed setup');
+  const related = initial.filter((record) => isRelatedRecord(record, desiredSource));
+  if (related.some((record) => record.scope !== ctx.scope)) throw new Error('Project-local thoth-mem Pi state conflicts with global managed setup');
   const receipt = readReceipt(receiptPath);
   const current = related.length === 1 ? related[0] : undefined;
   if (related.length > 1) throw new Error('Pi thoth-mem package state is ambiguous');
@@ -444,77 +498,88 @@ export function setupPi(options: PiSetupOptions = {}): PiSetupResult {
   let repairCurrent = false;
   if (currentMatchesDesired) {
     try {
-      verifyInstalled(current, version, extensionProbe);
+      verifyRecord(ctx, current, version, extensionProbe);
       currentVerified = true;
     } catch (error) {
       if (!receiptOwnsRecord(receipt, current)) throw new Error(`Unowned matching Pi thoth-mem installation is invalid: ${error instanceof Error ? error.message : String(error)}`);
       repairCurrent = true;
     }
   }
-  const runtime = loadRuntimeConfig(options);
-  const wantedDataDir = options.dataDir ? resolve(options.dataDir) : null;
-  const providerCurrent = wantedDataDir === null || runtime.provider?.dataDir === wantedDataDir;
-  const actions = [
-    ...(current && (!currentMatchesDesired || repairCurrent) ? [`${command} remove ${removalTarget(current)} --no-approve`] : []),
-    ...(!current || !currentMatchesDesired || repairCurrent ? [`${command} install ${desiredSource} --no-approve`] : []),
-    `verify ${desiredSource} manifest and resources`,
-    ...(wantedDataDir ? [`bind data directory ${wantedDataDir}`] : []),
+  const runtime = projectRoot === null ? loadRuntimeConfig(options) : null;
+  const wantedDataDir = projectRoot === null && options.dataDir ? resolve(options.dataDir) : null;
+  const providerCurrent = wantedDataDir === null || runtime?.provider?.dataDir === wantedDataDir;
+  const needsRemove = current !== undefined && (!currentMatchesDesired || repairCurrent);
+  const needsInstall = !current || !currentMatchesDesired || repairCurrent;
+  const packageCurrent = currentMatchesDesired && currentVerified;
+  const wantedReceipt = packageCurrent ? expectedReceipt(desiredSource, localRoot ? 'local' : 'public', version, current.installedPath!, piVersion) : null;
+  const receiptCurrent = wantedReceipt !== null && sameReceipt(receipt, wantedReceipt);
+  const packageActions = [
+    ...(needsRemove ? [`${command} remove ${removalTarget(current)} ${flagText}`] : []),
+    ...(needsInstall ? [`${command} install ${desiredSource} ${flagText}`] : []),
   ];
-  const complete = currentMatchesDesired && currentVerified && providerCurrent;
+  const actions = projectRoot === null
+    ? [...packageActions, `verify ${desiredSource} manifest and resources`, ...(wantedDataDir ? [`bind data directory ${wantedDataDir}`] : [])]
+    : [
+      ...(previousJournal && !recovered ? [`recover pending project setup journal ${journalPath}`] : []),
+      ...packageActions,
+      ...(packageActions.length > 0 ? [`verify ${desiredSource} manifest and resources`] : []),
+      ...(packageActions.length > 0 || !receiptCurrent ? [`write project setup receipt ${receiptPath}`] : []),
+    ];
+  const complete = packageCurrent && providerCurrent;
   if (options.planOnly) return { host: 'pi', status: 'planned', changed: false, source: desiredSource, version, piVersion, actions, receiptPath: null, recovered: false, verification: { package: Boolean(current), source: currentMatchesDesired, manifest: currentVerified }, warnings: [] };
 
   if (complete) {
-    const wantedReceipt = expectedReceipt(desiredSource, localRoot ? 'local' : 'public', version, current.installedPath!, piVersion);
-    const receiptChanged = !sameReceipt(receipt, wantedReceipt);
-    if (receiptChanged) atomicWriteText(receiptPath, `${JSON.stringify(wantedReceipt, null, 2)}\n`);
+    const receiptChanged = !receiptCurrent;
+    if (receiptChanged) { ensureProjectState(); atomicWriteText(receiptPath, `${JSON.stringify(wantedReceipt, null, 2)}\n`); }
     return { host: 'pi', status: 'complete', changed: recovered || receiptChanged, source: desiredSource, version, piVersion, actions, receiptPath, recovered, verification: { package: true, source: true, manifest: true }, warnings: [] };
   }
 
-  const providerExisted = existsSync(providerConfigPath);
+  ensureProjectState();
+  const providerExisted = projectRoot === null && existsSync(providerConfigPath);
   const receiptExisted = existsSync(receiptPath);
   const operationId = randomUUID();
   const journal: PiJournal = { schemaVersion: 2, host: 'pi', operationId, desiredSource, priorSource: current?.source ?? null, priorInstalledPath: current?.installedPath ?? null, priorBackupPath: null, priorBackupReady: false, providerConfigPath, providerExisted, providerBeforeText: providerExisted ? readFileSync(providerConfigPath, 'utf8') : null, providerChanged: !providerCurrent, receiptExisted, receiptBeforeText: receiptExisted ? readFileSync(receiptPath, 'utf8') : null, managerRecordsBefore: initial, mutationPhase: 'prepared' };
   writeJournal(journalPath, journal);
   try {
-    if (current && (!currentMatchesDesired || repairCurrent)) backupPriorPackage(journalPath, journal);
+    if (needsRemove) backupPriorPackage(ctx, journalPath, journal);
     if (!providerCurrent && wantedDataDir) {
       persistRuntimeConfig({ dataDir: wantedDataDir }, options);
       if (options.failAfter === 'provider') throw new Error('Injected Pi setup failure after provider');
     }
-    if (current && (!currentMatchesDesired || repairCurrent)) {
+    if (needsRemove) {
       journal.mutationPhase = 'remove-intent'; writeJournal(journalPath, journal);
-      checked(executor, command, ['remove', removalTarget(current), '--no-approve'], 'Pi package removal');
+      checked(ctx, ['remove', removalTarget(current), ...ctx.flags], 'Pi package removal');
       if (options.interruptAfter === 'remove') throw new Error('Simulated Pi setup interruption after remove');
       journal.mutationPhase = 'remove-complete'; writeJournal(journalPath, journal);
       if (options.failAfter === 'remove') throw new Error('Injected Pi setup failure after remove');
     }
     let finalRecords: PiPackageRecord[] | null = null;
-    if (!current || !currentMatchesDesired || repairCurrent) {
+    if (needsInstall) {
       journal.mutationPhase = 'install-intent'; writeJournal(journalPath, journal);
-      checked(executor, command, ['install', desiredSource, '--no-approve'], 'Pi package installation');
+      checked(ctx, ['install', desiredSource, ...ctx.flags], 'Pi package installation');
       if (options.interruptAfter === 'install') throw new Error('Simulated Pi setup interruption after install');
       journal.mutationPhase = 'install-complete'; writeJournal(journalPath, journal);
-      finalRecords = inspect(executor, command);
+      finalRecords = inspect(ctx);
       if (options.failAfter === 'install') throw new Error('Injected Pi setup failure after install');
     }
-    finalRecords ??= inspect(executor, command);
-    const matches = finalRecords.filter((record) => record.scope === 'user' && sourceMatchesDesired(record, desiredSource, localRoot));
+    finalRecords ??= inspect(ctx);
+    const matches = finalRecords.filter((record) => record.scope === ctx.scope && sourceMatchesDesired(record, desiredSource, localRoot));
     if (matches.length !== 1) throw new Error('Pi post-install package verification failed');
-    verifyInstalled(matches[0]!, version, extensionProbe);
-    const unrelatedBefore = journal.managerRecordsBefore.filter((record) => !isJournalPrior(record, journal));
-    const unrelatedAfter = finalRecords.filter((record) => !isJournalDesired(record, journal));
+    verifyRecord(ctx, matches[0]!, version, extensionProbe);
+    const unrelatedBefore = journal.managerRecordsBefore.filter((record) => !isJournalPrior(record, journal, ctx.scope));
+    const unrelatedAfter = finalRecords.filter((record) => !isJournalDesired(record, journal, ctx.scope));
     if (!sameRecords(unrelatedBefore, unrelatedAfter)) throw new Error('Pi post-install package reconciliation failed');
     const installedPath = matches[0]!.installedPath!;
-    const wantedReceipt = expectedReceipt(desiredSource, localRoot ? 'local' : 'public', version, installedPath, piVersion);
-    atomicWriteText(receiptPath, `${JSON.stringify(wantedReceipt, null, 2)}\n`);
-    if (!sameReceipt(readReceipt(receiptPath), wantedReceipt)) throw new Error('Pi setup receipt commit could not be verified');
+    const committedReceipt = expectedReceipt(desiredSource, localRoot ? 'local' : 'public', version, installedPath, piVersion);
+    atomicWriteText(receiptPath, `${JSON.stringify(committedReceipt, null, 2)}\n`);
+    if (!sameReceipt(readReceipt(receiptPath), committedReceipt)) throw new Error('Pi setup receipt commit could not be verified');
     writeJournal(journalPath, { ...journal, mutationPhase: 'receipt-committed' });
     journal.mutationPhase = 'receipt-committed';
     cleanupTerminal(journalPath, journal, options.interruptAfter, 'commit-cleanup', journalRemover);
     return { host: 'pi', status: 'complete', changed: true, source: desiredSource, version, piVersion, actions, receiptPath, recovered, verification: { package: true, source: true, manifest: true }, warnings: [] };
   } catch (error) {
     if (!(error instanceof Error && error.message.startsWith('Simulated Pi')) && journal.mutationPhase !== 'receipt-committed') {
-      rollback(executor, command, journalPath, journal, receiptPath);
+      rollback(ctx, journalPath, journal, receiptPath);
       cleanupTerminal(journalPath, journal, options.interruptAfter, 'rollback-cleanup', journalRemover);
     }
     throw error;

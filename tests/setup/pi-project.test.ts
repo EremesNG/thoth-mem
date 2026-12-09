@@ -1,0 +1,264 @@
+import { cpSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+
+import { afterEach, describe, expect, it, vi } from 'vitest';
+
+import { setupPi, type PiExecutor, type PiPackageRecord } from '../../src/setup/pi.js';
+import { projectStatePaths, userScopeActiveResult } from '../../src/setup/scope.js';
+
+const bases: string[] = [];
+afterEach(() => {
+  vi.unstubAllEnvs();
+  for (const base of bases.splice(0)) rmSync(base, { recursive: true, force: true });
+});
+
+const version = (JSON.parse(readFileSync(join(process.cwd(), 'package.json'), 'utf8')) as { version: string }).version;
+const npmSource = `npm:thoth-mem@${version}`;
+
+function packageFixture(root: string): string {
+  mkdirSync(join(root, 'dist'), { recursive: true });
+  mkdirSync(join(root, 'integrations', 'pi', 'skills', 'thoth-mem', 'references'), { recursive: true });
+  writeFileSync(join(root, 'dist', 'pi.js'), 'export default () => {}\n');
+  writeFileSync(join(root, 'integrations', 'pi', 'skills', 'thoth-mem', 'SKILL.md'), '# thoth-mem\n');
+  writeFileSync(join(root, 'integrations', 'pi', 'skills', 'thoth-mem', 'references', 'observation-review.md'), '# Observation review\n');
+  writeFileSync(join(root, 'integrations', 'pi', 'skills', 'thoth-mem', 'references', 'pi.md'), '# Pi\n');
+  writeFileSync(join(root, 'package.json'), JSON.stringify({ name: 'thoth-mem', version, type: 'module', pi: { extensions: ['./dist/pi.js'], skills: ['./integrations/pi/skills/thoth-mem'] } }));
+  return root;
+}
+
+interface Call { args: string[]; cwd: string | undefined }
+
+// Models Pi 1.8.0: `--local --approve` writes the project scope of the cwd, anything else the user scope.
+class FakeProjectPi implements PiExecutor {
+  readonly calls: Call[] = [];
+  userRecords: PiPackageRecord[] = [];
+  projectRecords: PiPackageRecord[] = [];
+  private fault: 'install' | null = null;
+  constructor(private readonly publicRoot: string, private readonly projectHelp = true) {}
+  failNextInstall(): void { this.fault = 'install'; }
+  get mutations(): Call[] { return this.calls.filter(({ args }) => (args[0] === 'install' || args[0] === 'remove') && args[1] !== '--help'); }
+  run(_command: string, args: string[], cwd?: string) {
+    this.calls.push({ args, cwd });
+    if (args[0] === '--version') return { status: 0, stdout: '1.8.0\n', stderr: '' };
+    if (args[1] === '--help') return { status: 0, stdout: `${args[0]} --no-approve${this.projectHelp ? ' --local --approve' : ''}\n`, stderr: '' };
+    if (args[0] === 'list') {
+      const section = (title: string, records: PiPackageRecord[]) => records.length ? [title, ...records.flatMap((record) => [`  ${record.source}`, `    ${record.installedPath}`])] : [];
+      const lines = [...section('User packages:', this.userRecords), ...(args[1] === '--approve' ? section('Project packages:', this.projectRecords) : [])];
+      return { status: 0, stdout: `${(lines.length ? lines : ['No packages installed.']).join('\n')}\n`, stderr: '' };
+    }
+    const project = args.includes('--local');
+    if (project && (!args.includes('--approve') || !cwd)) return { status: 1, stdout: '', stderr: '--local requires --approve and a project cwd' };
+    const records = project ? this.projectRecords : this.userRecords;
+    const source = args[1]!;
+    if (args[0] === 'install') {
+      const installedPath = source.startsWith('npm:') ? join(cwd ?? tmpdir(), '.pi', 'npm', 'node_modules', 'thoth-mem') : source;
+      if (source.startsWith('npm:')) { rmSync(installedPath, { recursive: true, force: true }); cpSync(this.publicRoot, installedPath, { recursive: true }); }
+      records.push({ scope: project ? 'project' : 'user', source, installedPath });
+      if (project) this.writeSettings(cwd!);
+      if (this.fault === 'install') { this.fault = null; return { status: 1, stdout: '', stderr: 'install failed after mutation' }; }
+      return { status: 0, stdout: '', stderr: '' };
+    }
+    if (args[0] === 'remove') {
+      const index = records.findIndex((record) => record.source === source || record.installedPath === source);
+      if (index < 0) return { status: 1, stdout: '', stderr: `No matching package found for ${source}` };
+      const [removed] = records.splice(index, 1);
+      if (removed!.source.startsWith('npm:')) rmSync(removed!.installedPath!, { recursive: true, force: true });
+      if (project) this.writeSettings(cwd!);
+      return { status: 0, stdout: '', stderr: '' };
+    }
+    return { status: 1, stdout: '', stderr: 'unsupported' };
+  }
+  private writeSettings(cwd: string): void {
+    mkdirSync(join(cwd, '.pi'), { recursive: true });
+    writeFileSync(join(cwd, '.pi', 'settings.json'), `${JSON.stringify({ packages: this.projectRecords.map((record) => record.source) }, null, 2)}\n`);
+  }
+}
+
+function treeSnapshot(root: string): Array<[string, string]> {
+  const entries: Array<[string, string]> = [];
+  const visit = (directory: string, prefix: string): void => {
+    for (const name of readdirSync(directory).sort()) {
+      const path = join(directory, name);
+      const relative = prefix ? `${prefix}/${name}` : name;
+      if (lstatSync(path).isDirectory()) { entries.push([`${relative}/`, 'directory']); visit(path, relative); }
+      else entries.push([relative, readFileSync(path).toString('base64')]);
+    }
+  };
+  visit(root, '');
+  return entries;
+}
+
+function fixture() {
+  const base = realpathSync.native(mkdtempSync(join(tmpdir(), 'thoth-pi-project-'))); bases.push(base);
+  const homeDir = join(base, 'home');
+  const piAgentDir = join(homeDir, '.pi', 'agent');
+  mkdirSync(join(homeDir, '.config', 'thoth-mem'), { recursive: true });
+  mkdirSync(piAgentDir, { recursive: true });
+  writeFileSync(join(homeDir, '.config', 'thoth-mem', 'config.json'), '{"provider":{"dataDir":"/elsewhere"}}\n');
+  writeFileSync(join(piAgentDir, 'settings.json'), '{"packages":["npm:user-package"]}\n');
+  const env = { HOME: homeDir, USERPROFILE: homeDir, XDG_CONFIG_HOME: join(homeDir, '.config'), PI_CODING_AGENT_DIR: piAgentDir };
+  for (const [key, value] of Object.entries(env)) vi.stubEnv(key, value);
+  const root = join(base, 'project'); mkdirSync(root);
+  const outside = join(base, 'outside'); mkdirSync(outside);
+  const publicRoot = packageFixture(join(base, 'public'));
+  const localRoot = packageFixture(join(base, 'local'));
+  const executor = new FakeProjectPi(publicRoot);
+  const run = (extra: Parameters<typeof setupPi>[0] = {}) => setupPi({ homeDir, env, executor, scope: { kind: 'project', root }, ...extra });
+  return { base, homeDir, root, outside, publicRoot, localRoot, executor, run, paths: projectStatePaths(root, 'pi') };
+}
+
+describe('Pi project-scope setup', () => {
+  it('installs with --local --approve from cwd = root, keeps all state under the root and reruns without change', () => {
+    const { root, homeDir, executor, run, paths } = fixture();
+    const homeBefore = treeSnapshot(homeDir);
+    const first = run();
+    expect(first).toMatchObject({ host: 'pi', status: 'complete', changed: true, source: npmSource, receiptPath: paths.receiptPath, recovered: false, verification: { package: true, source: true, manifest: true } });
+    expect(executor.mutations).toEqual([{ args: ['install', npmSource, '--local', '--approve'], cwd: root }]);
+    expect(executor.calls.every(({ cwd }) => cwd === root)).toBe(true);
+    expect(executor.calls.filter(({ args }) => args[0] === 'list' && args[1] !== '--help').every(({ args }) => args.join(' ') === 'list --approve')).toBe(true);
+    expect(JSON.parse(readFileSync(paths.receiptPath, 'utf8'))).toMatchObject({ source: npmSource, provenance: 'public', installedPath: join(root, '.pi', 'npm', 'node_modules', 'thoth-mem') });
+    expect(readFileSync(paths.gitignorePath, 'utf8')).toBe('*\n');
+    expect(existsSync(paths.journalPath)).toBe(false);
+    expect(JSON.parse(readFileSync(join(root, '.pi', 'settings.json'), 'utf8'))).toEqual({ packages: [npmSource] });
+    expect(treeSnapshot(homeDir)).toEqual(homeBefore);
+
+    const mutationCount = executor.mutations.length;
+    expect(run()).toMatchObject({ status: 'complete', changed: false, actions: [] });
+    expect(executor.mutations).toHaveLength(mutationCount);
+  });
+
+  it('requires --local and --approve in the capability probes before any mutation', () => {
+    const { publicRoot, root, homeDir, run } = fixture();
+    const executor = new FakeProjectPi(publicRoot, false);
+    expect(() => run({ executor })).toThrow(/capability/u);
+    expect(executor.mutations).toEqual([]);
+    expect(treeSnapshot(root)).toEqual([]);
+    expect(existsSync(join(homeDir, '.config', 'thoth-mem', 'receipts'))).toBe(false);
+  });
+
+  it('plan writes nothing, lists pending actions, and is empty only when the package and receipt are current', () => {
+    const { root, homeDir, executor, run, paths } = fixture();
+    const rootBefore = treeSnapshot(root); const homeBefore = treeSnapshot(homeDir);
+    const fresh = run({ planOnly: true });
+    expect(fresh).toMatchObject({ status: 'planned', changed: false, receiptPath: null, actions: [`pi install ${npmSource} --local --approve`, expect.stringContaining('verify '), expect.stringContaining('write project setup receipt')] });
+    expect(treeSnapshot(root)).toEqual(rootBefore); expect(treeSnapshot(homeDir)).toEqual(homeBefore);
+    expect(executor.mutations).toEqual([]);
+
+    run();
+    const current = treeSnapshot(root);
+    expect(run({ planOnly: true })).toMatchObject({ status: 'planned', changed: false, actions: [] });
+    expect(treeSnapshot(root)).toEqual(current);
+
+    const receiptBytes = readFileSync(paths.receiptPath);
+    rmSync(paths.receiptPath);
+    expect(run({ planOnly: true }).actions).toEqual([expect.stringContaining('write project setup receipt')]);
+    writeFileSync(paths.receiptPath, receiptBytes);
+
+    const [removed] = executor.projectRecords.splice(0);
+    expect(run({ planOnly: true }).actions).toContain(`pi install ${npmSource} --local --approve`);
+    executor.projectRecords.push(removed!);
+    expect(run({ planOnly: true }).actions).toEqual([]);
+  });
+
+  it('plan lists pending recovery of a project journal and leaves it untouched', () => {
+    const { root, homeDir, executor, run, paths } = fixture();
+    expect(() => run({ interruptAfter: 'install' })).toThrow(/Simulated/u);
+    expect(existsSync(paths.journalPath)).toBe(true);
+    const rootBefore = treeSnapshot(root); const homeBefore = treeSnapshot(homeDir);
+    const plan = run({ planOnly: true });
+    expect(plan).toMatchObject({ status: 'planned', changed: false });
+    expect(plan.actions[0]).toContain('recover pending project setup journal');
+    expect(treeSnapshot(root)).toEqual(rootBefore); expect(treeSnapshot(homeDir)).toEqual(homeBefore);
+
+    expect(run()).toMatchObject({ status: 'complete', changed: true, recovered: true });
+    expect(existsSync(paths.journalPath)).toBe(false);
+    expect(executor.projectRecords).toHaveLength(1);
+  });
+
+  it.each([false, true])('returns user-scope-active before any mutation or recovery (plan=%s)', (planOnly) => {
+    const { base, root, homeDir, executor, run, paths } = fixture();
+    mkdirSync(paths.receiptsDir, { recursive: true });
+    writeFileSync(paths.journalPath, '{ pending project journal, even unreadable\n');
+    executor.projectRecords.push({ scope: 'project', source: 'npm:other-project@1.0.0', installedPath: join(base, 'other') });
+    executor.userRecords.push({ scope: 'user', source: 'npm:thoth-mem@0.0.1', installedPath: join(base, 'user-thoth-mem') });
+    const rootBefore = treeSnapshot(root); const homeBefore = treeSnapshot(homeDir);
+    const result = run({ planOnly });
+    expect(result).toEqual(userScopeActiveResult('pi', root));
+    expect(result).toMatchObject({ status: 'user-scope-active', changed: false, actions: [], receiptPath: null, recovered: false });
+    expect(executor.mutations).toEqual([]);
+    expect(executor.calls.every(({ cwd }) => cwd === root)).toBe(true);
+    expect(treeSnapshot(root)).toEqual(rootBefore); expect(treeSnapshot(homeDir)).toEqual(homeBefore);
+  });
+
+  it('rolls back a failed install and recovers an interrupted one, preserving unrelated project and user packages', () => {
+    const { base, executor, run, paths } = fixture();
+    const unrelatedProject: PiPackageRecord = { scope: 'project', source: 'npm:unrelated-project@1.0.0', installedPath: join(base, 'unrelated-project') };
+    const unrelatedUser: PiPackageRecord = { scope: 'user', source: 'npm:unrelated-user@1.0.0', installedPath: join(base, 'unrelated-user') };
+    executor.projectRecords.push(unrelatedProject); executor.userRecords.push(unrelatedUser);
+
+    executor.failNextInstall();
+    expect(() => run()).toThrow(/installation failed/u);
+    expect(executor.projectRecords).toEqual([unrelatedProject]);
+    expect(executor.userRecords).toEqual([unrelatedUser]);
+    expect(existsSync(paths.journalPath)).toBe(false);
+    expect(existsSync(paths.receiptPath)).toBe(false);
+    expect(executor.mutations.map(({ args }) => args.join(' '))).toEqual([`install ${npmSource} --local --approve`, `remove ${npmSource} --local --approve`]);
+
+    expect(() => run({ interruptAfter: 'install' })).toThrow(/Simulated/u);
+    expect(run()).toMatchObject({ status: 'complete', changed: true, recovered: true });
+    expect(executor.projectRecords.map((record) => record.source).sort()).toEqual([npmSource, unrelatedProject.source].sort());
+    expect(executor.userRecords).toEqual([unrelatedUser]);
+  });
+
+  it('repairs a receipt-owned corrupted project package with --local --approve remove and install', () => {
+    const { root, executor, run } = fixture();
+    run();
+    writeFileSync(join(root, '.pi', 'npm', 'node_modules', 'thoth-mem', 'dist', 'pi.js'), 'corrupted\n');
+    expect(run({ planOnly: true }).actions).toEqual([`pi remove ${npmSource} --local --approve`, `pi install ${npmSource} --local --approve`, expect.stringContaining('verify '), expect.stringContaining('write project setup receipt')]);
+    expect(run()).toMatchObject({ status: 'complete', changed: true });
+    expect(executor.mutations.slice(-2).map(({ args, cwd }) => ({ args, cwd }))).toEqual([
+      { args: ['remove', npmSource, '--local', '--approve'], cwd: root },
+      { args: ['install', npmSource, '--local', '--approve'], cwd: root },
+    ]);
+    expect(readFileSync(join(root, '.pi', 'npm', 'node_modules', 'thoth-mem', 'dist', 'pi.js'), 'utf8')).toBe('export default () => {}\n');
+    expect(run()).toMatchObject({ changed: false, actions: [] });
+  });
+
+  it('installs and reruns a local package root as the absolute local source', () => {
+    const { root, localRoot, executor, run } = fixture();
+    const first = run({ packageRoot: localRoot });
+    expect(first).toMatchObject({ status: 'complete', changed: true, source: localRoot });
+    expect(executor.mutations).toEqual([{ args: ['install', localRoot, '--local', '--approve'], cwd: root }]);
+    expect(executor.projectRecords).toEqual([{ scope: 'project', source: localRoot, installedPath: localRoot }]);
+    expect(run({ packageRoot: localRoot })).toMatchObject({ changed: false, actions: [] });
+    expect(run({ packageRoot: localRoot, planOnly: true }).actions).toEqual([]);
+  });
+
+  it('rejects a project package installed outside the project .pi directory as not current', () => {
+    const { base, publicRoot, executor, run } = fixture();
+    executor.projectRecords.push({ scope: 'project', source: npmSource, installedPath: publicRoot });
+    expect(() => run()).toThrow(/outside the project \.pi directory|Unowned/u);
+    expect(executor.mutations).toEqual([]);
+    expect(existsSync(join(base, 'project', '.thoth-mem'))).toBe(false);
+  });
+
+  it.each(['.pi', '.thoth-mem'])('fails closed with zero mutation when %s is linked outside the root', (name) => {
+    const { root, outside, homeDir, executor, run } = fixture();
+    symlinkSync(outside, join(root, name), 'junction');
+    const outsideBefore = treeSnapshot(outside); const homeBefore = treeSnapshot(homeDir);
+    for (const planOnly of [true, false]) expect(() => run({ planOnly })).toThrow(/outside the project root/u);
+    expect(executor.mutations).toEqual([]);
+    expect(treeSnapshot(outside)).toEqual(outsideBefore); expect(treeSnapshot(homeDir)).toEqual(homeBefore);
+  });
+
+  it('leaves the whole isolated home unchanged and writes thoth-mem state only under the root', () => {
+    const { root, homeDir, run } = fixture();
+    const homeBefore = treeSnapshot(homeDir);
+    expect(() => run({ interruptAfter: 'install' })).toThrow(/Simulated/u);
+    run(); run(); run({ planOnly: true });
+    expect(treeSnapshot(homeDir)).toEqual(homeBefore);
+    expect(readdirSync(root).sort()).toEqual(['.pi', '.thoth-mem']);
+    expect(treeSnapshot(join(root, '.thoth-mem')).map(([path]) => path)).toEqual(['.gitignore', 'receipts/', 'receipts/pi.json']);
+  });
+});

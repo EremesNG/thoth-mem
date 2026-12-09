@@ -591,15 +591,16 @@ describe('Pi managed setup', () => {
   });
 });
 
-// Temporary guard: replaced by the Pi project-scope unit.
-describe('Pi project scope guard', () => {
-  it('a valid project scope throws before any host command or write', () => {
-    const { root, homeDir, publicRoot } = fixture();
-    const projectRoot = join(root, 'project'); mkdirSync(projectRoot);
-    const executor = new FakePi(publicRoot);
-    expect(() => setupPi({ homeDir, executor, scope: { kind: 'project', root: projectRoot } })).toThrow('project scope setup for pi is not implemented yet');
-    expect(executor.calls).toEqual([]);
-    expect(readdirSync(projectRoot)).toEqual([]);
-    expect(existsSync(homeDir)).toBe(false);
+describe('Pi user scope with an explicit scope option', () => {
+  it('keeps user argv and children without cwd', () => {
+    const { homeDir, publicRoot } = fixture();
+    const cwds: Array<string | undefined> = [];
+    const inner = new FakePi(publicRoot);
+    const executor: PiExecutor = { run: (command, args, ...rest) => { cwds.push(rest[0]); return inner.run(command, args); } };
+    expect(setupPi({ homeDir, executor, scope: { kind: 'user' } })).toMatchObject({ status: 'complete', changed: true });
+    expect(cwds.every((cwd) => cwd === undefined)).toBe(true);
+    expect(inner.calls).toContainEqual(['install', expect.stringMatching(/^npm:thoth-mem@/u), '--no-approve']);
+    expect(inner.calls).toContainEqual(['list', '--no-approve']);
+    expect(inner.calls.some((args) => args.includes('--local') || args.includes('--approve'))).toBe(false);
   });
 });
