@@ -5,6 +5,7 @@ import { basename, dirname, isAbsolute, join, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 
 import { getRuntimeConfigPath, loadRuntimeConfig, persistRuntimeConfig } from '../config/runtime.js';
+import type { SetupScope } from './scope.js';
 import { atomicWriteText } from './transaction.js';
 
 export interface PiCommandResult { status: number | null; stdout: string; stderr: string }
@@ -12,6 +13,7 @@ export interface PiExecutor { run(command: string, args: string[]): PiCommandRes
 export interface PiPackageRecord { scope: 'user' | 'project'; source: string; installedPath: string | null }
 
 export interface PiSetupOptions {
+  scope?: SetupScope;
   packageRoot?: string;
   dataDir?: string;
   homeDir?: string;
@@ -388,6 +390,7 @@ function cleanupTerminal(journalPath: string, journal: PiJournal, interruptAfter
 }
 
 export function setupPi(options: PiSetupOptions = {}): PiSetupResult {
+  if (options.scope?.kind === 'project') throw new Error('project scope setup for pi is not implemented yet');
   const executingRoot = defaultPackageRoot();
   const version = executingVersion(executingRoot);
   const localRoot = options.packageRoot;

@@ -1,5 +1,5 @@
 import * as childProcess from 'node:child_process';
-import { existsSync, lstatSync, mkdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { createHash } from 'node:crypto';
@@ -302,5 +302,19 @@ describe('native OpenCode setup', () => {
     expect(repaired.changed).toBe(false);
     expect(existsSync(join(destination, 'extra.txt'))).toBe(true);
     expect(readFileSync(join(sibling, 'SKILL.md'), 'utf8')).toBe('sibling\n');
+  });
+});
+
+// Temporary guard: replaced by the OpenCode project-scope unit.
+describe('OpenCode project scope guard', () => {
+  test('a valid project scope throws before any host command or write', () => {
+    const state = fixture(temporaryRoot('project-guard'));
+    const projectRoot = temporaryRoot('project-guard-root');
+    const spawnCalls = vi.mocked(childProcess.spawnSync).mock.calls.length;
+    expect(() => setupOpenCode({ ...state, mode: 'public', scope: { kind: 'project', root: projectRoot } }))
+      .toThrow('project scope setup for opencode is not implemented yet');
+    expect(vi.mocked(childProcess.spawnSync).mock.calls).toHaveLength(spawnCalls);
+    expect(readdirSync(projectRoot)).toEqual([]);
+    for (const path of [state.homeDir, state.configDir, state.dataDir]) expect(existsSync(path)).toBe(false);
   });
 });

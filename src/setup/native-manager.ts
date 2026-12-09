@@ -5,6 +5,7 @@ import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'nod
 import { fileURLToPath } from 'node:url';
 
 import { getRuntimeConfigPath, loadRuntimeConfig, persistRuntimeConfig } from '../config/runtime.js';
+import type { SetupScope } from './scope.js';
 import { atomicWriteText } from './transaction.js';
 
 export type NativeManagerHost = 'codex' | 'claude';
@@ -58,6 +59,7 @@ export interface NativeManagerInvocation {
 
 export interface NativeManagerSetupOptions {
   host: NativeManagerHost;
+  scope?: SetupScope;
   homeDir?: string;
   env?: NodeJS.ProcessEnv;
   packageRoot?: string;
@@ -411,6 +413,7 @@ function writeJournal(path: string, journal: ManagerJournal): void {
 }
 
 export function setupNativeManager(options: NativeManagerSetupOptions): NativeManagerSetupResult {
+  if (options.scope?.kind === 'project') throw new Error(`project scope setup for ${options.host} is not implemented yet`);
   const packageRoot = resolve(options.packageRoot ?? defaultPackageRoot());
   const version = executingVersion(packageRoot);
   const wantedRuntimeEntry = options.packageRoot ? localRuntimeEntry(packageRoot) : null;

@@ -1,4 +1,4 @@
-import { existsSync, mkdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, readdirSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
@@ -495,5 +495,19 @@ describe('native Codex and Claude manager setup', () => {
     expect(executor.marketplace).toBe(false);
     expect(executor.plugin).toBe(false);
     expect(executor.calls.some(({ args }) => args.join(' ') === 'plugin marketplace remove thoth-plugins')).toBe(true);
+  });
+});
+
+// Temporary guard: replaced by the Claude project-scope unit.
+describe('Claude project scope guard', () => {
+  test('a valid project scope throws before any manager command or write', () => {
+    const homeDir = temporaryHome('project-guard');
+    const projectRoot = temporaryHome('project-guard-root');
+    const executor = new FakeManager('claude');
+    expect(() => setupNativeManager({ host: 'claude', homeDir, executor, scope: { kind: 'project', root: projectRoot } }))
+      .toThrow('project scope setup for claude is not implemented yet');
+    expect(executor.calls).toEqual([]);
+    expect(readdirSync(projectRoot)).toEqual([]);
+    expect(readdirSync(homeDir)).toEqual([]);
   });
 });

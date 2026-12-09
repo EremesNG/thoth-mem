@@ -16,12 +16,14 @@ import {
   type OpenCodeConfigOptions,
 } from './opencode-config.js';
 import { inspectOpenCodeSkill, restoreOpenCodeSkill } from './opencode-skills.js';
+import type { SetupScope } from './scope.js';
 import { atomicWriteText, isPathWithin } from './transaction.js';
 
 export type OpenCodeSetupMode = 'public' | 'local';
 
 export interface OpenCodeSetupOptions extends OpenCodeConfigOptions {
   mode: OpenCodeSetupMode;
+  scope?: SetupScope;
   packageRoot?: string;
   dataDir?: string;
   planOnly?: boolean;
@@ -171,6 +173,7 @@ function requireOpenCodeVersion(runner: () => string | null): string {
 }
 
 export function setupOpenCode(options: OpenCodeSetupOptions): OpenCodeSetupResult {
+  if (options.scope?.kind === 'project') throw new Error('project scope setup for opencode is not implemented yet');
   const opencodeVersion = requireOpenCodeVersion(options.versionRunner ?? installedOpenCodeVersion);
   const packageRoot = resolve(options.packageRoot ?? defaultPackageRoot());
   const version = packageVersion(packageRoot);

@@ -590,3 +590,16 @@ describe('Pi managed setup', () => {
     expect(executor.calls.filter((args) => ['install', 'remove'].includes(args[0]!) && args[1] !== '--help')).toEqual([]);
   });
 });
+
+// Temporary guard: replaced by the Pi project-scope unit.
+describe('Pi project scope guard', () => {
+  it('a valid project scope throws before any host command or write', () => {
+    const { root, homeDir, publicRoot } = fixture();
+    const projectRoot = join(root, 'project'); mkdirSync(projectRoot);
+    const executor = new FakePi(publicRoot);
+    expect(() => setupPi({ homeDir, executor, scope: { kind: 'project', root: projectRoot } })).toThrow('project scope setup for pi is not implemented yet');
+    expect(executor.calls).toEqual([]);
+    expect(readdirSync(projectRoot)).toEqual([]);
+    expect(existsSync(homeDir)).toBe(false);
+  });
+});
