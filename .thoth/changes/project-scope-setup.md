@@ -49,6 +49,13 @@ Verbatim request (Orca dispatch `ctx_1fa6612667dd`, task `task_8b6724f13296`, re
 - After three consecutive REJECTs the coordinator was asked (Continue recommended / Accept risk / amend / split); it stopped without answering and delegated the choice to root (msg_7aef18501609). Root chose Continue: one more same-gate round on the round-3 repair.
 - The user's explicit answer arrived later (msg_c76e2b9253c3): Continue, then implement on OKAY.
 - Plan review round 4 (Oracle, OKAY, valid verdict): guard-test selection resolved; no regressions.
+- S-1 done (cff54b9): src/setup/scope.ts (SetupScope, resolveSetupScope, protectedGlobalDirectories, projectStatePaths, assertPhysicallyContained, ensureProjectGitignore, userScopeActiveResult, decorateProjectResult); CLI `--scope`/`--project-root`; backups at `<root>/.thoth-mem/receipts/backups`; 118 focused tests.
+- S-3 done (7107d68): OpenCode project scope; project results carry `skillPath: null`, `providerConfigPath: null`; project receipt schema 2 adds scope/projectRoot.
+- S-4 done (f4f4790): Pi project scope; all Pi children cwd=root; `--local --approve`; `.pi/settings.json` restored through Pi remove/install, not bytes.
+- S-5 done (e36f90e): Claude project scope; scoped `plugin enable --scope project` (local `claude plugin enable --help` 2.1.339 lists `-s, --scope`). Root check: build OK, `tests/setup` 10 files / 167 tests passed.
+- Real-host Claude check (coordinator-approved msg_cdc57b443ac6; Claude Code 2.1.339; HOME/USERPROFILE/CLAUDE_CONFIG_DIR/XDG_CONFIG_HOME in a temp dir, disposable projects, deleted afterwards): plan listed the actions with exit 0; setup `complete` with scope/projectRoot; project `.claude/settings.json` was exactly `{extraKnownMarketplaces:{"thoth-plugins":{source:{source:"git",url:"https://github.com/EremesNG/thoth-plugins.git"}}},enabledPlugins:{"thoth-mem@thoth-plugins":true}}` (matches the fake assumption); project files only `.claude/settings.json`, `.thoth-mem/.gitignore`, `.thoth-mem/receipts/claude.json`; rerun `changed:false`, probe `planned`/`actions:[]`; `claude plugin list --json` record scope project, projectPath = root, installPath in the temp Claude cache; temp home held only Claude-owned state (no thoth-mem config); after a real user-scope install, a second project's plan and text runs returned `user-scope-active`, exit 1, project dir untouched; real `~/.claude/plugins` registry mtimes unchanged.
+- S-2/S-6/S-7 done (07bf94f): tests/setup/project-scope-cli.test.ts drives built dist/index.js with fake claude/pi/opencode executables (Windows launcher compiled with csc; POSIX sh shims), 27 cases. Root checks: Windows `tests/setup` 11 files / 194 passed; Linux (WSL Ubuntu, Node 22.22.1, fresh clone of 07bf94f, frozen install) `tests/setup` 11 files / 194 passed.
+- S-8 done (c93203d): packed verifier Pi project lane (real Pi, loopback registry): complete, rerun changed=false, probe current, `.pi/settings.json` entry `npm:thoth-mem@0.8.2`, package under `<proj>/.pi/npm/node_modules/thoth-mem`, state only under `<proj>/.thoth-mem/`, disposable-home digest and real Pi home unchanged (Pi-created `auth.json`/`models-store.json` excluded and asserted thoth-free); README/native-lifecycle/surfaces updated (root corrected the README Pi-trust wording). Root checks: build OK; `pnpm test` 89 files passed / 1 skipped, 1,385 tests passed / 2 skipped; `pnpm run integration:verify` passed; worker ran `pnpm run integration:smoke` passed (all four hosts).
 
 ## Specs
 
@@ -105,7 +112,7 @@ Approach: introduce a shared setup-scope model (`user` | `project` with resolved
 
 Units S-3, S-4 and S-5 depend on the accepted S-1 interface and run in parallel on disjoint host files (each also covers S-2/S-6/S-7 for its host in its own tests); the cross-host CLI suite (S-2, S-6, S-7 rows, one assignment) and then S-8 follow them.
 
-- [ ] S-1: CLI scope parsing, validation, codex/flag rejection, result decoration, shared project-state paths and conflict result builder
+- [x] S-1: CLI scope parsing, validation, codex/flag rejection, result decoration, shared project-state paths and conflict result builder
   - Outcome: CLI and shared module implementing S-1, the S-2 path/`.gitignore` helpers, the physical destination check (protected-root rejection and realpath containment helper for host units), and the S-6 result builder; host functions accept a `scope` option and, as their first statement, throw a temporary explicit error for project scope until their unit lands; the temporary guard assertion for each host lives in that host's existing test file and is replaced by the host unit
   - Known entrypoints: src/cli.ts (setup parsing ~413–448, help), src/index.ts, src/setup/transaction.ts, src/setup/{opencode,pi,native-manager}.ts (option types only), tests/setup/plugins.test.ts
   - SKILLS: tdd C:\Users\EremesNG\.pi\agent\skills\tdd\SKILL.md; simplify C:\Users\EremesNG\.pi\agent\skills\simplify\SKILL.md; vitest C:\DEV\Proyectos\orca\workspaces\thoth-mem\project-scope-setup\.agents\skills\vitest\SKILL.md
@@ -118,8 +125,8 @@ Units S-3, S-4 and S-5 depend on the accepted S-1 interface and run in parallel 
   - Focused check and PASS evidence: `pnpm run build` then `pnpm exec vitest run --config vitest.integration.config.ts tests/setup/plugins.test.ts tests/setup/scope.test.ts tests/setup/native-opencode.test.ts tests/setup/pi.test.ts tests/setup/native-managers.test.ts` pass, including byte-identical user-scope JSON fixtures, every exit-2 rejection with zero host calls, a valid project call to each host reaching the guard without any host command or write, protected-root rejection in both directions (root equal to/inside the isolated global OpenCode config dir, thoth-mem config dir, Claude config dir, Pi agent dir, and a root containing one, including `CLAUDE_CONFIG_DIR=<root>/.claude`, each with zero mutation), and containment-helper cases for a `.thoth-mem` directory junction/symlink pointing outside the root
   - Return milestone: tests green and interface summary returned
   - Stop / reassessment: any need to change user-scope behavior or result fields
-  - Commit: PENDING
-- [ ] S-3: OpenCode project scope with conflict and status probe
+  - Commit: cff54b9
+- [x] S-3: OpenCode project scope with conflict and status probe
   - Outcome: S-3 behavior plus S-2 custody, S-6 conflict and S-7 probe for OpenCode
   - Known entrypoints: src/setup/opencode.ts, src/setup/opencode-config.ts, tests/setup/native-opencode.test.ts
   - SKILLS: tdd C:\Users\EremesNG\.pi\agent\skills\tdd\SKILL.md; simplify C:\Users\EremesNG\.pi\agent\skills\simplify\SKILL.md; vitest C:\DEV\Proyectos\orca\workspaces\thoth-mem\project-scope-setup\.agents\skills\vitest\SKILL.md
@@ -132,8 +139,8 @@ Units S-3, S-4 and S-5 depend on the accepted S-1 interface and run in parallel 
   - Focused check and PASS evidence: `pnpm exec vitest run --config vitest.integration.config.ts tests/setup/native-opencode.test.ts tests/setup/opencode-project.test.ts` pass, covering fresh/jsonc/existing config, rerun no-op, plan zero writes and empty actions when current, `.opencode/` conflict, global `user-scope-active` with zero mutation, interrupted-run rollback from the project journal, local package root, a linked `opencode.json` or `.thoth-mem` escaping the root failing closed with zero mutation, and whole isolated-home digest unchanged
   - Return milestone: tests green
   - Stop / reassessment: ambiguity in which project config file OpenCode loads
-  - Commit: PENDING
-- [ ] S-4: Pi project scope with conflict and status probe
+  - Commit: 7107d68
+- [x] S-4: Pi project scope with conflict and status probe
   - Outcome: S-4 behavior plus S-2 custody, S-6 conflict and S-7 probe for Pi
   - Known entrypoints: src/setup/pi.ts, tests/setup/pi.test.ts
   - SKILLS: tdd C:\Users\EremesNG\.pi\agent\skills\tdd\SKILL.md; simplify C:\Users\EremesNG\.pi\agent\skills\simplify\SKILL.md; vitest C:\DEV\Proyectos\orca\workspaces\thoth-mem\project-scope-setup\.agents\skills\vitest\SKILL.md
@@ -146,8 +153,8 @@ Units S-3, S-4 and S-5 depend on the accepted S-1 interface and run in parallel 
   - Focused check and PASS evidence: `pnpm exec vitest run --config vitest.integration.config.ts tests/setup/pi.test.ts tests/setup/pi-project.test.ts` pass, asserting exact argv with `--local --approve` and cwd = root, rerun no-op, plan zero writes/empty actions when current, `user-scope-active` before any mutation, rollback preserving unrelated project/user packages, a linked `.pi` or `.thoth-mem` escaping the root failing closed with zero mutation, and whole isolated-home digest unchanged
   - Return milestone: tests green
   - Stop / reassessment: Pi `--local` behavior differs from the Log contract
-  - Commit: PENDING
-- [ ] S-5: Claude Code project scope with conflict and status probe
+  - Commit: f4f4790
+- [x] S-5: Claude Code project scope with conflict and status probe
   - Outcome: S-5 behavior plus S-2 custody, S-6 conflict and S-7 probe for Claude
   - Known entrypoints: src/setup/native-manager.ts, tests/setup/native-managers.test.ts
   - SKILLS: tdd C:\Users\EremesNG\.pi\agent\skills\tdd\SKILL.md; simplify C:\Users\EremesNG\.pi\agent\skills\simplify\SKILL.md; vitest C:\DEV\Proyectos\orca\workspaces\thoth-mem\project-scope-setup\.agents\skills\vitest\SKILL.md
@@ -160,8 +167,8 @@ Units S-3, S-4 and S-5 depend on the accepted S-1 interface and run in parallel 
   - Focused check and PASS evidence: `pnpm exec vitest run --config vitest.integration.config.ts tests/setup/native-managers.test.ts tests/setup/claude-project.test.ts` pass, asserting every manager argv carries `--scope project` (or is read-only) with cwd = root, never `--marketplace`, rollback only of introduced project state, verification of settings + list record, enabled user-scope record → `user-scope-active` with zero manager mutations, rerun no-op, plan empty actions when current, a linked `.claude` or `.thoth-mem` escaping the root failing closed with zero manager mutations, and whole isolated-home digest unchanged except the fake manager's declared host-owned dirs
   - Return milestone: tests green
   - Stop / reassessment: no project-scoped enable path and no safe alternative
-  - Commit: PENDING
-- [ ] S-2: Cross-host CLI custody suite with isolated HOME/XDG
+  - Commit: e36f90e
+- [x] S-2: Cross-host CLI custody suite with isolated HOME/XDG
   - Outcome: one CLI-level suite proving S-2 for claude, opencode and pi project scope (complete, rerun, interrupted-run recovery) through the built CLI entry with isolated HOME/USERPROFILE/XDG_CONFIG_HOME and host overrides, fake host executables/injected managers, whole-home digest unchanged (excluding only declared host-owned cache dirs), no file under global thoth-mem config, all thoth-mem-owned writes under `<root>/.thoth-mem/`, `.gitignore` present, and plan writing nothing
   - Known entrypoints: src/cli.ts, src/setup/*.ts, tests/setup/
   - SKILLS: tdd C:\Users\EremesNG\.pi\agent\skills\tdd\SKILL.md; vitest C:\DEV\Proyectos\orca\workspaces\thoth-mem\project-scope-setup\.agents\skills\vitest\SKILL.md
@@ -174,8 +181,8 @@ Units S-3, S-4 and S-5 depend on the accepted S-1 interface and run in parallel 
   - Focused check and PASS evidence: `pnpm run build` then `pnpm exec vitest run --config vitest.integration.config.ts tests/setup/project-scope-cli.test.ts` pass for all three hosts
   - Return milestone: suite green
   - Stop / reassessment: any host writes outside the root
-  - Commit: PENDING
-- [ ] S-6: Cross-host `user-scope-active` contract suite
+  - Commit: 07bf94f
+- [x] S-6: Cross-host `user-scope-active` contract suite
   - Outcome: CLI-level cases proving S-6 for all three hosts in plan and mutating runs: exact JSON fields, exit 1, text warning, zero mutation (including a pending project journal left untouched), and other failures keeping their status
   - Known entrypoints: src/cli.ts, src/setup/scope.ts, tests/setup/project-scope-cli.test.ts
   - SKILLS: tdd C:\Users\EremesNG\.pi\agent\skills\tdd\SKILL.md; vitest C:\DEV\Proyectos\orca\workspaces\thoth-mem\project-scope-setup\.agents\skills\vitest\SKILL.md
@@ -188,8 +195,8 @@ Units S-3, S-4 and S-5 depend on the accepted S-1 interface and run in parallel 
   - Focused check and PASS evidence: same command as S-2; conflict cases pass for all hosts
   - Return milestone: suite green
   - Stop / reassessment: a host mutates before reporting the conflict
-  - Commit: PENDING
-- [ ] S-7: Cross-host status-probe suite
+  - Commit: 07bf94f
+- [x] S-7: Cross-host status-probe suite
   - Outcome: CLI-level cases proving S-7 for all three hosts: `--plan --json` on a fresh root lists pending actions, after setup returns `planned`/`changed:false`/`actions:[]`, after tampering (removed host entry, missing receipt, pending journal) lists actions again, and never writes
   - Known entrypoints: src/cli.ts, src/setup/*.ts, tests/setup/project-scope-cli.test.ts
   - SKILLS: tdd C:\Users\EremesNG\.pi\agent\skills\tdd\SKILL.md; vitest C:\DEV\Proyectos\orca\workspaces\thoth-mem\project-scope-setup\.agents\skills\vitest\SKILL.md
@@ -202,8 +209,8 @@ Units S-3, S-4 and S-5 depend on the accepted S-1 interface and run in parallel 
   - Focused check and PASS evidence: same command as S-2; probe cases pass for all hosts
   - Return milestone: suite green
   - Stop / reassessment: plan reports current while state is stale, or vice versa
-  - Commit: PENDING
-- [ ] S-8: Packed real-Pi project lane and documentation
+  - Commit: 07bf94f
+- [x] S-8: Packed real-Pi project lane and documentation
   - Outcome: S-8 packed lane and docs
   - Known entrypoints: scripts/verify-packed-plugins.mjs, README.md, docs/agent/native-lifecycle.md, docs/agent/surfaces.md
   - SKILLS: none
@@ -216,7 +223,7 @@ Units S-3, S-4 and S-5 depend on the accepted S-1 interface and run in parallel 
   - Focused check and PASS evidence: `pnpm run integration:smoke` passes including the new Pi project lane with the real-home digest check; `pnpm run integration:verify` passes
   - Return milestone: smoke green and docs diff summarized
   - Stop / reassessment: real Pi project install needs interactive trust or network beyond the loopback registry
-  - Commit: PENDING
+  - Commit: c93203d
 
 ## Authorization
 
