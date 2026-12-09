@@ -11,6 +11,7 @@ import { atomicWriteText, isPathWithin } from './transaction.js';
 export interface PiCommandResult { status: number | null; stdout: string; stderr: string }
 export interface PiExecutor { run(command: string, args: string[], cwd?: string): PiCommandResult }
 export interface PiPackageRecord { scope: 'user' | 'project'; source: string; installedPath: string | null }
+type PiExtensionProbe = (extensionPath: string) => PiCommandResult;
 
 export interface PiSetupOptions {
   scope?: SetupScope;
@@ -21,7 +22,7 @@ export interface PiSetupOptions {
   planOnly?: boolean;
   command?: string;
   executor?: PiExecutor;
-  extensionProbe?: (extensionPath: string) => PiCommandResult;
+  extensionProbe?: PiExtensionProbe;
   journalRemover?: (journalPath: string) => void;
   failAfter?: 'provider' | 'remove' | 'install';
   interruptAfter?: 'remove' | 'install' | 'rollback-cleanup' | 'commit-cleanup';
@@ -119,7 +120,7 @@ function defaultExtensionProbe(extensionPath: string): PiCommandResult {
   return { status: result.status, stdout: result.stdout ?? '', stderr: result.error?.message ?? result.stderr ?? '' };
 }
 
-function verifyInstalled(record: PiPackageRecord, expectedVersion: string, extensionProbe: (extensionPath: string) => PiCommandResult): void {
+function verifyInstalled(record: PiPackageRecord, expectedVersion: string, extensionProbe?: PiExtensionProbe): void {
   if (!record.installedPath || !isAbsolute(record.installedPath) || !isRegularDirectory(record.installedPath)) throw new Error('Pi installed package path is invalid');
   const value = manifest(join(record.installedPath, 'package.json'));
   const pi = value.pi && typeof value.pi === 'object' && !Array.isArray(value.pi) ? value.pi as Record<string, unknown> : null;
@@ -136,11 +137,13 @@ function verifyInstalled(record: PiPackageRecord, expectedVersion: string, exten
     'integrations/pi/skills/thoth-mem/references/observation-review.md',
     'integrations/pi/skills/thoth-mem/references/pi.md',
   ]) if (!isRegularFile(join(record.installedPath, relative))) throw new Error(`Pi installed package resource is not a regular file: ${relative}`);
-  const probe = extensionProbe(join(record.installedPath, 'dist', 'pi.js'));
-  if (probe.status !== 0) throw new Error(`Pi installed extension load probe failed: ${probe.stderr.slice(0, 240)}`);
+  if (extensionProbe) {
+    const probe = extensionProbe(join(record.installedPath, 'dist', 'pi.js'));
+    if (probe.status !== 0) throw new Error(`Pi installed extension load probe failed: ${probe.stderr.slice(0, 240)}`);
+  }
 }
 
-function verifyRecord(ctx: PiContext, record: PiPackageRecord, expectedVersion: string, extensionProbe: (extensionPath: string) => PiCommandResult): void {
+function verifyRecord(ctx: PiContext, record: PiPackageRecord, expectedVersion: string, extensionProbe?: PiExtensionProbe): void {
   if (ctx.projectRoot !== null && !isLocalSource(record.source)) assertProjectPackagePath(ctx.projectRoot, record.installedPath);
   verifyInstalled(record, expectedVersion, extensionProbe);
 }
@@ -153,7 +156,8 @@ function pathIdentity(value: string): string {
 function samePath(left: string, right: string): boolean { return pathIdentity(left) === pathIdentity(right); }
 
 function assertProjectPackagePath(projectRoot: string, installedPath: string | null): void {
-  if (!installedPath || !isAbsolute(installedPath) || !isPathWithin(join(projectRoot, '.pi'), installedPath)) throw new Error('Pi project package path is outside the project .pi directory');
+  const piDir = join(projectRoot, '.pi');
+  if (!installedPath || !isAbsolute(installedPath) || samePath(piDir, installedPath) || !isPathWithin(piDir, installedPath)) throw new Error('Pi project package path is outside the project .pi directory');
   assertPhysicallyContained(projectRoot, installedPath);
 }
 
@@ -187,6 +191,7 @@ function isThothMemLocalRecord(record: PiPackageRecord): boolean {
 }
 
 function sourceMatchesDesired(record: PiPackageRecord, desiredSource: string, localRoot: string | undefined): boolean {
+  if (record.scope === 'project' && localRoot !== undefined) return localSourceMatches(record, localRoot);
   return record.source === desiredSource || (localRoot !== undefined && localSourceMatches(record, localRoot));
 }
 
@@ -309,14 +314,23 @@ function loadJournal(ctx: PiContext, path: string, desiredSource: string, provid
   return value;
 }
 
+function isProjectLocalRegistration(ctx: PiContext, source: string | null): boolean {
+  return ctx.projectRoot !== null && source !== null && isLocalSource(source);
+}
+
 function backupPriorPackage(ctx: PiContext, journalPath: string, journal: PiJournal): void {
-  if (!journal.priorSource) return;
+  // Pi owns the registration, not the local checkout. Never snapshot a project-local source tree.
+  if (!journal.priorSource || isProjectLocalRegistration(ctx, journal.priorSource)) return;
   if (!journal.priorInstalledPath || !isAbsolute(journal.priorInstalledPath) || !isRegularDirectory(journal.priorInstalledPath)) throw new Error('Pi prior package cannot be backed up exactly');
-  if (ctx.projectRoot !== null && !isLocalSource(journal.priorSource)) assertProjectPackagePath(ctx.projectRoot, journal.priorInstalledPath);
-  journal.priorBackupPath = join(ctx.backupsDir, `.pi-package-backup-${journal.operationId}`);
+  const backupPath = join(ctx.backupsDir, `.pi-package-backup-${journal.operationId}`);
+  if (ctx.projectRoot !== null) {
+    assertProjectPackagePath(ctx.projectRoot, journal.priorInstalledPath);
+    assertPhysicallyContained(ctx.projectRoot, backupPath);
+  }
+  journal.priorBackupPath = backupPath;
   writeJournal(journalPath, journal);
   mkdirSync(ctx.backupsDir, { recursive: true });
-  cpSync(journal.priorInstalledPath, journal.priorBackupPath, { recursive: true, errorOnExist: true, dereference: false });
+  cpSync(journal.priorInstalledPath, backupPath, { recursive: true, errorOnExist: true, dereference: false });
   journal.priorBackupReady = true;
   writeJournal(journalPath, journal);
 }
@@ -358,37 +372,54 @@ function journalRelated(records: readonly PiPackageRecord[], journal: PiJournal,
   return related;
 }
 
+function removePackage(ctx: PiContext, record: PiPackageRecord, label: string): void {
+  if (ctx.projectRoot !== null && !isLocalSource(record.source)) assertProjectPackagePath(ctx.projectRoot, record.installedPath);
+  checked(ctx, ['remove', removalTarget(record), ...ctx.flags], label);
+}
+
 function restorePriorPackage(ctx: PiContext, journal: PiJournal): void {
-  if (!journal.priorSource) return;
-  if (!journal.priorBackupReady || !journal.priorBackupPath || !journal.priorInstalledPath || !isRegularDirectory(journal.priorBackupPath)) throw new Error('Pi rollback backup is unavailable');
+  const { priorSource, priorInstalledPath, priorBackupPath } = journal;
+  if (!priorSource) return;
+  const registrationOnly = isProjectLocalRegistration(ctx, priorSource);
+  if (!registrationOnly && (!journal.priorBackupReady || !priorBackupPath || !priorInstalledPath || !isRegularDirectory(priorBackupPath))) throw new Error('Pi rollback backup is unavailable');
+  if (!priorInstalledPath || (registrationOnly && !isAbsolute(priorInstalledPath))) throw new Error('Pi rollback prior installed package path is invalid');
+  if (ctx.projectRoot !== null && priorBackupPath && !registrationOnly) {
+    assertProjectPackagePath(ctx.projectRoot, priorInstalledPath);
+    assertPhysicallyContained(ctx.projectRoot, priorBackupPath);
+  }
   let records = inspect(ctx);
   const exactPrior = records.filter((record) => isJournalPrior(record, journal, ctx.scope));
   for (const record of journalRelated(records, journal, ctx.scope)) {
     if (exactPrior.length === 1 && record === exactPrior[0]) continue;
-    checked(ctx, ['remove', removalTarget(record), ...ctx.flags], 'Pi rollback remove');
+    removePackage(ctx, record, 'Pi rollback remove');
   }
   records = inspect(ctx);
   if (records.filter((record) => isJournalPrior(record, journal, ctx.scope)).length === 0) {
-    checked(ctx, ['install', isLocalSource(journal.priorSource) ? journal.priorInstalledPath : journal.priorSource, ...ctx.flags], 'Pi rollback reinstall');
+    if (ctx.projectRoot !== null && !registrationOnly) assertProjectPackagePath(ctx.projectRoot, priorInstalledPath);
+    checked(ctx, ['install', isLocalSource(priorSource) ? priorInstalledPath : priorSource, ...ctx.flags], 'Pi rollback reinstall');
     records = inspect(ctx);
   }
   const restored = records.filter((record) => isJournalPrior(record, journal, ctx.scope));
   if (restored.length !== 1) throw new Error('Pi rollback could not resolve the exact prior installed package path');
-  rmSync(journal.priorInstalledPath, { recursive: true, force: true });
-  cpSync(journal.priorBackupPath, journal.priorInstalledPath, { recursive: true, errorOnExist: true, dereference: false });
-  if (!treesEqual(journal.priorBackupPath, journal.priorInstalledPath)) throw new Error('Pi rollback could not verify the exact prior package tree');
-}
-
-function removePriorBackup(journal: PiJournal): void {
-  if (journal.priorBackupPath) rmSync(journal.priorBackupPath, { recursive: true, force: true });
+  if (registrationOnly || !priorBackupPath) return;
+  if (ctx.projectRoot !== null) {
+    assertPhysicallyContained(ctx.projectRoot, priorBackupPath);
+    assertProjectPackagePath(ctx.projectRoot, priorInstalledPath);
+  }
+  rmSync(priorInstalledPath, { recursive: true, force: true });
+  cpSync(priorBackupPath, priorInstalledPath, { recursive: true, errorOnExist: true, dereference: false });
+  if (!treesEqual(priorBackupPath, priorInstalledPath)) throw new Error('Pi rollback could not verify the exact prior package tree');
 }
 
 function verifyRestoredState(ctx: PiContext, journal: PiJournal, receiptPath: string): void {
   if (!sameRecords(inspect(ctx), journal.managerRecordsBefore)) throw new Error('Pi rollback could not verify exact package-manager state');
   if (ctx.projectRoot === null && (journal.providerExisted ? !existsSync(journal.providerConfigPath) || readFileSync(journal.providerConfigPath, 'utf8') !== journal.providerBeforeText : existsSync(journal.providerConfigPath))) throw new Error('Pi rollback could not verify exact provider state');
   if (journal.receiptExisted ? !existsSync(receiptPath) || readFileSync(receiptPath, 'utf8') !== journal.receiptBeforeText : existsSync(receiptPath)) throw new Error('Pi rollback could not verify exact receipt state');
-  if (journal.priorBackupPath && existsSync(journal.priorBackupPath)
-    && (!journal.priorInstalledPath || !treesEqual(journal.priorBackupPath, journal.priorInstalledPath))) throw new Error('Pi rollback could not reverify the exact prior package tree');
+  if (!journal.priorBackupPath || isProjectLocalRegistration(ctx, journal.priorSource)) return;
+  if (ctx.projectRoot !== null) assertPhysicallyContained(ctx.projectRoot, journal.priorBackupPath);
+  if (!existsSync(journal.priorBackupPath)) return;
+  if (ctx.projectRoot !== null) assertProjectPackagePath(ctx.projectRoot, journal.priorInstalledPath);
+  if (!journal.priorInstalledPath || !treesEqual(journal.priorBackupPath, journal.priorInstalledPath)) throw new Error('Pi rollback could not reverify the exact prior package tree');
 }
 
 function rollback(ctx: PiContext, journalPath: string, journal: PiJournal, receiptPath: string): void {
@@ -396,7 +427,7 @@ function rollback(ctx: PiContext, journalPath: string, journal: PiJournal, recei
   if (commandMayHaveMutated) {
     if (journal.priorSource) restorePriorPackage(ctx, journal);
     else {
-      for (const record of journalRelated(inspect(ctx), journal, ctx.scope)) checked(ctx, ['remove', removalTarget(record), ...ctx.flags], 'Pi rollback remove');
+      for (const record of journalRelated(inspect(ctx), journal, ctx.scope)) removePackage(ctx, record, 'Pi rollback remove');
     }
   }
   if (journal.providerChanged) {
@@ -410,18 +441,22 @@ function rollback(ctx: PiContext, journalPath: string, journal: PiJournal, recei
   writeJournal(journalPath, journal);
 }
 
-function verifyDesiredCommit(ctx: PiContext, journal: PiJournal, receiptPath: string, version: string, piVersion: string, extensionProbe: (extensionPath: string) => PiCommandResult): void {
+function verifyDesiredCommit(ctx: PiContext, journal: PiJournal, receiptPath: string, version: string, piVersion: string, extensionProbe: PiExtensionProbe): void {
   const records = inspect(ctx);
   const matches = records.filter((record) => isJournalDesired(record, journal, ctx.scope));
-  if (matches.length !== 1 || journalRelated(records, journal, ctx.scope).length !== 1) throw new Error('Pi committed package state is invalid');
+  if (matches.length !== 1 || journalRelated(records, journal, ctx.scope).length !== 1
+    || (isProjectLocalRegistration(ctx, journal.desiredSource) && !localSourceMatches(matches[0]!, journal.desiredSource))) throw new Error('Pi committed package state is invalid');
   verifyRecord(ctx, matches[0]!, version, extensionProbe);
   const installedPath = matches[0]!.installedPath!;
   const wantedReceipt = expectedReceipt(journal.desiredSource, isLocalSource(journal.desiredSource) ? 'local' : 'public', version, installedPath, piVersion);
   if (!sameReceipt(readReceipt(receiptPath), wantedReceipt)) throw new Error('Pi committed receipt is invalid');
 }
 
-function cleanupTerminal(journalPath: string, journal: PiJournal, interruptAfter: PiSetupOptions['interruptAfter'], boundary: 'rollback-cleanup' | 'commit-cleanup', journalRemover: NonNullable<PiSetupOptions['journalRemover']>): void {
-  removePriorBackup(journal);
+function cleanupTerminal(ctx: PiContext, journalPath: string, journal: PiJournal, interruptAfter: PiSetupOptions['interruptAfter'], boundary: 'rollback-cleanup' | 'commit-cleanup', journalRemover: NonNullable<PiSetupOptions['journalRemover']>): void {
+  if (journal.priorBackupPath) {
+    if (ctx.projectRoot !== null) assertPhysicallyContained(ctx.projectRoot, journal.priorBackupPath);
+    rmSync(journal.priorBackupPath, { recursive: true, force: true });
+  }
   if (interruptAfter === boundary) throw new Error(`Simulated Pi ${boundary === 'rollback-cleanup' ? 'rollback' : 'commit'} cleanup interruption`);
   journalRemover(journalPath);
 }
@@ -476,13 +511,13 @@ export function setupPi(options: PiSetupOptions = {}): PiSetupResult | UserScope
     ensureProjectState();
     if (previousJournal.mutationPhase === 'rollback-verified') {
       verifyRestoredState(ctx, previousJournal, receiptPath);
-      cleanupTerminal(journalPath, previousJournal, options.interruptAfter, 'rollback-cleanup', journalRemover);
+      cleanupTerminal(ctx, journalPath, previousJournal, options.interruptAfter, 'rollback-cleanup', journalRemover);
     } else if (previousJournal.mutationPhase === 'receipt-committed') {
       verifyDesiredCommit(ctx, previousJournal, receiptPath, version, piVersion, extensionProbe);
-      cleanupTerminal(journalPath, previousJournal, options.interruptAfter, 'commit-cleanup', journalRemover);
+      cleanupTerminal(ctx, journalPath, previousJournal, options.interruptAfter, 'commit-cleanup', journalRemover);
     } else {
       rollback(ctx, journalPath, previousJournal, receiptPath);
-      cleanupTerminal(journalPath, previousJournal, options.interruptAfter, 'rollback-cleanup', journalRemover);
+      cleanupTerminal(ctx, journalPath, previousJournal, options.interruptAfter, 'rollback-cleanup', journalRemover);
     }
     recovered = true;
     initial = inspect(ctx);
@@ -498,7 +533,8 @@ export function setupPi(options: PiSetupOptions = {}): PiSetupResult | UserScope
   let repairCurrent = false;
   if (currentMatchesDesired) {
     try {
-      verifyRecord(ctx, current, version, extensionProbe);
+      // Project status probes may inspect installed files, but must not execute them.
+      verifyRecord(ctx, current, version, projectRoot !== null && options.planOnly ? undefined : extensionProbe);
       currentVerified = true;
     } catch (error) {
       if (!receiptOwnsRecord(receipt, current)) throw new Error(`Unowned matching Pi thoth-mem installation is invalid: ${error instanceof Error ? error.message : String(error)}`);
@@ -548,7 +584,7 @@ export function setupPi(options: PiSetupOptions = {}): PiSetupResult | UserScope
     }
     if (needsRemove) {
       journal.mutationPhase = 'remove-intent'; writeJournal(journalPath, journal);
-      checked(ctx, ['remove', removalTarget(current), ...ctx.flags], 'Pi package removal');
+      removePackage(ctx, current, 'Pi package removal');
       if (options.interruptAfter === 'remove') throw new Error('Simulated Pi setup interruption after remove');
       journal.mutationPhase = 'remove-complete'; writeJournal(journalPath, journal);
       if (options.failAfter === 'remove') throw new Error('Injected Pi setup failure after remove');
@@ -575,12 +611,12 @@ export function setupPi(options: PiSetupOptions = {}): PiSetupResult | UserScope
     if (!sameReceipt(readReceipt(receiptPath), committedReceipt)) throw new Error('Pi setup receipt commit could not be verified');
     writeJournal(journalPath, { ...journal, mutationPhase: 'receipt-committed' });
     journal.mutationPhase = 'receipt-committed';
-    cleanupTerminal(journalPath, journal, options.interruptAfter, 'commit-cleanup', journalRemover);
+    cleanupTerminal(ctx, journalPath, journal, options.interruptAfter, 'commit-cleanup', journalRemover);
     return { host: 'pi', status: 'complete', changed: true, source: desiredSource, version, piVersion, actions, receiptPath, recovered, verification: { package: true, source: true, manifest: true }, warnings: [] };
   } catch (error) {
     if (!(error instanceof Error && error.message.startsWith('Simulated Pi')) && journal.mutationPhase !== 'receipt-committed') {
       rollback(ctx, journalPath, journal, receiptPath);
-      cleanupTerminal(journalPath, journal, options.interruptAfter, 'rollback-cleanup', journalRemover);
+      cleanupTerminal(ctx, journalPath, journal, options.interruptAfter, 'rollback-cleanup', journalRemover);
     }
     throw error;
   }

@@ -1,4 +1,6 @@
-import { cpSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { spawnSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
+import { cpSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
@@ -6,6 +8,8 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import { setupPi, type PiExecutor, type PiPackageRecord } from '../../src/setup/pi.js';
 import { projectStatePaths, userScopeActiveResult } from '../../src/setup/scope.js';
+
+vi.mock('node:child_process', { spy: true });
 
 const bases: string[] = [];
 afterEach(() => {
@@ -161,6 +165,26 @@ describe('Pi project-scope setup', () => {
     expect(run({ planOnly: true }).actions).toEqual([]);
   });
 
+  it('checks project files in plan without spawning the extension load probe', () => {
+    const { root, executor, run } = fixture();
+    const childInvocations = vi.mocked(spawnSync);
+    childInvocations.mockClear();
+    run();
+    expect(childInvocations).toHaveBeenCalledWith(process.execPath, expect.arrayContaining(['--eval']), expect.any(Object));
+
+    childInvocations.mockClear();
+    const extensionPath = join(executor.projectRecords[0]!.installedPath!, 'dist', 'pi.js');
+    writeFileSync(extensionPath, 'throw new Error("must not execute this in a plan");\n');
+    const before = treeSnapshot(root);
+    expect(run({ planOnly: true })).toMatchObject({ status: 'planned', changed: false, actions: [] });
+    expect(treeSnapshot(root)).toEqual(before);
+    rmSync(extensionPath);
+    expect(run({ planOnly: true })).toMatchObject({ status: 'planned', changed: false, actions: [
+      `pi remove ${npmSource} --local --approve`, `pi install ${npmSource} --local --approve`, expect.stringContaining('verify '), expect.stringContaining('write project setup receipt'),
+    ] });
+    expect(childInvocations).not.toHaveBeenCalled();
+  });
+
   it('plan lists pending recovery of a project journal and leaves it untouched', () => {
     const { root, homeDir, executor, run, paths } = fixture();
     expect(() => run({ interruptAfter: 'install' })).toThrow(/Simulated/u);
@@ -211,17 +235,78 @@ describe('Pi project-scope setup', () => {
     expect(executor.userRecords).toEqual([unrelatedUser]);
   });
 
+  it('restores only the prior local registration and keeps edits to the external checkout', () => {
+    const { root, localRoot, executor, run, paths } = fixture();
+    run({ packageRoot: localRoot });
+    expect(() => run({ interruptAfter: 'remove' })).toThrow(/Simulated/u);
+    writeFileSync(join(localRoot, 'new-edit.txt'), 'edited after interruption\n');
+    const digest = () => createHash('sha256').update(JSON.stringify(treeSnapshot(localRoot))).digest('hex');
+    const before = digest();
+
+    // Recover, then fail the attempted switch again so the prior registration remains observable.
+    expect(() => run({ failAfter: 'install' })).toThrow(/Injected/u);
+    expect(executor.projectRecords).toEqual([{ scope: 'project', source: localRoot, installedPath: localRoot }]);
+    expect(executor.mutations.at(-1)).toEqual({ args: ['install', localRoot, '--local', '--approve'], cwd: root });
+    expect(JSON.parse(readFileSync(paths.receiptPath, 'utf8'))).toMatchObject({ source: localRoot });
+    expect(digest()).toBe(before);
+    expect(existsSync(paths.backupsDir)).toBe(false);
+  });
+
+  it('rechecks npm restore custody after Pi runs and refuses to replace an escaped payload', () => {
+    const { root, localRoot, outside, executor, run, paths } = fixture();
+    run();
+    expect(() => run({ packageRoot: localRoot, interruptAfter: 'remove' })).toThrow(/Simulated/u);
+    const modules = join(root, '.pi', 'npm', 'node_modules');
+    const external = join(outside, 'thoth-mem');
+    mkdirSync(external);
+    writeFileSync(join(external, 'keep.txt'), 'unrelated external content\n');
+    const before = treeSnapshot(outside);
+    const swapAfterReinstall: PiExecutor = {
+      run(command, args, cwd) {
+        const result = executor.run(command, args, cwd);
+        if (args[0] === 'install' && args[1] === npmSource) {
+          renameSync(modules, join(root, 'moved-modules'));
+          symlinkSync(outside, modules, 'junction');
+        }
+        return result;
+      },
+    };
+
+    expect(() => run({ packageRoot: localRoot, executor: swapAfterReinstall })).toThrow(/outside the project root/u);
+    expect(treeSnapshot(outside)).toEqual(before);
+    expect(existsSync(paths.journalPath)).toBe(true);
+  });
+
+  it('fails closed when the npm package backup destination is linked outside the root', () => {
+    const { localRoot, outside, executor, run, paths } = fixture();
+    run();
+    const mutationsBefore = executor.mutations.length;
+    const swapAfterList: PiExecutor = {
+      run(command, args, cwd) {
+        const result = executor.run(command, args, cwd);
+        if (args[0] === 'list' && args[1] === '--approve' && !existsSync(paths.backupsDir)) symlinkSync(outside, paths.backupsDir, 'junction');
+        return result;
+      },
+    };
+
+    expect(() => run({ packageRoot: localRoot, executor: swapAfterList })).toThrow(/outside the project root/u);
+    expect(treeSnapshot(outside)).toEqual([]);
+    expect(executor.mutations).toHaveLength(mutationsBefore);
+  });
+
   it('repairs a receipt-owned corrupted project package with --local --approve remove and install', () => {
     const { root, executor, run } = fixture();
     run();
-    writeFileSync(join(root, '.pi', 'npm', 'node_modules', 'thoth-mem', 'dist', 'pi.js'), 'corrupted\n');
-    expect(run({ planOnly: true }).actions).toEqual([`pi remove ${npmSource} --local --approve`, `pi install ${npmSource} --local --approve`, expect.stringContaining('verify '), expect.stringContaining('write project setup receipt')]);
+    const extensionPath = join(root, '.pi', 'npm', 'node_modules', 'thoth-mem', 'dist', 'pi.js');
+    writeFileSync(extensionPath, 'corrupted\n');
+    expect(() => run({ failAfter: 'install' })).toThrow(/Injected/u);
+    expect(readFileSync(extensionPath, 'utf8')).toBe('corrupted\n');
     expect(run()).toMatchObject({ status: 'complete', changed: true });
     expect(executor.mutations.slice(-2).map(({ args, cwd }) => ({ args, cwd }))).toEqual([
       { args: ['remove', npmSource, '--local', '--approve'], cwd: root },
       { args: ['install', npmSource, '--local', '--approve'], cwd: root },
     ]);
-    expect(readFileSync(join(root, '.pi', 'npm', 'node_modules', 'thoth-mem', 'dist', 'pi.js'), 'utf8')).toBe('export default () => {}\n');
+    expect(readFileSync(extensionPath, 'utf8')).toBe('export default () => {}\n');
     expect(run()).toMatchObject({ changed: false, actions: [] });
   });
 
@@ -233,6 +318,13 @@ describe('Pi project-scope setup', () => {
     expect(executor.projectRecords).toEqual([{ scope: 'project', source: localRoot, installedPath: localRoot }]);
     expect(run({ packageRoot: localRoot })).toMatchObject({ changed: false, actions: [] });
     expect(run({ packageRoot: localRoot, planOnly: true }).actions).toEqual([]);
+  });
+
+  it('does not treat a local source resolving to a different path as current', () => {
+    const { localRoot, publicRoot, executor, run } = fixture();
+    executor.projectRecords.push({ scope: 'project', source: localRoot, installedPath: publicRoot });
+    expect(() => run({ packageRoot: localRoot, planOnly: true })).toThrow(/Unowned/u);
+    expect(executor.mutations).toEqual([]);
   });
 
   it('rejects a project package installed outside the project .pi directory as not current', () => {
