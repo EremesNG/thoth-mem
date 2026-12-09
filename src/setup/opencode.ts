@@ -55,6 +55,19 @@ export interface OpenCodeProjectSetupResult extends Omit<OpenCodeSetupResult, 's
   providerConfigPath: null;
 }
 
+interface OpenCodeProjectReceipt {
+  schemaVersion: 2;
+  operationId: string;
+  host: 'opencode';
+  scope: 'project';
+  projectRoot: string;
+  result: 'complete';
+  provenance: OpenCodeSetupMode;
+  plugin: string;
+  configPath: string;
+  verification: { plugin: true };
+}
+
 interface OpenCodeProjectJournal {
   schemaVersion: 1;
   host: 'opencode';
@@ -214,11 +227,19 @@ function projectConflict(root: string, options: OpenCodeConfigOptions): UserScop
   return null;
 }
 
-function readProjectReceipt(receiptPath: string): { operationId?: unknown; current: (plugin: string, root: string) => boolean } {
+function readProjectReceipt(receiptPath: string): Partial<OpenCodeProjectReceipt> | null {
   try {
-    const receipt = JSON.parse(readFileSync(receiptPath, 'utf8')) as { schemaVersion?: unknown; host?: unknown; plugin?: unknown; projectRoot?: unknown; operationId?: unknown };
-    return { operationId: receipt.operationId, current: (plugin, root) => receipt.schemaVersion === 2 && receipt.host === 'opencode' && receipt.plugin === plugin && receipt.projectRoot === root };
-  } catch { return { current: () => false }; }
+    return JSON.parse(readFileSync(receiptPath, 'utf8')) as Partial<OpenCodeProjectReceipt> | null;
+  } catch { return null; }
+}
+
+function isProjectReceiptCurrent(receiptPath: string, root: string, configPath: string, plugin: string): boolean {
+  const receipt = readProjectReceipt(receiptPath);
+  return receipt?.schemaVersion === 2 && receipt.host === 'opencode' && receipt.scope === 'project' &&
+    receipt.projectRoot === root && receipt.configPath === configPath && receipt.plugin === plugin &&
+    receipt.result === 'complete' && receipt.verification?.plugin === true &&
+    (receipt.provenance === 'public' || receipt.provenance === 'local') &&
+    typeof receipt.operationId === 'string' && receipt.operationId.length > 0;
 }
 
 function setupOpenCodeProject(options: OpenCodeSetupOptions, root: string): OpenCodeProjectSetupResult | UserScopeActiveResult {
@@ -240,7 +261,7 @@ function setupOpenCodeProject(options: OpenCodeSetupOptions, root: string): Open
     const actions = [
       ...(existsSync(journalPath) ? [`recover interrupted OpenCode project setup from ${journalPath}`] : []),
       ...(updateOpenCodePluginText(config.text, desiredOpenCodePlugins(config.plugins, plugin)) === config.text ? [] : [`converge one OpenCode plugin entry to ${plugin} in ${config.path}`]),
-      ...(readProjectReceipt(receiptPath).current(plugin, root) ? [] : [`record project receipt at ${receiptPath}`]),
+      ...(isProjectReceiptCurrent(receiptPath, root, config.path, plugin) ? [] : [`record project receipt at ${receiptPath}`]),
     ];
     return result(false, 'planned', config.path, actions, false, null);
   }
@@ -250,7 +271,7 @@ function setupOpenCodeProject(options: OpenCodeSetupOptions, root: string): Open
     const journal = validateProjectJournal(JSON.parse(readFileSync(journalPath, 'utf8')) as unknown, root);
     assertPhysicallyContained(root, journal.configPath);
     // A matching durable receipt is the commit point; otherwise restore the prior managed entry.
-    if (readProjectReceipt(receiptPath).operationId !== journal.operationId && journal.configChanged) restoreManagedConfig(journal);
+    if (readProjectReceipt(receiptPath)?.operationId !== journal.operationId && journal.configChanged) restoreManagedConfig(journal);
     rmSync(journalPath, { force: true });
     recovered = true;
   }
@@ -261,7 +282,7 @@ function setupOpenCodeProject(options: OpenCodeSetupOptions, root: string): Open
   const wantedPlugins = desiredOpenCodePlugins(config.plugins, plugin);
   const nextConfigText = updateOpenCodePluginText(config.text, wantedPlugins);
   const configCurrent = nextConfigText === config.text;
-  const receiptCurrent = readProjectReceipt(receiptPath).current(plugin, root);
+  const receiptCurrent = isProjectReceiptCurrent(receiptPath, root, config.path, plugin);
   const actions = [`converge one OpenCode plugin entry to ${plugin} in ${config.path}`, `record project receipt at ${receiptPath}`, 'restart OpenCode and verify native tools, packaged Skill, lifecycle, and recovery'];
   if (configCurrent && receiptCurrent) return result(false, 'complete', config.path, actions, recovered, receiptPath);
 
@@ -281,7 +302,7 @@ function setupOpenCodeProject(options: OpenCodeSetupOptions, root: string): Open
     if (JSON.stringify(verified.plugins) !== JSON.stringify(wantedPlugins) || verified.legacyPlugins.some(isThothMemPluginEntry)) {
       throw new Error('OpenCode setup post-state verification failed');
     }
-    const receipt = { schemaVersion: 2, operationId: journal.operationId, host: 'opencode', scope: 'project', projectRoot: root, result: 'complete', provenance: options.mode, plugin, configPath: config.path, verification: { plugin: true } };
+    const receipt: OpenCodeProjectReceipt = { schemaVersion: 2, operationId: journal.operationId, host: 'opencode', scope: 'project', projectRoot: root, result: 'complete', provenance: options.mode, plugin, configPath: config.path, verification: { plugin: true } };
     atomicWriteText(receiptPath, `${JSON.stringify(receipt, null, 2)}\n`);
     committed = true;
     if (options.interruptAfter === 'receipt') throw new SimulatedOpenCodeInterruption('Simulated OpenCode setup interruption after receipt');

@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto';
-import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 
@@ -132,6 +132,48 @@ describe('OpenCode project scope', () => {
       const before = digest(state.root);
       expect(run(state, { planOnly: true })).toMatchObject({ status: 'planned', changed: false, actions: [] });
       expect(digest(state.root)).toBe(before);
+    });
+
+    test('refreshes the receipt after opencode.json is renamed to opencode.jsonc', () => {
+      const state = fixture('rename-config');
+      run(state);
+      const configPath = join(state.root, 'opencode.jsonc');
+      const receiptPath = statePaths(state.root).receipt;
+      renameSync(join(state.root, 'opencode.json'), configPath);
+      const receiptBefore = readFileSync(receiptPath, 'utf8');
+      const configBefore = readFileSync(configPath, 'utf8');
+
+      expect(run(state, { planOnly: true })).toMatchObject({
+        status: 'planned', changed: false, configPath, actions: [expect.stringContaining('receipt')],
+      });
+      expect(readFileSync(receiptPath, 'utf8')).toBe(receiptBefore);
+      expect(run(state)).toMatchObject({ status: 'complete', changed: true, configPath });
+      expect(JSON.parse(readFileSync(receiptPath, 'utf8'))).toMatchObject({ configPath });
+      expect(readFileSync(configPath, 'utf8')).toBe(configBefore);
+      expect(run(state, { planOnly: true })).toMatchObject({ status: 'planned', changed: false, actions: [] });
+    });
+
+    test.each([
+      ['projectRoot', 'some-other-root'],
+      ['scope', 'user'],
+      ['plugin', 'thoth-mem@0.0.0'],
+      ['result', 'planned'],
+      ['verification', { plugin: false }],
+      ['operationId', undefined],
+      ['provenance', 'unknown'],
+    ])('repairs a project receipt with invalid or stale %s', (field, value) => {
+      const state = fixture(`stale-${field}`);
+      run(state);
+      const receiptPath = statePaths(state.root).receipt;
+      const original = JSON.parse(readFileSync(receiptPath, 'utf8')) as Record<string, unknown>;
+      const tampered = JSON.stringify({ ...original, [field]: value });
+      writeFileSync(receiptPath, tampered);
+
+      expect(run(state, { planOnly: true }).actions).toEqual([expect.stringContaining('receipt')]);
+      expect(readFileSync(receiptPath, 'utf8')).toBe(tampered);
+      expect(run(state)).toMatchObject({ status: 'complete', changed: true });
+      expect(JSON.parse(readFileSync(receiptPath, 'utf8'))).toMatchObject({ ...original, operationId: expect.any(String) });
+      expect(run(state, { planOnly: true }).actions).toEqual([]);
     });
 
     test('lists actions when the entry or receipt is missing or a journal is pending', () => {
