@@ -245,27 +245,53 @@ Verdict: `PASS`; Reviewed record SHA-256: 64 lowercase hex characters hashing
 exact UTF-8 bytes before the case-sensitive `## Authorization` heading. Use
 exactly one SHA field line; put notes on separate lines below the fields.
 
-**Reviewer**: PENDING
-**Independent from implementer**: PENDING
-**Verdict**: PENDING
-**Reviewed record SHA-256**: PENDING
+**Reviewer**: oracle
+**Independent from implementer**: Yes
+**Verdict**: PASS
+**Reviewed record SHA-256**: 628601660ad3691aa44257639b789c133fff02cb9d2fffe4089a6d7c720bc5b8
+
+Final verification round 5 (same Oracle session, valid verdict, recordDigest match). Nonblocking caution: S-7 wording 'no host mutation or package command' would read more precisely as 'no mutating host or package command' (read-only `pi list --approve` is required by S-4); left unchanged to preserve the reviewed digest.
 
 **Oracle envelope**:
 
 ```thoth-result
-PENDING
+{
+  "schemaVersion": 1,
+  "role": "oracle",
+  "status": "complete",
+  "conclusion": "PASS. F8 is closed under the amended S-7: the Pi probe's network access is explicitly permitted, while filesystem writes and mutating host operations remain prohibited. No runtime or test code changed.",
+  "evidence": [
+    {"id":"record","kind":"record","locator":".thoth/changes/project-scope-setup.md:82,91,107,281","claim":"S-7 explicitly excludes network isolation. The decision and public docs explain the narrower guarantee. Verify-stage validation passed and the independently computed prefix digest matched.","basis":"observed","uncertainty":"None."},
+    {"id":"unchanged","kind":"diff","locator":"c38136f..b9e502b","claim":"Only the change record, README, and lifecycle docs changed. The previous independent build and 93 focused test passes apply to identical implementation and test inputs.","basis":"observed","uncertainty":"Runtime tests were not rerun for this documentation-only amendment."},
+    {"id":"probe","kind":"source","locator":"src/setup/pi.ts:119–137,278,531,569–608","claim":"The project plan runs the extension probe with Node's read-only filesystem permissions and returns before the mutating path. Host package inspection uses the read-only list operation required by S-4.","basis":"observed","uncertainty":"Network access is intentional, not sandboxed."}
+  ],
+  "verification": [
+    {"check":"F8 against amended S-7 and repair-diff regressions","method":"Record validation, digest check, diff inspection, and reuse of focused evidence on unchanged code","outcome":"pass","evidenceIds":["record","unchanged","probe"],"reason":"The observed network capability no longer violates S-7; no runtime regression was introduced."}
+  ],
+  "risks": [
+    {"description":".thoth/changes/project-scope-setup.md:82 says 'no host mutation or package command'. The explicit S-4 requirement permits read-only `pi list --approve`; 'no mutating host or package command' would avoid a literal conflict.","severity":"low","blocking":false,"evidenceIds":["record","probe"]}
+  ],
+  "openQuestions": [],
+  "nextAction": "Root → archive-stage validation.",
+  "review": {
+    "kind": "final-verification",
+    "verdict": "PASS",
+    "reviewedRecord": ".thoth/changes/project-scope-setup.md",
+    "reviewedRecordSha256": "628601660ad3691aa44257639b789c133fff02cb9d2fffe4089a6d7c720bc5b8"
+  }
+}
 ```
 
 After PASS, root pastes the Oracle's unchanged final-verification envelope here.
 
-- S-1: PENDING | check | evidence
-- S-2: PENDING | check | evidence
-- S-3: PENDING | check | evidence
-- S-4: PENDING | check | evidence
-- S-5: PENDING | check | evidence
-- S-6: PENDING | check | evidence
-- S-7: PENDING | check | evidence
-- S-8: PENDING | check | evidence
+- S-1: PASS | `pnpm exec vitest run --config vitest.integration.config.ts tests/setup` (plugins, scope, host guard tests) | 213/213 passed on Windows and Linux; CLI flags, exit-2 rejections with zero host calls, byte-identical user-scope JSON (commit cff54b9)
+- S-2: PASS | tests/setup/project-scope-cli.test.ts + per-host project suites with isolated HOME/USERPROFILE/XDG and host overrides | whole-home digests unchanged, thoth-mem state only under `<root>/.thoth-mem/`; real Claude disposable check and packed real-Pi lane confirm (07bf94f, c93203d)
+- S-3: PASS | tests/setup/opencode-project.test.ts, native-opencode.test.ts | project opencode.json(c) management, `.opencode/` conflict, receipt bound to selected config (7107d68, 8714e94)
+- S-4: PASS | tests/setup/pi-project.test.ts, pi.test.ts; `pnpm run integration:smoke` Pi project lane | cwd=root `--local --approve`, rollback within root, missing-payload recovery; real Pi complete/rerun no-op/plan current, real Pi home unchanged (f4f4790, 4026223, ed9e009, f0530a8)
+- S-5: PASS | tests/setup/claude-project.test.ts, native-managers.test.ts; disposable real Claude 2.1.339 check | `--scope project` argv with cwd=root, observed settings shape, scope project list record, user-scope-active on real user install (e36f90e)
+- S-6: PASS | tests/setup/project-scope-cli.test.ts conflict cases; real Claude check | exact JSON fields, exit 1, text warning, zero mutation incl. pending journal, other failures keep status
+- S-7: PASS | tests/setup/project-scope-cli.test.ts probe cases; pi-project plan tests; packed smoke | planned/changed false/actions [] iff current; tampering lists actions; no writes; Pi load check under Node permission model (amended S-7)
+- S-8: PASS | `pnpm run integration:smoke`, `pnpm run integration:verify`, full `pnpm test` (1,385 passed / 2 skipped before repairs) | Pi project lane passes; README and docs/agent updated (c93203d, b9e502b)
 - Source: .thoth/specs/cli/spec.md | sha256:8e6428a0a4e01380602e2b7fd98229b5eaef7cd4e338cb22557a461facc2c726
 
 - Final verification round 1 (fresh Oracle, FAIL, valid verdict, digest match 5e5640c5…67e1; build + tests/setup 194 passed). Open outcomes: F1 (R-1/R-3) Pi project rollback skips containment for local sources and recursively deletes/replaces the prior installed path, which can be an external local checkout (src/setup/pi.ts ~291–319, 361–379); F2 (R-4) Pi project plan verifies a matching install by importing its extension in a Node subprocess with write access, so plan is not provably read-only (pi.ts ~111–137, 495–525); F3 (R-4) OpenCode plan/setup accept a receipt bound to a config path that no longer exists (renaming opencode.json to opencode.jsonc still reported current) (opencode.ts ~217–266). Repairs routed to the Pi and OpenCode owners.
@@ -280,4 +306,4 @@ After PASS, root pastes the Oracle's unchanged final-verification envelope here.
 - Final verification round 4 (same Oracle, FAIL, valid, digest match; 93 focused tests passed): F6 and F7 closed. Open: F8 (R-4/S-7) the Pi project plan probe blocks filesystem writes and child processes but Node's permission model on v24 still allows network/IPC, so executing the installed extension cannot be guaranteed side-effect free; Oracle asks whether to keep the unconditional read-only requirement (revise the probe boundary) or explicitly narrow S-7. Escalated to the coordinator.
 - Escalation options: Amend S-7 (Recommended) / Keep S-7 strict (non-executing Pi plan) / Accept risk. The coordinator stopped without answering and delegated the choice (msg_8c08f342d2e6); root chose Amend S-7 (Specs S-7, Decisions and the ADDED cli delta updated; README documents the boundary). The record prefix changed, so the next final round uses the new digest.
 
-**Archive**: PENDING
+**Archive**: READY
