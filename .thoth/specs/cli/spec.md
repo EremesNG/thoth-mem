@@ -215,3 +215,13 @@ The CLI MUST expose `project merge --from --into [--dry-run] [--json]` and read-
 - **GIVEN** a dry-run merge
 - **WHEN** it completes
 - **THEN** it reports counts and topic collisions and the database is byte-for-byte unchanged
+
+### Requirement: Setup MUST Support Isolated Project Scope for Claude Code, OpenCode, and Pi
+
+`thoth-mem setup <claude|opencode|pi> --scope=project --project-root=<absolute dir>` MUST activate thoth-mem only through the host's native project mechanism under that root, MUST keep every thoth-mem-owned receipt, journal and backup under `<root>/.thoth-mem/` and write no provider configuration or other thoth-mem-owned file in the user's global config or home, MUST add `host`, `scope: "project"` and the realpath `projectRoot` to its JSON result, MUST recover only from that project's journal, MUST return `status: "user-scope-active"` (exit 1, zero mutation) when the host already has a user-scope thoth-mem activation, MUST make `--plan --json` a status probe that writes no file anywhere and runs no host mutation (the Pi load check executes only the installed thoth-mem extension with filesystem writes and child processes denied), returning `status: "planned"`, `changed: false` and empty `actions` exactly when the project installation and receipt are current with no pending recovery, and MUST reject project scope for `codex`, `--data-dir` in project scope, and `--local-package-root` for Claude project scope with exit 2 and no mutation; user-scope setup and its JSON stay unchanged.
+
+#### Scenario: Setup MUST Support Isolated Project Scope for Claude Code, OpenCode, and Pi
+
+- **GIVEN** isolated HOME and XDG directories and a project root with no thoth-mem activation in any scope
+- **WHEN** `thoth-mem setup pi --scope=project --project-root=<root> --json` runs twice and then `--plan --json` runs
+- **THEN** the first run reports `complete` with `scope: "project"` and the root's realpath, the project `.pi/settings.json` lists the exact thoth-mem source, every thoth-mem-owned file written is under `<root>/.thoth-mem/`, the isolated home's thoth-mem config is untouched, the second run reports `changed: false`, and the plan reports `planned` with no actions; `setup codex --scope=project --project-root=<root>` exits 2 without mutation
