@@ -9,14 +9,17 @@ import { parse } from 'jsonc-parser';
 import { getRuntimeConfigPath, loadRuntimeConfig, persistRuntimeDataDir } from '../config/runtime.js';
 import {
   desiredOpenCodePlugins,
+  findManagedOpenCodeConfigs,
   getOpenCodeConfigDirectory,
+  getProjectOpenCodeConfigPath,
   inspectOpenCodeConfig,
+  inspectOpenCodeConfigAt,
   isThothMemPluginEntry,
   updateOpenCodePluginText,
   type OpenCodeConfigOptions,
 } from './opencode-config.js';
 import { inspectOpenCodeSkill, restoreOpenCodeSkill } from './opencode-skills.js';
-import type { SetupScope } from './scope.js';
+import { assertPhysicallyContained, ensureProjectGitignore, projectStatePaths, userScopeActiveResult, type SetupScope, type UserScopeActiveResult } from './scope.js';
 import { atomicWriteText, isPathWithin } from './transaction.js';
 
 export type OpenCodeSetupMode = 'public' | 'local';
@@ -44,6 +47,26 @@ export interface OpenCodeSetupResult {
   actions: string[];
   recovered: boolean;
   warnings: string[];
+}
+
+/** Project scope writes no Skill or provider config: those fields are explicitly `null`. */
+export interface OpenCodeProjectSetupResult extends Omit<OpenCodeSetupResult, 'skillPath' | 'providerConfigPath'> {
+  skillPath: null;
+  providerConfigPath: null;
+}
+
+interface OpenCodeProjectJournal {
+  schemaVersion: 1;
+  host: 'opencode';
+  scope: 'project';
+  operationId: string;
+  projectRoot: string;
+  configPath: string;
+  configExisted: boolean;
+  configChanged: boolean;
+  priorManagedPlugins: unknown[];
+  configBeforeText: string;
+  configAfterText: string;
 }
 
 interface OpenCodeJournal {
@@ -111,9 +134,9 @@ function validateJournal(value: unknown, configDirectory: string, providerConfig
   return journal;
 }
 
-function restoreManagedConfig(journal: OpenCodeJournal): void {
+function restoreManagedConfig(journal: Pick<OpenCodeJournal, 'configPath' | 'configExisted' | 'configBeforeText' | 'configAfterText' | 'priorManagedPlugins'>): void {
   if (!existsSync(journal.configPath)) return;
-  const current = inspectOpenCodeConfig({ env: { OPENCODE_CONFIG_DIR: journal.configDirectory } });
+  const current = inspectOpenCodeConfigAt(journal.configPath);
   if (journal.configBeforeText !== undefined && current.text === journal.configAfterText) {
     if (!journal.configExisted) rmSync(journal.configPath, { force: true });
     else atomicWriteText(journal.configPath, journal.configBeforeText);
@@ -172,8 +195,115 @@ function requireOpenCodeVersion(runner: () => string | null): string {
   return `${match[1]}.${match[2]}.${match[3]}`;
 }
 
-export function setupOpenCode(options: OpenCodeSetupOptions): OpenCodeSetupResult {
-  if (options.scope?.kind === 'project') throw new Error('project scope setup for opencode is not implemented yet');
+function validateProjectJournal(value: unknown, root: string): OpenCodeProjectJournal {
+  const journal = value as OpenCodeProjectJournal | null;
+  if (
+    !journal || typeof journal !== 'object' || journal.schemaVersion !== 1 || journal.host !== 'opencode' || journal.scope !== 'project' ||
+    journal.projectRoot !== root || typeof journal.operationId !== 'string' || typeof journal.configPath !== 'string' ||
+    !isPathWithin(root, journal.configPath) || typeof journal.configExisted !== 'boolean' || typeof journal.configChanged !== 'boolean' ||
+    !Array.isArray(journal.priorManagedPlugins) || typeof journal.configBeforeText !== 'string' || typeof journal.configAfterText !== 'string'
+  ) throw new Error('OpenCode project in-progress receipt is invalid');
+  return journal;
+}
+
+// Read-only S-6 check; any failure to read a config is reported rather than ignored.
+function projectConflict(root: string, options: OpenCodeConfigOptions): UserScopeActiveResult | null {
+  if (findManagedOpenCodeConfigs(getOpenCodeConfigDirectory(options)).length > 0) return userScopeActiveResult('opencode', root);
+  const [conflict] = findManagedOpenCodeConfigs(join(root, '.opencode'));
+  if (conflict) throw new Error(`OpenCode project provenance conflict: ${conflict} already declares thoth-mem; remove it or manage it outside thoth-mem setup`);
+  return null;
+}
+
+function readProjectReceipt(receiptPath: string): { operationId?: unknown; current: (plugin: string, root: string) => boolean } {
+  try {
+    const receipt = JSON.parse(readFileSync(receiptPath, 'utf8')) as { schemaVersion?: unknown; host?: unknown; plugin?: unknown; projectRoot?: unknown; operationId?: unknown };
+    return { operationId: receipt.operationId, current: (plugin, root) => receipt.schemaVersion === 2 && receipt.host === 'opencode' && receipt.plugin === plugin && receipt.projectRoot === root };
+  } catch { return { current: () => false }; }
+}
+
+function setupOpenCodeProject(options: OpenCodeSetupOptions, root: string): OpenCodeProjectSetupResult | UserScopeActiveResult {
+  const opencodeVersion = requireOpenCodeVersion(options.versionRunner ?? installedOpenCodeVersion);
+  const packageRoot = resolve(options.packageRoot ?? defaultPackageRoot());
+  const plugin = desiredPlugin(options.mode, packageRoot, packageVersion(packageRoot));
+  const conflict = projectConflict(root, options);
+  if (conflict) return conflict;
+
+  const state = projectStatePaths(root, 'opencode');
+  const { journalPath, receiptPath } = state;
+  const configTarget = (): string => getProjectOpenCodeConfigPath(root);
+  for (const path of [configTarget(), ...Object.values(state)]) assertPhysicallyContained(root, path);
+  const result = (changed: boolean, status: 'planned' | 'complete', configPath: string, actions: string[], recovered: boolean, receipt: string | null): OpenCodeProjectSetupResult =>
+    ({ status, changed, plugin, opencodeVersion, configPath, skillPath: null, providerConfigPath: null, receiptPath: receipt, actions, recovered, warnings: [] });
+
+  if (options.planOnly) {
+    const config = inspectOpenCodeConfigAt(configTarget());
+    const actions = [
+      ...(existsSync(journalPath) ? [`recover interrupted OpenCode project setup from ${journalPath}`] : []),
+      ...(updateOpenCodePluginText(config.text, desiredOpenCodePlugins(config.plugins, plugin)) === config.text ? [] : [`converge one OpenCode plugin entry to ${plugin} in ${config.path}`]),
+      ...(readProjectReceipt(receiptPath).current(plugin, root) ? [] : [`record project receipt at ${receiptPath}`]),
+    ];
+    return result(false, 'planned', config.path, actions, false, null);
+  }
+
+  let recovered = false;
+  if (existsSync(journalPath)) {
+    const journal = validateProjectJournal(JSON.parse(readFileSync(journalPath, 'utf8')) as unknown, root);
+    assertPhysicallyContained(root, journal.configPath);
+    // A matching durable receipt is the commit point; otherwise restore the prior managed entry.
+    if (readProjectReceipt(receiptPath).operationId !== journal.operationId && journal.configChanged) restoreManagedConfig(journal);
+    rmSync(journalPath, { force: true });
+    recovered = true;
+  }
+
+  const target = configTarget();
+  assertPhysicallyContained(root, target);
+  const config = inspectOpenCodeConfigAt(target);
+  const wantedPlugins = desiredOpenCodePlugins(config.plugins, plugin);
+  const nextConfigText = updateOpenCodePluginText(config.text, wantedPlugins);
+  const configCurrent = nextConfigText === config.text;
+  const receiptCurrent = readProjectReceipt(receiptPath).current(plugin, root);
+  const actions = [`converge one OpenCode plugin entry to ${plugin} in ${config.path}`, `record project receipt at ${receiptPath}`, 'restart OpenCode and verify native tools, packaged Skill, lifecycle, and recovery'];
+  if (configCurrent && receiptCurrent) return result(false, 'complete', config.path, actions, recovered, receiptPath);
+
+  ensureProjectGitignore(root);
+  const journal: OpenCodeProjectJournal = {
+    schemaVersion: 1, host: 'opencode', scope: 'project', operationId: randomUUID(), projectRoot: root, configPath: config.path,
+    configExisted: existsSync(config.path), configChanged: !configCurrent, priorManagedPlugins: config.managedPlugins,
+    configBeforeText: config.text, configAfterText: nextConfigText,
+  };
+  atomicWriteText(journalPath, `${JSON.stringify(journal, null, 2)}\n`);
+  let committed = false;
+  try {
+    if (!configCurrent) atomicWriteText(config.path, nextConfigText);
+    injectFailure(options.failAfter, 'config');
+    if (options.interruptAfter === 'config') throw new SimulatedOpenCodeInterruption('Simulated OpenCode setup interruption after config');
+    const verified = inspectOpenCodeConfigAt(config.path);
+    if (JSON.stringify(verified.plugins) !== JSON.stringify(wantedPlugins) || verified.legacyPlugins.some(isThothMemPluginEntry)) {
+      throw new Error('OpenCode setup post-state verification failed');
+    }
+    const receipt = { schemaVersion: 2, operationId: journal.operationId, host: 'opencode', scope: 'project', projectRoot: root, result: 'complete', provenance: options.mode, plugin, configPath: config.path, verification: { plugin: true } };
+    atomicWriteText(receiptPath, `${JSON.stringify(receipt, null, 2)}\n`);
+    committed = true;
+    if (options.interruptAfter === 'receipt') throw new SimulatedOpenCodeInterruption('Simulated OpenCode setup interruption after receipt');
+    rmSync(journalPath, { force: true });
+    return result(true, 'complete', config.path, actions, recovered, receiptPath);
+  } catch (error) {
+    if (committed || error instanceof SimulatedOpenCodeInterruption) throw error;
+    try {
+      if (journal.configChanged) restoreManagedConfig(journal);
+      rmSync(journalPath, { force: true });
+    } catch (rollbackError) {
+      throw new Error(`OpenCode setup failed and bounded rollback failed: ${rollbackError instanceof Error ? rollbackError.message : String(rollbackError)}`, { cause: error });
+    }
+    throw error;
+  }
+}
+
+export function setupOpenCode(options: OpenCodeSetupOptions & { scope?: { kind: 'user' } }): OpenCodeSetupResult;
+export function setupOpenCode(options: OpenCodeSetupOptions & { scope: { kind: 'project'; root: string } }): OpenCodeProjectSetupResult | UserScopeActiveResult;
+export function setupOpenCode(options: OpenCodeSetupOptions): OpenCodeSetupResult | OpenCodeProjectSetupResult | UserScopeActiveResult;
+export function setupOpenCode(options: OpenCodeSetupOptions): OpenCodeSetupResult | OpenCodeProjectSetupResult | UserScopeActiveResult {
+  if (options.scope?.kind === 'project') return setupOpenCodeProject(options, options.scope.root);
   const opencodeVersion = requireOpenCodeVersion(options.versionRunner ?? installedOpenCodeVersion);
   const packageRoot = resolve(options.packageRoot ?? defaultPackageRoot());
   const version = packageVersion(packageRoot);
