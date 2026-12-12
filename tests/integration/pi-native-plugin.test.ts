@@ -37,7 +37,7 @@ function nativePi(cwd: string, dataDir: string, env: NodeJS.ProcessEnv = process
   return {
     context, diagnostic, tools,
     event: (name: string, event: Record<string, unknown> = {}) => handlers.get(name)!(event, context),
-    save: (project_key: string, project_intent?: 'foreign', signal?: AbortSignal) => tools.get('mem_save')!.execute('save', {
+    save: (project_key: string, project_intent?: 'foreign', signal?: AbortSignal) => tools.get('thoth_mem__mem_save')!.execute('save', {
       project_key, project_name: 'Fixture', evidence: { kind: 'explicit_save', content: 'Verified workspace result.' }, ...(project_intent ? { project_intent } : {}),
     }, signal, undefined, context),
   };
@@ -61,7 +61,7 @@ describe('Pi native extension', () => {
     registerPiFixtureProject(databasePath, 'foreign');
     const pi = nativePi(cwd, root, { ...process.env, THOTH_MEM_WORKSPACE_PROJECT_KEY: 'foreign' });
     try {
-      expect(pi.tools.get('mem_save')?.parameters).toMatchObject({ properties: { project_intent: { enum: ['create', 'foreign'] } } });
+      expect(pi.tools.get('thoth_mem__mem_save')?.parameters).toMatchObject({ properties: { project_intent: { enum: ['create', 'foreign'] } } });
       await pi.event('session_start');
       expect(await pi.event('before_agent_start')).toMatchObject({ message: { content: expect.stringContaining(`project_key=${clone.key};`) } });
       await expect(pi.save(clone.key)).resolves.toMatchObject({ details: { data: { evidence: expect.anything() } } });
@@ -201,7 +201,7 @@ describe('Pi native extension', () => {
       const block = results.at(-1)!.recovery!.context;
       expect(await handlers.get('before_agent_start')!(prompt, context)).toEqual({ message: { customType: 'thoth-mem-recovery', content: block, display: false } });
       expect(await handlers.get('before_agent_start')!(prompt, context)).toBeUndefined();
-      const saved = await tools.find((tool) => tool.name === 'mem_save')!.execute('save', {
+      const saved = await tools.find((tool) => tool.name === 'thoth_mem__mem_save')!.execute('save', {
         project_key: results[0]!.projectKey, project_name: results[0]!.projectName,
         evidence: { kind: 'explicit_save', content: 'Verified stable delivery.' },
         memory: { kind: 'decision', title: 'Mid-session choice', content: 'Result: Keep later prompts stable.\nRationale: Preserve the request prefix.' },
@@ -495,7 +495,8 @@ describe('Pi native extension', () => {
     const handlers = new Map<string, (event: Record<string, unknown>, context: Record<string, unknown>) => Promise<unknown> | unknown>();
     const client: PiMcpClient = { callTool: vi.fn(async (name) => ({ content: [{ type: 'text', text: name }], structuredContent: { schema: `test.${name}` } })), close: vi.fn(async () => undefined) };
     createPiExtension({ client })({ registerTool: (tool) => tools.push(tool), on: (name, handler) => handlers.set(name, handler) });
-    expect(tools.map((tool) => tool.name)).toEqual(['mem_save', 'mem_recall', 'mem_context', 'mem_get', 'mem_project']);
+    expect(tools.map((tool) => tool.name)).toEqual(['thoth_mem__mem_save', 'thoth_mem__mem_recall', 'thoth_mem__mem_context', 'thoth_mem__mem_get', 'thoth_mem__mem_project']);
+    expect(tools.map((tool) => tool.label)).toEqual(['mem_save', 'mem_recall', 'mem_context', 'mem_get', 'mem_project']);
     for (const tool of tools) expect(tool.parameters).not.toHaveProperty('$schema');
     const result = await (tools[0]!.execute as (id: string, params: Record<string, unknown>) => Promise<unknown>)('call-1', {});
     expect(result).toMatchObject({ details: { schema: 'test.mem_save' } });
@@ -524,7 +525,7 @@ describe('Pi native extension', () => {
     try {
       await built.server.connect(serverTransport);
       await sdk.connect(clientTransport);
-      const tool = tools.find((item) => item.name === testCase.name)!;
+      const tool = tools.find((item) => item.name === `thoth_mem__${testCase.name}`)!;
       const input = testCase.input ?? { project_key: 'repo:pi-strict', project_name: 'pi-strict', root_session_key: 'root', harness: 'pi', event_key: 'invalid', ...testCase.branch };
       if (testCase.handler) {
         await expect(tool.execute('invalid', input)).rejects.toMatchObject(admissionError('invalid_request', 'memory: structured support evidence cannot include memory'));
@@ -552,7 +553,7 @@ describe('Pi native extension', () => {
     };
     createPiExtension({ client })({ registerTool: (tool) => tools.push(tool), on: () => undefined });
 
-    const result = await tools.find((definition) => definition.name === tool)!.execute('call', {});
+    const result = await tools.find((definition) => definition.name === `thoth_mem__${tool}`)!.execute('call', {});
     expect(result.content).toHaveLength(1);
     const text = result.content[0]!.text;
     const notice: unknown = JSON.parse(text);

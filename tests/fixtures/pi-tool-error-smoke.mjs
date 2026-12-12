@@ -25,8 +25,8 @@ const aiEntry = hostRequire.resolve.paths('@earendil-works/pi-ai').map((director
 assert.ok(aiEntry, 'the pinned Pi SDK must provide pi-ai');
 const ai = await import(pathToFileURL(aiEntry).href);
 const calls = [
-  { name: 'mem_get', arguments: { id: 'missing-native-error-regression' } },
-  { name: 'mem_project', arguments: { action: 'list' } },
+  { name: 'thoth_mem__mem_get', arguments: { id: 'missing-native-error-regression' } },
+  { name: 'thoth_mem__mem_project', arguments: { action: 'list' } },
 ];
 const modelResults = new Map();
 const toolResults = [];

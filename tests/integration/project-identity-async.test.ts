@@ -231,7 +231,7 @@ describe('Pi session_start identity resolution', () => {
     });
     const oldContext = piContext('old');
     const newContext = piContext('successor');
-    const get = (context: PiContext) => tools.get('mem_get')!.execute('call', {}, undefined, undefined, context);
+    const get = (context: PiContext) => tools.get('thoth_mem__mem_get')!.execute('call', {}, undefined, undefined, context);
     await emit('session_start', oldContext);
     const lookup = pauseIdentityLookup();
     const stale = settle(() => get(oldContext));
