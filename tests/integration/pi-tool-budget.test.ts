@@ -20,18 +20,20 @@ it('keeps the five registered Pi definitions within their model-facing budget', 
     close: async () => undefined,
   };
   createPiExtension({ client })({ registerTool: (tool) => tools.push(tool), on: () => undefined });
-  expect(tools.map((tool) => tool.name)).toEqual(['mem_save', 'mem_recall', 'mem_context', 'mem_get', 'mem_project']);
+  expect(tools.map((tool) => tool.name)).toEqual(['thoth_mem__mem_save', 'thoth_mem__mem_recall', 'thoth_mem__mem_context', 'thoth_mem__mem_get', 'thoth_mem__mem_project']);
 
   const size = tools.reduce((total, { name, description, parameters, promptSnippet, promptGuidelines }) => total + JSON.stringify({
     name, description, parameters, promptSnippet, promptGuidelines,
   }).length, 0);
 
   // Recall scope added 219 chars; project intent adds 63: 6,653 → 6,716 (ceiling 7,038).
+  // Pi codemode namespace prefix (thoth_mem__) adds 11 chars per name: 55.
   // Namespace metadata and the always-on guideline are measured separately.
   const recallScopeGrowth = 219;
   const projectIntentGrowth = 63;
-  expect(size).toBe(6_434 + recallScopeGrowth + projectIntentGrowth);
-  expect(size).toBeLessThanOrEqual(6_756 + recallScopeGrowth + projectIntentGrowth);
+  const namespacePrefixGrowth = 55;
+  expect(size).toBe(6_434 + recallScopeGrowth + projectIntentGrowth + namespacePrefixGrowth);
+  expect(size).toBeLessThanOrEqual(6_756 + recallScopeGrowth + projectIntentGrowth + namespacePrefixGrowth);
   expect(size).toBeLessThanOrEqual(Math.floor(9_478 * 0.8));
 });
 

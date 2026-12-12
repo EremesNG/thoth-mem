@@ -152,7 +152,7 @@ export function createPiExtension(options: PiExtensionOptions = {}): (pi: PiExte
     const exposures = new Map<PiToolName, PiToolExposure>();
     const register = (tool: typeof PI_TOOL_CATALOG[number], exposure: PiToolExposure): void => {
       pi.registerTool({
-        name: tool.name,
+        name: tool.registeredName,
         label: tool.name,
         description: tool.description,
         parameters: tool.inputSchema,
@@ -213,9 +213,9 @@ export function createPiExtension(options: PiExtensionOptions = {}): (pi: PiExte
         if (exposures.get(tool.name) !== desired[tool.name]) register(tool, desired[tool.name]);
       }
       if (!active) return;
-      const nonDirect = new Set<string>(PI_TOOL_CATALOG.filter(({ name }) => desired[name] !== 'direct').map(({ name }) => name));
+      const nonDirect = new Set<string>(PI_TOOL_CATALOG.filter(({ name }) => desired[name] !== 'direct').map(({ registeredName }) => registeredName));
       const next = new Set(active.filter((name) => !nonDirect.has(name)));
-      for (const tool of PI_TOOL_CATALOG) if (desired[tool.name] === 'direct') next.add(tool.name);
+      for (const tool of PI_TOOL_CATALOG) if (desired[tool.name] === 'direct') next.add(tool.registeredName);
       const current = new Set(active);
       if (current.size !== next.size || [...next].some((name) => !current.has(name))) pi.setActiveTools?.([...next]);
     };

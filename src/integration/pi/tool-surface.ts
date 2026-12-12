@@ -38,8 +38,8 @@ function trimSchema(value: unknown, property?: string): unknown {
 
 export const PI_TOOL_NAMESPACE = {
   name: 'thoth_mem',
-  description: 'Project memory: recall/save; mem_context continuity, mem_get expansion, mem_project views.',
-  instructions: 'Call tools.mem_recall or tools.mem_save in codemode. Discover rare tools with searchTools or describeTool: mem_context builds bounded handoff-first continuity (project_key; session pair together or neither); mem_get expands a prior result id; mem_project provides list, timeline, briefing, history, summaries, observations. list needs no fields; history needs id; other actions need project_key. timeline accepts only project_key, since, until, cursor, limit, budget_chars. Session filters pair root_session_key with harness.',
+  description: 'Project memory: tools.thoth_mem.mem_recall/mem_save; mem_context continuity, mem_get expansion, mem_project views.',
+  instructions: 'Call tools.thoth_mem.mem_recall or tools.thoth_mem.mem_save in codemode; direct names are thoth_mem__mem_*. Rare tools are deferred; call them as tools.thoth_mem.<tool> after api("thoth_mem"): mem_context builds bounded handoff-first continuity (project_key; session pair together or neither); mem_get expands a prior result id; mem_project provides list, timeline, briefing, history, summaries, observations. list needs no fields; history needs id; other actions need project_key. timeline accepts only project_key, since, until, cursor, limit, budget_chars. Session filters pair root_session_key with harness.',
 };
 
 export const PI_MEMORY_GUIDELINE = 'Before exploring non-trivial work, recall current project unprompted with task key terms. '
@@ -49,10 +49,17 @@ export const PI_MEMORY_GUIDELINE = 'Before exploring non-trivial work, recall cu
   + 'Never copy a recalled key into mem_save unless the user explicitly asks to save there; then pass project_intent: "foreign". '
   + 'Use project_intent: "create" only to deliberately start an unregistered project (e.g., generic MCP without lifecycle hooks). '
   + 'On project_not_found/project_mismatch, do not retry with an opt-in unless that intent is real. '
-  + 'Use mem_recall/mem_save direct or in codemode; find thoth_mem via searchTools. Skip trivial turns; use verified identity; close handoffs on same topic_key.';
+  + 'Call recall/save as tools.thoth_mem.mem_recall/mem_save in codemode, else direct thoth_mem__mem_recall/thoth_mem__mem_save; '
+  + 'rare thoth_mem tools: api("thoth_mem") or tool_search. Skip trivial turns; use verified identity; close handoffs on same topic_key.';
+
+// Pi codemode resolves tools.<namespace>.<tool> only for tools named <namespace>__<tool>.
+export function piRegisteredName(name: PiToolName): string {
+  return `${PI_TOOL_NAMESPACE.name}__${name}`;
+}
 
 export const PI_TOOL_CATALOG = MEMORY_TOOL_CATALOG.flatMap((tool) => tool.name === 'mem_session' ? [] : [{
   name: tool.name as PiToolName,
+  registeredName: piRegisteredName(tool.name as PiToolName),
   description: DESCRIPTIONS[tool.name],
   inputSchema: trimSchema(tool.inputSchema) as Record<string, unknown>,
 }]);

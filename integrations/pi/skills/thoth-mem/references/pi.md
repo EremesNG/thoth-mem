@@ -24,13 +24,18 @@ The extension alone calls `mem_session`; it is not a model-visible Pi tool.
 ## Tool reachability
 
 All five memory tools belong to the `thoth_mem` namespace and retain the same
-inputs and identity rules. By default (`THOTH_MEM_PI_EXPOSURE=auto`):
+inputs and identity rules. Following Pi's namespace convention, Pi registers
+them as `thoth_mem__<tool>` (for example `thoth_mem__mem_recall`); the
+MCP server and other hosts keep the bare names. Pi codemode resolves
+`tools.thoth_mem.<tool>` only through that prefixed name. By default
+(`THOTH_MEM_PI_EXPOSURE=auto`):
 
-- With `codemode` active, call `await tools.mem_recall({...})` and
-  `await tools.mem_save({...})` from codemode scripts, not as direct tool calls.
+- With `codemode` active, call `await tools.thoth_mem.mem_recall({...})` and
+  `await tools.thoth_mem.mem_save({...})` from codemode scripts, not as direct
+  tool calls. `tools.thoth_mem__mem_recall` is the same tool.
 - `mem_context`, `mem_get`, and `mem_project` are deferred when `codemode` or
-  `tool_search` is active. Find them with codemode `searchTools`, `describeTool`,
-  or `describeNamespace("thoth_mem")`; call them through `tools.<name>`.
+  `tool_search` is active. Look them up with codemode `api("thoth_mem")`; call
+  them through `tools.thoth_mem.<tool>`.
   With only `tool_search`, search to activate a rare tool before calling it.
   Exposure is reconciled each turn, so rediscover when needed.
 - Without either discovery tool, all five are direct tools. With only
@@ -43,11 +48,11 @@ run, preserving unrelated active tools. A static recall/save rule is supplied
 every turn through structured prompt guidelines; recovery content remains only
 in the hidden message described above, never in system prompt guidelines.
 
-Codemode's inline listing shares a budget (Pi 1.5 defaults to 3000 estimated
-tokens) with other tools. Overflow omits some declarations from that listing,
-not from callable tools: use `searchTools`, `describeTool`, `describeNamespace`,
-or `ALL_TOOLS` to find them. Namespace instructions are available through
-`describeNamespace`, not in the inline listing.
+Codemode's system prompt section lists the `thoth_mem` namespace on one line
+with its description; tool declarations appear there only within
+`codemode.inlineBudget` (Pi 1.10 defaults to 0). Use `api("thoth_mem")` for
+signatures and namespace instructions; `searchTools`, `describeTool`,
+`describeNamespace`, and `ALL_TOOLS` still work.
 
 Pi's tested `1.5.0` SDK baseline exposes no native delegated-agent identity
 contract. The integration must not infer root authority or community delegation

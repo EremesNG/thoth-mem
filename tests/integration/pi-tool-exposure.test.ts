@@ -43,14 +43,14 @@ afterEach(() => vi.unstubAllEnvs());
 describe('Pi tool exposure', () => {
   it.each([
     { active: ['codemode', 'read'], frequent: 'codemode', rare: 'deferred', declared: ['codemode', 'read'] },
-    { active: ['tool_search', 'read'], frequent: 'direct', rare: 'deferred', declared: ['tool_search', 'read', 'mem_save', 'mem_recall'] },
-    { active: ['read'], frequent: 'direct', rare: 'direct', declared: ['read', 'mem_save', 'mem_recall', 'mem_context', 'mem_get', 'mem_project'] },
+    { active: ['tool_search', 'read'], frequent: 'direct', rare: 'deferred', declared: ['tool_search', 'read', 'thoth_mem__mem_save', 'thoth_mem__mem_recall'] },
+    { active: ['read'], frequent: 'direct', rare: 'direct', declared: ['read', 'thoth_mem__mem_save', 'thoth_mem__mem_recall', 'thoth_mem__mem_context', 'thoth_mem__mem_get', 'thoth_mem__mem_project'] },
   ])('reconciles actual declarations for $active', async ({ active, frequent, rare, declared }) => {
     const h = host(active);
     expect([...h.tools.values()].every((tool) => tool.exposure === 'direct')).toBe(true);
     await h.fire('session_start');
-    for (const name of ['mem_save', 'mem_recall']) expect(h.tools.get(name)?.exposure).toBe(frequent);
-    for (const name of ['mem_context', 'mem_get', 'mem_project']) expect(h.tools.get(name)?.exposure).toBe(rare);
+    for (const name of ['thoth_mem__mem_save', 'thoth_mem__mem_recall']) expect(h.tools.get(name)?.exposure).toBe(frequent);
+    for (const name of ['thoth_mem__mem_context', 'thoth_mem__mem_get', 'thoth_mem__mem_project']) expect(h.tools.get(name)?.exposure).toBe(rare);
     expect(h.active()).toEqual(declared);
     h.registerTool.mockClear(); h.setActiveTools.mockClear();
     await h.fire('before_agent_start');
@@ -64,17 +64,17 @@ describe('Pi tool exposure', () => {
     expect(h.active()).toEqual(['read', 'codemode']);
     h.changeActive(['read', 'bash']);
     await h.fire('before_agent_start');
-    expect(h.active()).toEqual(['read', 'bash', 'mem_save', 'mem_recall', 'mem_context', 'mem_get', 'mem_project']);
+    expect(h.active()).toEqual(['read', 'bash', 'thoth_mem__mem_save', 'thoth_mem__mem_recall', 'thoth_mem__mem_context', 'thoth_mem__mem_get', 'thoth_mem__mem_project']);
     h.registerTool.mockClear();
     h.changeActive([...h.active(), 'tool_search']);
     await h.fire('before_agent_start');
     expect(h.registerTool).toHaveBeenCalledTimes(3);
-    expect(h.active()).toEqual(['read', 'bash', 'mem_save', 'mem_recall', 'tool_search']);
+    expect(h.active()).toEqual(['read', 'bash', 'thoth_mem__mem_save', 'thoth_mem__mem_recall', 'tool_search']);
     h.changeActive([...h.active(), 'codemode']);
     await h.fire('before_agent_start');
     expect(h.active()).toEqual(['read', 'bash', 'tool_search', 'codemode']);
     // Explicit activation of a non-direct tool is reconciled even without re-registration.
-    h.changeActive([...h.active(), 'mem_get']);
+    h.changeActive([...h.active(), 'thoth_mem__mem_get']);
     await h.fire('before_agent_start');
     expect(h.active()).toEqual(['read', 'bash', 'tool_search', 'codemode']);
   });
@@ -83,7 +83,7 @@ describe('Pi tool exposure', () => {
     const h = host(['codemode'], capability);
     await h.fire('session_start'); await h.fire('before_agent_start');
     expect([...h.tools.values()].every((tool) => tool.exposure === 'direct')).toBe(true);
-    expect(h.active()).toEqual(['codemode', 'mem_save', 'mem_recall', 'mem_context', 'mem_get', 'mem_project']);
+    expect(h.active()).toEqual(['codemode', 'thoth_mem__mem_save', 'thoth_mem__mem_recall', 'thoth_mem__mem_context', 'thoth_mem__mem_get', 'thoth_mem__mem_project']);
     expect(h.setActiveTools).not.toHaveBeenCalled();
   });
   it('honors direct override and warns once per session for invalid configuration', async () => {
@@ -110,7 +110,9 @@ describe('Pi tool exposure', () => {
     await h.fire('before_agent_start', event);
     const guideline = options.promptGuidelines[1]!;
     expect(guideline).toContain('Before exploring non-trivial');
-    for (const marker of ['task key terms', 'unprompted', 'verified decisions', 'root causes', 'conventions', 'codemode', 'thoth_mem', 'searchTools']) expect(guideline).toContain(marker);
+    for (const marker of ['task key terms', 'unprompted', 'verified decisions', 'root causes', 'conventions', 'codemode', 'tools.thoth_mem.mem_recall', 'thoth_mem__mem_save', 'api("thoth_mem")'])
+      expect(guideline).toContain(marker);
+    expect(guideline).not.toContain('searchTools');
     await h.fire('session_start');
     const recovery = await h.fire('before_agent_start', event);
     expect(recovery).toMatchObject({ message: { customType: 'thoth-mem-recovery', display: false } });
@@ -128,9 +130,12 @@ describe('Pi tool exposure', () => {
   it('trims only descriptions while preserving every shared schema structure and save rule', () => {
     const before = JSON.stringify(MEMORY_TOOL_CATALOG);
     const { tools } = host();
-    expect([...tools.keys()]).toEqual(['mem_save', 'mem_recall', 'mem_context', 'mem_get', 'mem_project']);
+    expect([...tools.keys()]).toEqual(['thoth_mem__mem_save', 'thoth_mem__mem_recall', 'thoth_mem__mem_context', 'thoth_mem__mem_get', 'thoth_mem__mem_project']);
     for (const shared of MEMORY_TOOL_CATALOG.filter(({ name }) => name !== 'mem_session')) {
-      const tool = tools.get(shared.name)!;
+      const tool = tools.get(`thoth_mem__${shared.name}`)!;
+      // Pi codemode resolves tools.thoth_mem.<tool> only through the <namespace>__<tool> name.
+      expect(tool.name).toBe(`${tool.namespace!.name}__${shared.name}`);
+      expect(tool.label).toBe(shared.name);
       expect(withoutDescriptions(tool.parameters)).toEqual(withoutDescriptions(shared.inputSchema));
       expect(tool.parameters).not.toBe(shared.inputSchema);
       expect(tool.description.length).toBeLessThan(shared.description.length);
@@ -138,7 +143,7 @@ describe('Pi tool exposure', () => {
       expect(tool.promptGuidelines).toBeUndefined();
       expect(tool.promptSnippet).toBeUndefined();
     }
-    const save = JSON.stringify(tools.get('mem_save'));
+    const save = JSON.stringify(tools.get('thoth_mem__mem_save'));
     for (const marker of ['verified project_key', 'verbatim', 'never derived', 'root_session_key and harness together or neither', 'stable topic_key', 'exactly one', 'evidence', 'observation_review', 'observation_promotion']) expect(save).toContain(marker);
     expect(JSON.stringify(MEMORY_TOOL_CATALOG)).toBe(before);
   });
