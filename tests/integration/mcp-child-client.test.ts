@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
-import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
+import { StdioClientTransport } from '@modelcontextprotocol/client/stdio';
 import { describe, expect, it, vi } from 'vitest';
 
 import { createMcpChildClient, type McpChildConnection as PiMcpConnection } from '../../src/integration/mcp-child-client.js';
@@ -19,7 +19,7 @@ const isAlive = (pid: number): boolean => {
   catch (error) { if ((error as NodeJS.ErrnoException).code === 'ESRCH') return false; throw error; }
 };
 
-async function realChildTest(run: (client: ReturnType<typeof createMcpChildClient>, pids: () => Promise<number[]>, shutdownMarker: () => Promise<string>) => Promise<void>, mode = 'hang') {
+async function realChildTest(run: (client: ReturnType<typeof createMcpChildClient>, pids: () => Promise<number[]>, shutdownMarker: () => Promise<string>, methods: () => Promise<string[]>) => Promise<void>, mode = 'hang') {
   const directory = await mkdtemp(join(tmpdir(), 'thoth-mcp-child-'));
   const pidFile = join(directory, 'pids');
   const pids = async (): Promise<number[]> => {
@@ -33,7 +33,8 @@ async function realChildTest(run: (client: ReturnType<typeof createMcpChildClien
     startupTimeoutMs: 2_000, timeoutMs: 1_000,
     env: { ...process.env, THOTH_TEST_PID_FILE: pidFile, THOTH_TEST_MCP_MODE: mode },
   });
-  try { await run(client, pids, () => readFile(`${pidFile}.closed`, 'utf8')); }
+  const methods = async (): Promise<string[]> => (await readFile(`${pidFile}.methods`, 'utf8')).trim().split('\n');
+  try { await run(client, pids, () => readFile(`${pidFile}.closed`, 'utf8'), methods); }
   finally {
     await client.close();
     for (const pid of await pids()) {
@@ -110,11 +111,14 @@ describe('shared owned MCP client', () => {
   }, 15_000);
 
   it('keeps real successful calls lazy and coalesced and shuts down gracefully', async () => {
-    await realChildTest(async (client, pids, shutdownMarker) => {
+    await realChildTest(async (client, pids, shutdownMarker, methods) => {
       expect(await pids()).toEqual([]);
       const values = await Promise.all([client.callTool('mem_get', {}), client.callTool('mem_session', {})]);
       expect(values).toEqual(Array.from({ length: 2 }, () => ({ content: [{ type: 'text', text: 'ok' }] })));
+      // Legacy negotiation: one child, opened with initialize, never probed on a sibling process.
       expect(await pids()).toHaveLength(1);
+      expect((await methods())[0]).toBe('initialize');
+      expect(await methods()).not.toContain('server/discover');
       await client.close();
       await expectTerminated(await pids());
       expect(await shutdownMarker()).toBe('graceful');

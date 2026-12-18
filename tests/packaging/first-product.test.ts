@@ -128,7 +128,8 @@ describe('first-product packed boundary', () => {
     expect(manifest.peerDependencies).toMatchObject({ '@earendil-works/pi-coding-agent': '*', typebox: '*' });
     expect(manifest.devDependencies).toMatchObject({ '@earendil-works/pi-coding-agent': '1.5.0', typebox: '1.3.7' });
     expect(Object.keys(manifest.dependencies).sort()).toEqual([
-      '@modelcontextprotocol/sdk',
+      '@modelcontextprotocol/client',
+      '@modelcontextprotocol/server',
       'better-sqlite3',
       'jsonc-parser',
       'zod',

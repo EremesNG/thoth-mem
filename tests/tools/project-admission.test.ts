@@ -2,8 +2,7 @@ import { existsSync, mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
-import { Client } from '@modelcontextprotocol/sdk/client/index.js';
-import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
+import { Client, InMemoryTransport } from '@modelcontextprotocol/client';
 import Database from 'better-sqlite3';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
@@ -110,7 +109,10 @@ describe('MCP save project admission', () => {
       const before = persisted();
       expectRejection(await save('repo:foreign'), 'project_mismatch');
       expectRejection(await save('repo:foreign', { ...direct, project_intent: 'create' }), 'project_mismatch');
-      expectRejection(await save('repo:foreign', { ...direct, workspace_project_key: 'repo:foreign' }), 'project_mismatch');
+      // A caller-supplied pin is an unknown field: rejected by name, never silently dropped.
+      expect(await save('repo:foreign', { ...direct, workspace_project_key: 'repo:foreign' })).toMatchObject({ isError: true, structuredContent: {
+        schema: 'thoth-mem.mcp.error', error: { code: 'invalid_request', message: 'request: unknown field "workspace_project_key"', retryable: false },
+      } });
       expect(persisted()).toEqual(before);
       expect(telemetry).not.toHaveBeenCalled();
       expect(await save('repo:local')).toMatchObject({ structuredContent: { data: { projectId: local.projectId } } });

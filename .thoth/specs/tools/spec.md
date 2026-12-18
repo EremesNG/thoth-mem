@@ -4,13 +4,13 @@
 
 ### Requirement: MCP Surface MUST Be Compact and Workflow-Level
 
-The server MUST continue to expose exactly `mem_save`, `mem_recall`, `mem_context`, `mem_get`, `mem_project`, and `mem_session`, MUST publish concise server instructions that balance progressive recall with deliberate durable save/handoff behavior, and MUST publish a distinct action-oriented description for each tool; tool and field descriptions MUST state each operational constraint once in compact form without repeating a tool description inside a field description; published input schemas on the MCP, Pi, and OpenCode surfaces MUST be identical compact projections (apart from the `$schema` marker, which Pi and OpenCode omit) that keep property names, types, enums, and required lists but omit length, count, range, pattern, and nested `additionalProperties` keywords and express each object as a single variant; every input accepted by runtime validation MUST be accepted by the published schema, while runtime validation MUST keep enforcing the complete strict contract, including rejecting unknown nested keys, on every surface; and the aggregate serialized size of the model-facing definitions on the MCP, Pi, and OpenCode surfaces MUST be locked by budget tests so it grows only through a deliberate definition change.
+The server MUST continue to expose exactly `mem_save`, `mem_recall`, `mem_context`, `mem_get`, `mem_project`, and `mem_session`, MUST publish concise server instructions that balance progressive recall with deliberate durable save/handoff behavior, and MUST publish a distinct action-oriented description, a `title`, and behavior `annotations` for each MCP tool; tool and field descriptions MUST state each operational constraint once in compact form without repeating a tool description inside a field description; published input schemas on the MCP, Pi, and OpenCode surfaces MUST be identical compact projections (apart from the `$schema` marker, which Pi and OpenCode omit, and Pi's trimmed prose) that keep property names, types, enums, and required lists but omit length, count, range, pattern, and nested `additionalProperties` keywords (except the closed, bounded `mem_recall.scope` object, which keeps its count bounds and `additionalProperties: false`) and express each object as a single variant; every input accepted by runtime validation MUST be accepted by the published schema, while runtime validation MUST keep enforcing the complete strict contract, including rejecting unknown top-level and nested keys, for every call that reaches the server; and the aggregate serialized size of the model-facing definitions on the MCP, Pi, and OpenCode surfaces MUST be locked by budget tests so it grows only through a deliberate definition change.
 
 #### Scenario: MCP Surface MUST Be Compact and Workflow-Level
 
 - **GIVEN** the catalog
-- **WHEN** an MCP client lists tools, Pi and OpenCode sessions register their tools, and any surface submits an input that violates a strict-only constraint
-- **THEN** every surface publishes the same compact schemas within its pinned aggregate budget, every strictly valid input matches the published schema, and the server rejects the violating input with the existing error envelope
+- **WHEN** an MCP client lists tools, Pi and OpenCode sessions register their five forwarded tools, and a call that reaches the server carries an unknown top-level key or violates a strict-only constraint
+- **THEN** every surface publishes the same compact schemas within its pinned aggregate budget, every MCP tool carries a title and annotations, every strictly valid input matches the published schema, and the server rejects the violating input with zero side effects
 
 ### Requirement: MCP Envelopes MUST Use Closed Current Schemas
 
@@ -310,13 +310,13 @@ Every MCP tool result MUST carry text content that is valid JSON of at most 20,0
 
 ### Requirement: Memory Guidance MUST Name Proactive Recall, Save, and Closure Triggers
 
-Server instructions, the relevant tool descriptions, and the shared Skill MUST direct unprompted recall before exploring non-trivial repository work, immediate saving of verified durable findings, and closure of completed recovered handoffs by saving their outcome under the same `topic_key`; server instructions and the Skill MUST exclude trivial or conversational turns; server instructions MUST remain at most 699 UTF-16 code units, the six tool descriptions MUST total at most 1653 UTF-16 code units, and the canonical Skill MUST remain below 7244 UTF-16 code units, with distributed Skill copies synchronized.
+Server instructions, the relevant tool descriptions, and the shared Skill MUST direct unprompted recall before exploring non-trivial repository work, immediate saving of verified durable findings, and closure of completed recovered handoffs by saving their outcome under the same `topic_key`; the `mem_save` description MUST state the usual direct-save call shape (`evidence` with `kind` `explicit_save` plus `memory` holding all memory fields); server instructions and the Skill MUST exclude trivial or conversational turns; server instructions MUST remain at most 699 UTF-16 code units, the six tool descriptions MUST total at most 1850 UTF-16 code units, and the canonical Skill MUST remain below 7244 UTF-16 code units, with distributed Skill copies synchronized.
 
 #### Scenario: Memory Guidance MUST Name Proactive Recall, Save, and Closure Triggers
 
 - **GIVEN** the MCP server and packaged shared Skill
 - **WHEN** an agent loads their memory guidance
-- **THEN** it receives the task-start recall, verified-save, and same-key closure triggers within the stated text ceilings, with equivalent Skill guidance across supported distributions
+- **THEN** it receives the task-start recall, verified-save, usual `mem_save` call shape, and same-key closure triggers within the stated text ceilings, with equivalent Skill guidance across supported distributions
 
 ### Requirement: mem_recall MUST Support Explicit Cross-Project Scope
 
@@ -337,3 +337,23 @@ Server instructions, the relevant tool descriptions, and the shared Skill MUST d
 - **GIVEN** a server pinned to workspace project A and registered project B
 - **WHEN** `mem_save` targets B without `project_intent`, then B with `project_intent: "foreign"`, then unregistered C without `project_intent`
 - **THEN** the first and third calls fail with `project_mismatch` and `project_not_found` without writing any rows and the second call persists into B; B with `project_intent: "create"` also fails with `project_mismatch`, and C with `project_intent: "create"` persists into a new project C
+
+### Requirement: Tool Input Errors MUST Be Structured and Corrective
+
+Every input that reaches the server and fails schema validation (including omitted arguments, missing or mistyped fields, strict-only constraint violations, and unknown top-level or nested keys) or a `mem_save` cross-field rule MUST return `isError: true` with the bounded `thoth-mem.mcp.error` envelope (code `invalid_request`, `retryable: false`) whose message lists `<path>: <message>` issues with unknown-key issues first. Unknown keys MUST be reported as at most 10 keys clipped to 64 code points each, plus a `+N more` count. Unknown `mem_save` top-level keys that belong to `memory` MUST be named with a `memory.<key>` suggestion. `mem_save` missing-branch and memory-without-evidence errors MUST start with a literal minimal valid call. Unknown tool names MUST return the envelope with code `unknown_tool`. Existing handler-rule and domain/policy errors MUST keep their codes and messages. The Pi and OpenCode bridges MUST deliver server envelopes for forwarded calls to the model rather than a transport failure or generic retry message. Host pre-validation of published-schema violations remains host-owned.
+
+#### Scenario: Tool Input Errors MUST Be Structured and Corrective
+
+- **GIVEN** `mem_save` calls without `project_name`, with memory fields at the top level, and with `topic_key` at the top level, a `mem_recall` call with `limt`, and a `mem_get` call without arguments
+- **WHEN** each reaches the server through MCP or is forwarded by the Pi and OpenCode bridges
+- **THEN** each returns the `invalid_request` envelope naming the missing field or unknown key (with `memory.topic_key` suggested for `topic_key`), none persists any row, and none reports `tool_request_failed` or `-32602` text, while a scoped `mem_recall` with an over-long `correlation_id` still returns `correlation_id_too_long`
+
+### Requirement: The stdio Server MUST Serve Both Protocol Eras
+
+The stdio MCP server MUST serve clients that open with the 2025-era `initialize` handshake and clients that negotiate protocol revision 2026-07-28 from one tool registry, with the same server instructions, six tool definitions, and error envelopes in both eras, and `tools/call` results that differ only in generated identifiers, timestamps, and SDK-owned protocol metadata. Each connection MUST receive its own connection-session state in either era, and shutdown MUST finalize each generic connection session exactly once before the shared store closes. Pi and OpenCode bridges that launch the server as a child MUST keep the 2025 handshake and MUST NOT spawn an additional server process for protocol-version probing.
+
+#### Scenario: The stdio Server MUST Serve Both Protocol Eras
+
+- **GIVEN** the built server launched over stdio
+- **WHEN** one generic client connects with `initialize` and another pins 2026-07-28, each lists tools, saves a memory, sends an unknown key and an unknown tool, and closes stdin
+- **THEN** both receive identical tool definitions, instructions and error envelopes and equivalent save results (generated identifiers, timestamps and SDK-owned protocol metadata excepted), each save belongs to its own finalized `mcp` connection session, and each process exits 0 with empty stderr

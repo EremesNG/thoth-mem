@@ -1,8 +1,8 @@
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 
-import { Client } from '@modelcontextprotocol/sdk/client/index.js';
-import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
+import { Client } from '@modelcontextprotocol/client';
+import { StdioClientTransport } from '@modelcontextprotocol/client/stdio';
 
 import { ProjectAdmissionError } from '../memory-core/contracts.js';
 import { sanitizePrivateContent } from '../memory-core/privacy.js';
@@ -120,7 +120,9 @@ function boundedError(error: unknown, options: McpChildClientOptions): Error {
 }
 
 async function productionConnection(options: McpChildClientOptions, own: (connection: McpChildConnection) => void): Promise<McpChildConnection> {
-  const client = new Client(options.clientIdentity);
+  // Legacy negotiation is deliberate: probing 2026-07-28 on the SDK stdio transport spawns a
+  // disposable sibling server, which would open the memory store twice per connection.
+  const client = new Client(options.clientIdentity, { versionNegotiation: { mode: 'legacy' } });
   const environment = Object.fromEntries(Object.entries(options.env ?? process.env).filter((entry): entry is [string, string] => {
     const name = process.platform === 'win32' ? entry[0].toUpperCase() : entry[0];
     return name !== WORKSPACE_PROJECT_KEY_ENV && typeof entry[1] === 'string';
@@ -153,7 +155,7 @@ async function productionConnection(options: McpChildClientOptions, own: (connec
   })();
   const initialization = new AbortController();
   const connection: McpChildConnection = {
-    callTool: async (name, arguments_, signal) => client.callTool({ name, arguments: arguments_ }, undefined, { signal }),
+    callTool: async (name, arguments_, signal) => client.callTool({ name, arguments: arguments_ }, { signal }),
     close: async () => {
       initialization.abort();
       await transport.close();

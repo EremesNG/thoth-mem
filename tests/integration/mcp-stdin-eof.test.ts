@@ -6,7 +6,7 @@ import { join, resolve } from 'node:path';
 import { createInterface } from 'node:readline';
 
 import Database from 'better-sqlite3';
-import { LATEST_PROTOCOL_VERSION } from '@modelcontextprotocol/sdk/types.js';
+import { LATEST_PROTOCOL_VERSION } from '@modelcontextprotocol/client';
 import { describe, expect, it } from 'vitest';
 
 import type { SaveMemoryResult } from '../../src/memory-core/contracts.js';

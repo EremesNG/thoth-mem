@@ -5,7 +5,7 @@ export type PiToolExposure = 'direct' | 'codemode' | 'deferred';
 export type PiExposureMode = 'auto' | 'direct';
 
 const DESCRIPTIONS: Record<PiToolName, string> = {
-  mem_save: 'Save verified knowledge. Use verified project_key copied verbatim, never derived; root_session_key and harness together or neither. Send exactly one branch: evidence, observation, observation_review, observation_promotion. Handoffs require a stable topic_key; close with outcome under that key. Promoted content: Result, Rationale, optional Scope and Caveat / safe action.',
+  mem_save: 'Save verified knowledge. Usual call: project_key, project_name, evidence {kind:"explicit_save", content}, memory {kind, title, content, topic_key?}; memory fields never go top-level. Use verified project_key copied verbatim, never derived; root_session_key and harness together or neither. Send exactly one of evidence or the review workflows observation, observation_review, observation_promotion. Handoffs require a stable topic_key; close with outcome under that key. Promoted content: Result, Rationale, optional Scope and Caveat / safe action.',
   mem_recall: 'Search promoted project memory with task key terms.',
   mem_context: 'Bounded handoff-first continuity; session pair together or neither.',
   mem_get: 'Expand a selected record.',
@@ -16,8 +16,8 @@ const DESCRIPTIONS: Record<PiToolName, string> = {
 // Keep compact identity and operation conditions; omit redundant field prose.
 const PROPERTY_DESCRIPTIONS: Record<string, string> = {
   project_key: 'Verified project_key verbatim; never derived.',
-  evidence: 'Metadata needs event_key + session pair; forbids memory.',
-  memory: 'Requires evidence without metadata.',
+  evidence: 'Usual: kind "explicit_save" with memory. Metadata needs event_key + session pair; forbids memory.',
+  memory: 'All memory fields; send with evidence without metadata.',
   observation: 'Needs event_key; session needs pair + coverage; project forbids coverage.',
   observation_review: 'Needs event_key + session pair.',
   observation_promotion: 'Needs event_key + session pair.',

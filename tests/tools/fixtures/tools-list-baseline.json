@@ -1,0 +1,797 @@
+[
+  {
+    "name": "mem_save",
+    "description": "Save unprompted as soon as decisions, root causes, failed approaches, or non-obvious conventions are verified. Save durable discoveries and continuation handoffs. Direct promoted memory (not handoff): memory.content uses labeled Result, Rationale, Scope, Caveat / safe action lines; omit inapplicable Scope/Caveat and never invent details. Handoffs: Objective, Completed, First pending action, Blockers, Key files/checks; require a stable workstream topic_key; close a finished handoff by saving its outcome under the same topic_key. Send exactly one branch: evidence, observation, observation_review, or observation_promotion. Supply root_session_key and harness together or omit both.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "project_key": {
+          "type": "string",
+          "description": "Copy opaque project_key verbatim from verified native identity; never derive from names, paths, remotes, branches, worktrees, host IDs, listings, or recalled content."
+        },
+        "project_name": {
+          "type": "string",
+          "description": "Display/creation name, not identity; prefer persisted lifecycle/project name."
+        },
+        "project_intent": {
+          "description": "Use create for an unregistered key; foreign for an intentional save to a registered project outside the workspace.",
+          "type": "string",
+          "enum": [
+            "create",
+            "foreign"
+          ]
+        },
+        "root_session_key": {
+          "description": "Verified root session key; blank is absent.",
+          "type": "string"
+        },
+        "harness": {
+          "description": "Verified native harness.",
+          "type": "string",
+          "enum": [
+            "opencode",
+            "codex",
+            "claude",
+            "pi",
+            "mcp",
+            "cli",
+            "import"
+          ]
+        },
+        "event_key": {
+          "description": "Stable idempotency key.",
+          "type": "string"
+        },
+        "evidence": {
+          "description": "Compact factual evidence; metadata requires event_key + session pair and forbids memory.",
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "enum": [
+                "root_prompt",
+                "explicit_save",
+                "checkpoint",
+                "handoff",
+                "legacy_prompt",
+                "legacy_observation",
+                "session_summary"
+              ]
+            },
+            "content": {
+              "type": "string"
+            },
+            "source_ref": {
+              "type": "string"
+            },
+            "metadata": {
+              "type": "object",
+              "properties": {
+                "observation_validation": {
+                  "type": "object",
+                  "properties": {
+                    "observation_id": {
+                      "type": "string"
+                    },
+                    "result": {
+                      "type": "string",
+                      "enum": [
+                        "passed",
+                        "failed"
+                      ]
+                    },
+                    "method": {
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "observation_id",
+                    "result",
+                    "method"
+                  ]
+                },
+                "observation_review_attestation": {
+                  "type": "object",
+                  "properties": {
+                    "observation_id": {
+                      "type": "string"
+                    },
+                    "verdict": {
+                      "type": "string",
+                      "enum": [
+                        "accepted",
+                        "rejected"
+                      ]
+                    },
+                    "reviewer": {
+                      "type": "string"
+                    },
+                    "method": {
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "observation_id",
+                    "verdict",
+                    "reviewer",
+                    "method"
+                  ]
+                }
+              }
+            }
+          },
+          "required": [
+            "kind",
+            "content"
+          ]
+        },
+        "memory": {
+          "description": "Direct promoted memory; requires evidence without metadata.",
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "enum": [
+                "decision",
+                "convention",
+                "architecture",
+                "discovery",
+                "failure",
+                "project_structure",
+                "handoff",
+                "preference"
+              ]
+            },
+            "title": {
+              "type": "string"
+            },
+            "content": {
+              "type": "string"
+            },
+            "topic_key": {
+              "type": "string"
+            },
+            "outcome": {
+              "type": "string",
+              "enum": [
+                "unknown",
+                "succeeded",
+                "failed",
+                "mixed"
+              ]
+            },
+            "supersedes_id": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "title",
+            "content"
+          ]
+        },
+        "observation": {
+          "description": "Supported candidate, not promoted; requires event_key. Session scope needs session pair + coverage; project scope forbids coverage.",
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "enum": [
+                "decision",
+                "constraint",
+                "fact",
+                "procedure",
+                "result",
+                "failure",
+                "preference"
+              ]
+            },
+            "scope": {
+              "type": "string",
+              "enum": [
+                "session",
+                "project"
+              ]
+            },
+            "title": {
+              "type": "string"
+            },
+            "claim": {
+              "type": "string"
+            },
+            "proposed_memory": {
+              "type": "object",
+              "properties": {
+                "kind": {
+                  "type": "string",
+                  "enum": [
+                    "decision",
+                    "convention",
+                    "architecture",
+                    "discovery",
+                    "failure",
+                    "project_structure",
+                    "handoff",
+                    "preference"
+                  ]
+                },
+                "title": {
+                  "type": "string"
+                },
+                "content": {
+                  "type": "string"
+                },
+                "topic_key": {
+                  "type": "string"
+                },
+                "outcome": {
+                  "type": "string",
+                  "enum": [
+                    "unknown",
+                    "succeeded",
+                    "failed",
+                    "mixed"
+                  ]
+                }
+              },
+              "required": [
+                "kind",
+                "title",
+                "content"
+              ]
+            },
+            "support_ids": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            },
+            "coverage": {
+              "type": "object",
+              "properties": {
+                "from_sequence": {
+                  "type": "integer"
+                },
+                "to_sequence": {
+                  "type": "integer"
+                }
+              },
+              "required": [
+                "from_sequence",
+                "to_sequence"
+              ]
+            },
+            "generator": {
+              "type": "object",
+              "properties": {
+                "kind": {
+                  "type": "string",
+                  "enum": [
+                    "root_agent",
+                    "harness",
+                    "model"
+                  ]
+                },
+                "name": {
+                  "type": "string"
+                },
+                "version": {
+                  "type": "string"
+                },
+                "config_hash": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "kind",
+                "name"
+              ]
+            },
+            "concepts": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            },
+            "files": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            },
+            "predecessor_id": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "scope",
+            "title",
+            "claim",
+            "proposed_memory",
+            "support_ids",
+            "generator"
+          ]
+        },
+        "observation_review": {
+          "description": "Review supported observation; requires event_key + session pair.",
+          "type": "object",
+          "properties": {
+            "observation_id": {
+              "type": "string"
+            },
+            "verdict": {
+              "type": "string",
+              "enum": [
+                "accepted",
+                "rejected"
+              ]
+            },
+            "basis": {
+              "type": "string",
+              "enum": [
+                "root_user_confirmed",
+                "observable_validation",
+                "independent_review"
+              ]
+            },
+            "policy": {
+              "type": "object",
+              "properties": {
+                "id": {
+                  "type": "string"
+                },
+                "version": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "id",
+                "version"
+              ]
+            },
+            "reason": {
+              "type": "string"
+            },
+            "support_ids": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            }
+          },
+          "required": [
+            "observation_id",
+            "verdict",
+            "basis",
+            "policy",
+            "reason",
+            "support_ids"
+          ]
+        },
+        "observation_promotion": {
+          "description": "Promote accepted observation without new prose; requires event_key + session pair.",
+          "type": "object",
+          "properties": {
+            "observation_id": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "observation_id"
+          ]
+        }
+      },
+      "required": [
+        "project_key",
+        "project_name"
+      ],
+      "$schema": "http://json-schema.org/draft-07/schema#"
+    }
+  },
+  {
+    "name": "mem_recall",
+    "description": "Call at the start of non-trivial repository work before exploring, with task key terms, unprompted. Search promoted project memory before expanding selected records.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "project_key": {
+          "type": "string",
+          "description": "Verified project_key, copied verbatim; never derived."
+        },
+        "query": {
+          "type": "string",
+          "description": "Non-empty task search terms."
+        },
+        "mode": {
+          "description": "compact (default): snippets; context: selected content.",
+          "type": "string",
+          "enum": [
+            "compact",
+            "context"
+          ]
+        },
+        "temporal": {
+          "description": "current (default) or historical guidance.",
+          "type": "string",
+          "enum": [
+            "current",
+            "history"
+          ]
+        },
+        "budget_chars": {
+          "type": "number"
+        },
+        "limit": {
+          "type": "number"
+        },
+        "correlation_id": {
+          "type": "string"
+        },
+        "finalize_answer": {
+          "type": "boolean"
+        },
+        "scope": {
+          "anyOf": [
+            {
+              "type": "string",
+              "const": "all"
+            },
+            {
+              "type": "object",
+              "properties": {
+                "projects": {
+                  "minItems": 1,
+                  "maxItems": 10,
+                  "type": "array",
+                  "items": {
+                    "type": "string"
+                  }
+                }
+              },
+              "required": [
+                "projects"
+              ],
+              "additionalProperties": false
+            }
+          ],
+          "description": "Include all or named projects."
+        }
+      },
+      "required": [
+        "project_key",
+        "query"
+      ],
+      "$schema": "http://json-schema.org/draft-07/schema#"
+    }
+  },
+  {
+    "name": "mem_context",
+    "description": "Build bounded handoff-first continuity. project_key required; root_session_key and harness together for session context, neither for project context.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "project_key": {
+          "type": "string",
+          "description": "Verified project_key, copied verbatim; never derived."
+        },
+        "root_session_key": {
+          "description": "Verified root session key.",
+          "type": "string"
+        },
+        "harness": {
+          "description": "Verified native harness.",
+          "type": "string",
+          "enum": [
+            "opencode",
+            "codex",
+            "claude",
+            "pi",
+            "mcp",
+            "cli",
+            "import"
+          ]
+        },
+        "budget_chars": {
+          "type": "number"
+        },
+        "correlation_id": {
+          "type": "string"
+        },
+        "finalize_answer": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "project_key"
+      ],
+      "$schema": "http://json-schema.org/draft-07/schema#"
+    }
+  },
+  {
+    "name": "mem_get",
+    "description": "Expand one selected record from a prior tool result.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "description": "Memory, summary, observation, or evidence id."
+        },
+        "history": {
+          "description": "Include predecessors; evidence has none.",
+          "type": "boolean"
+        },
+        "correlation_id": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "id"
+      ],
+      "$schema": "http://json-schema.org/draft-07/schema#"
+    }
+  },
+  {
+    "name": "mem_project",
+    "description": "Read-only project views. list: no fields required; returns at most 256 exact aliases/project with aliasCount/aliasesTruncated. timeline: project_key required; accepts only since, until, cursor, limit, budget_chars. briefing/summaries/observations: project_key required; optional session filter selects summaries/observations, not briefing's project-wide memories. history: id required from a prior result.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "action": {
+          "type": "string",
+          "enum": [
+            "list",
+            "timeline",
+            "briefing",
+            "history",
+            "summaries",
+            "observations"
+          ]
+        },
+        "project_key": {
+          "type": "string",
+          "description": "Verified project_key, copied verbatim; never derived."
+        },
+        "id": {
+          "type": "string"
+        },
+        "root_session_key": {
+          "description": "Session filter; pair with harness.",
+          "type": "string"
+        },
+        "harness": {
+          "type": "string",
+          "enum": [
+            "opencode",
+            "codex",
+            "claude",
+            "pi",
+            "mcp",
+            "cli",
+            "import"
+          ]
+        },
+        "temporal": {
+          "description": "Summaries/observations: current=latest summaries/correction leaves; history=predecessors.",
+          "type": "string",
+          "enum": [
+            "current",
+            "history"
+          ]
+        },
+        "state": {
+          "type": "string",
+          "enum": [
+            "pending",
+            "accepted",
+            "rejected",
+            "promoted"
+          ]
+        },
+        "limit": {
+          "description": "Timeline/observations: 1-100 items.",
+          "type": "integer"
+        },
+        "budget_chars": {
+          "description": "Aggregate chars; timeline: positive integer clamped to 1024-20000.",
+          "type": "number"
+        },
+        "since": {
+          "description": "Inclusive lower ISO-8601 instant; <= until.",
+          "type": "string"
+        },
+        "until": {
+          "description": "Inclusive upper ISO-8601 instant.",
+          "type": "string"
+        },
+        "cursor": {
+          "description": "Unchanged nextCursor; preserve project_key, since, until.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "action"
+      ],
+      "$schema": "http://json-schema.org/draft-07/schema#"
+    }
+  },
+  {
+    "name": "mem_session",
+    "description": "Record verified root lifecycle events, never ordinary saves. guide_post_compact content carries host compaction text.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "operation": {
+          "type": "string",
+          "enum": [
+            "enroll",
+            "recover",
+            "capture_root",
+            "checkpoint_pre_compact",
+            "guide_post_compact",
+            "finalize"
+          ],
+          "description": "Root lifecycle operation."
+        },
+        "harness": {
+          "type": "string",
+          "enum": [
+            "opencode",
+            "codex",
+            "claude",
+            "pi",
+            "mcp",
+            "cli",
+            "import"
+          ],
+          "description": "Verified native harness."
+        },
+        "project_key": {
+          "type": "string",
+          "description": "Verified project_key, copied verbatim; never derived."
+        },
+        "project_name": {
+          "type": "string",
+          "description": "Display/creation name, not identity; prefer persisted lifecycle/project name."
+        },
+        "fingerprints": {
+          "type": "object",
+          "properties": {
+            "remote": {
+              "type": "string"
+            },
+            "rootCommits": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            }
+          }
+        },
+        "root_session_key": {
+          "type": "string",
+          "description": "Stable verified root session key."
+        },
+        "event_key": {
+          "type": "string",
+          "description": "Stable lifecycle key; resend identical content/summary on retry."
+        },
+        "content": {
+          "type": "string"
+        },
+        "summary": {
+          "description": "Session summary.",
+          "type": "object",
+          "properties": {
+            "coverage": {
+              "type": "object",
+              "properties": {
+                "from_sequence": {
+                  "type": "integer",
+                  "description": "First event sequence: 1."
+                },
+                "to_sequence": {
+                  "type": "integer",
+                  "description": ">= from_sequence and the previous summary end."
+                }
+              },
+              "required": [
+                "from_sequence",
+                "to_sequence"
+              ],
+              "description": "Inclusive session evidence range."
+            },
+            "generator": {
+              "type": "object",
+              "properties": {
+                "kind": {
+                  "type": "string",
+                  "enum": [
+                    "root_agent",
+                    "harness",
+                    "model"
+                  ]
+                },
+                "name": {
+                  "type": "string"
+                },
+                "version": {
+                  "type": "string"
+                },
+                "config_hash": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "kind",
+                "name"
+              ]
+            },
+            "claims": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "properties": {
+                  "kind": {
+                    "type": "string",
+                    "enum": [
+                      "objective",
+                      "completed",
+                      "decision",
+                      "changed_surface",
+                      "verification",
+                      "pending",
+                      "blocker",
+                      "next_action"
+                    ]
+                  },
+                  "content": {
+                    "type": "string",
+                    "description": "Atomic claim; <=2000 code points after privacy filtering."
+                  },
+                  "outcome": {
+                    "type": "string",
+                    "enum": [
+                      "unknown",
+                      "succeeded",
+                      "failed",
+                      "mixed"
+                    ]
+                  },
+                  "support_ids": {
+                    "type": "array",
+                    "items": {
+                      "type": "string"
+                    },
+                    "description": "Distinct same-session evidence ids within coverage; no memory/summary/observation ids."
+                  }
+                },
+                "required": [
+                  "kind",
+                  "content",
+                  "support_ids"
+                ]
+              },
+              "description": "Supported claims; canonical summary <=20000 UTF-16 units."
+            }
+          },
+          "required": [
+            "coverage",
+            "generator",
+            "claims"
+          ]
+        }
+      },
+      "required": [
+        "operation",
+        "harness",
+        "project_key",
+        "project_name",
+        "root_session_key",
+        "event_key"
+      ],
+      "$schema": "http://json-schema.org/draft-07/schema#"
+    }
+  }
+]

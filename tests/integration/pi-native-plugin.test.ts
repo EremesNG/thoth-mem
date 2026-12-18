@@ -3,9 +3,8 @@ import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
-import { Client } from '@modelcontextprotocol/sdk/client/index.js';
-import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
-import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
+import { Client, InMemoryTransport } from '@modelcontextprotocol/client';
+import { StdioClientTransport } from '@modelcontextprotocol/client/stdio';
 import Database from 'better-sqlite3';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { z } from 'zod';
@@ -498,6 +497,11 @@ describe('Pi native extension', () => {
     expect(tools.map((tool) => tool.name)).toEqual(['thoth_mem__mem_save', 'thoth_mem__mem_recall', 'thoth_mem__mem_context', 'thoth_mem__mem_get', 'thoth_mem__mem_project']);
     expect(tools.map((tool) => tool.label)).toEqual(['mem_save', 'mem_recall', 'mem_context', 'mem_get', 'mem_project']);
     for (const tool of tools) expect(tool.parameters).not.toHaveProperty('$schema');
+    expect(tools[0]!.description).toContain('Usual call: project_key, project_name, evidence {kind:"explicit_save", content}, memory {kind, title, content, topic_key?}; memory fields never go top-level.');
+    expect((tools[0]!.parameters as { properties: Record<string, { description?: string }> }).properties).toMatchObject({
+      evidence: { description: 'Usual: kind "explicit_save" with memory. Metadata needs event_key + session pair; forbids memory.' },
+      memory: { description: 'All memory fields; send with evidence without metadata.' },
+    });
     const result = await (tools[0]!.execute as (id: string, params: Record<string, unknown>) => Promise<unknown>)('call-1', {});
     expect(result).toMatchObject({ details: { schema: 'test.mem_save' } });
     expect(handlers.size).toBe(8);
@@ -510,8 +514,12 @@ describe('Pi native extension', () => {
     { label: 'unknown nested key', name: 'mem_save', branch: { evidence: { kind: 'explicit_save', content: 'Support.', unexpected: true } } },
     { label: 'invalid metadata combination', name: 'mem_save', branch: { evidence: { kind: 'handoff', content: 'Support.', metadata: { observation_validation: { observation_id: 'candidate', result: 'passed', method: 'vitest' } } } } },
     { label: 'bad config_hash', name: 'mem_save', branch: { observation: { kind: 'fact', scope: 'project', title: 'Candidate', claim: 'Claim.', proposed_memory: { kind: 'discovery', title: 'Candidate', content: 'Claim.' }, support_ids: ['support'], generator: { kind: 'root_agent', name: 'pi', config_hash: 'bad-hash' } } } },
-    { label: 'metadata with memory', name: 'mem_save', handler: true, branch: { evidence: { kind: 'explicit_save', content: 'Support.', metadata: { observation_validation: { observation_id: 'candidate', result: 'passed', method: 'vitest' } } }, memory: { kind: 'discovery', title: 'Candidate', content: 'Claim.' } } },
-  ])('preserves strict rejection for $label through Pi execution and its MCP bridge', async (testCase) => {
+    { label: 'metadata with memory', name: 'mem_save', message: 'memory: structured support evidence cannot include memory', branch: { evidence: { kind: 'explicit_save', content: 'Support.', metadata: { observation_validation: { observation_id: 'candidate', result: 'passed', method: 'vitest' } } }, memory: { kind: 'discovery', title: 'Candidate', content: 'Claim.' } } },
+    { label: 'top-level memory field', name: 'mem_save', message: 'request: unknown field "topic_key" (did you mean memory.topic_key?)', branch: { evidence: { kind: 'explicit_save', content: 'Support.' }, memory: { kind: 'discovery', title: 'Candidate', content: 'Claim.' }, topic_key: 'area/topic' } },
+    { label: 'unknown recall field', name: 'mem_recall', message: 'request: unknown field "limt"', input: { project_key: 'repo:pi-strict', query: 'strict', limt: 3 } },
+    { label: 'top-level hint ahead of crowded nested keys', name: 'mem_save', message: expect.stringMatching(/^request: unknown field "topic_key" \(did you mean memory\.topic_key\?\); memory: unknown fields .*\+\d+ more$/u), branch: { topic_key: 'area/topic', evidence: { kind: 'explicit_save', content: 'Support.' }, memory: { kind: 'discovery', title: 'Candidate', content: 'Claim.', ...Object.fromEntries(Array.from({ length: 5 }, (_, index) => [`${index}${'n'.repeat(63)}`, true])) } } },
+    { label: 'private unknown key', name: 'mem_get', message: 'request: unknown fields "[REDACTED]", "[REDACTED]"', input: { id: 'missing', '<private>SYNTHETIC-PRIVATE</private>': true, [`<private>SYNTHETIC-PRIVATE${'p'.repeat(80)}</private>`]: true } },
+  ])('delivers the structured rejection for $label through Pi execution and its MCP bridge', async (testCase) => {
     const root = mkdtempSync(join(tmpdir(), 'thoth-pi-strict-')); roots.push(root);
     const built = createServer({ dataDir: root, databasePath: ':memory:' });
     const sdk = new Client({ name: 'thoth-mem-pi', version: '1' });
@@ -527,11 +535,14 @@ describe('Pi native extension', () => {
       await sdk.connect(clientTransport);
       const tool = tools.find((item) => item.name === `thoth_mem__${testCase.name}`)!;
       const input = testCase.input ?? { project_key: 'repo:pi-strict', project_name: 'pi-strict', root_session_key: 'root', harness: 'pi', event_key: 'invalid', ...testCase.branch };
-      if (testCase.handler) {
-        await expect(tool.execute('invalid', input)).rejects.toMatchObject(admissionError('invalid_request', 'memory: structured support evidence cannot include memory'));
-      } else {
-        await expect(tool.execute('invalid', input)).rejects.toThrow(`thoth-mem Pi bridge failed: MCP error -32602: Input validation error: Invalid arguments for tool ${testCase.name}:`);
-      }
+      const rejection = await tool.execute('invalid', input).then(() => undefined, (error: unknown) => error as Error);
+      const envelope = JSON.parse(rejection!.message) as { schema: string; error: { code: string; message: string; retryable: boolean } };
+      expect(envelope).toEqual({ schema: 'thoth-mem.mcp.error', error: {
+        code: 'invalid_request', retryable: false, message: testCase.message ?? expect.stringMatching(/^[\w.]+: /u),
+      } });
+      expect(rejection!.message).not.toMatch(/bridge failed|-32602/u);
+      expect(Array.from(envelope.error.message).length).toBeLessThanOrEqual(300);
+      // Host pre-validation uses the published schema, which accepts these inputs and forwards them.
       expect(z.fromJSONSchema(tool.parameters).safeParse(input).success).toBe(true);
     } finally {
       await bridge.close();

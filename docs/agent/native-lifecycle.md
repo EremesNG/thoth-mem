@@ -41,7 +41,9 @@ unchanged; Pi never slices it. Unexpected over-cap text becomes a valid JSON
 notice under 1,000 characters with schema `thoth-mem.pi.output_truncated`,
 `tool`, `original_chars`, `cap_chars`, and `guidance` to use a smaller
 `budget_chars` or a selective `mem_get`. The extension shares one lazy,
-time/size-bounded MCP SDK child running the package-relative
+time/size-bounded MCP SDK v2 child (`@modelcontextprotocol/client`, legacy
+`initialize` negotiation, so no protocol-probe sibling process ever opens the
+store) running the package-relative
 `dist/index.js mcp --no-http` entry for both tool and lifecycle calls. The Pi
 process never loads `MemoryService` or `better-sqlite3`; a failed child is
 invalidated and may reconnect on a later call.
@@ -92,7 +94,10 @@ authorizes observation review, promotion, or `mem_session`. Native/project-only
 callers can still save without session attribution.
 
 Stdin EOF/close, transport close, SIGINT, and SIGTERM share an idempotent shutdown
-path that calls finalization once before the service closes. A connection
+path (`runStdioServer` in `src/index.ts`) that finalizes every connection
+instance once before the shared service closes, in both protocol eras; a
+finalization failure is written to stderr with exit code 1. `serveStdio` may
+build and discard a version-probe instance; it never owns or closes the store. A connection
 closed without saves leaves no session row, lifecycle receipt, or summary. A
 crash has no finalization guarantee; a later recovery can derive its summary
 lazily. Connection lifetime is not a verified conversation boundary.

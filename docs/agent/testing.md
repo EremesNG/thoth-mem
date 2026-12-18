@@ -50,25 +50,40 @@ pnpm exec vitest run tests/setup/pi.test.ts tests/integration/pi-lifecycle.test.
 Tool-contract size guards assert exact names and aggregate
 `JSON.stringify(...).length` character budgets:
 
-| Surface | Measured (growth from project intent) | Ceiling | Test |
+| Surface | Measured (growth from usual `mem_save` call) | Ceiling | Test |
 | --- | ---: | ---: | --- |
-| MCP (six definitions) | 11,920 (+194) | 11,921 effective | `tests/tools/tool-budget.test.ts` |
-| Pi direct (five trimmed definitions) | 6,716 (+63) | 7,038 | `tests/integration/pi-tool-budget.test.ts` |
-| OpenCode native (six definitions, including identity) | 9,271 (+194) | 9,271 | `tests/integration/pi-tool-budget.test.ts` |
+| MCP (six definitions) | 12,219 (+299) | 12,392 | `tests/tools/tool-budget.test.ts` |
+| Pi direct (five trimmed definitions, `thoth_mem__` names) | 7,012 (+241) | 7,334 | `tests/integration/pi-tool-budget.test.ts` |
+| OpenCode native (six definitions, including identity) | 9,570 (+299) | 9,570 | `tests/integration/pi-tool-budget.test.ts` |
 
 Pi still saves at least 20% from 9,478; the MCP guard preserves 20% savings
-from 14,327 for the baseline declarations before recall scope and project intent. Increasing a budget requires a
-deliberate definition change. Tool descriptions remain 1,574 chars (ceiling
-1,653). Pi omits `$schema` and keeps `mem_session` hook-only, while MCP lists
+from 14,327 for the baseline declarations before recall scope, project intent, and the usual-call guidance. Increasing a budget requires a
+deliberate definition change. Tool descriptions total 1,764 chars (ceiling
+1,850). `title` and `annotations` are listed by MCP but not counted. Pi omits `$schema` and keeps `mem_session` hook-only, while MCP lists
 all six tools. `tests/integration/pi-tool-exposure.test.ts` covers Pi
 codemode/deferred/direct exposure.
 
 `tests/tools/published-schema.test.ts` checks compact publication and strict
 MCP validation, including the closed, bounded `mem_recall.scope` exception to
 normal schema compaction. `tests/integration/pi-native-plugin.test.ts` checks
-the publication/validation split through Pi execution and its MCP bridge.
-Existing SDK text-only validation errors and handler `invalid_request` JSON
-envelopes must retain their forms.
+the publication/validation split through Pi execution and its MCP bridge, and
+`tests/integration/opencode-native-plugin.test.ts` checks forwarded OpenCode
+calls. Every input validation failure is a `thoth-mem.mcp.error`
+`invalid_request` envelope; no SDK `-32602` text reaches clients.
+`published-schema.test.ts` also pins `tools/list` against
+`tests/tools/fixtures/tools-list-baseline.json` (captured before the low-level
+tool boundary, re-baselined without `execution` for SDK v2); only the
+`mem_save` `evidence`/`memory` field descriptions may differ.
+
+`InMemoryTransport` pairs only exercise the 2025 era. Two-era coverage spawns
+the stdio server: `tests/integration/mcp-two-era-stdio.test.ts` drives an
+`initialize` client and a client pinned to 2026-07-28 (through a recording
+child transport, which probes in place rather than on a sibling) and compares
+wire-level definitions and envelopes, normalized saves, per-connection sessions,
+and clean EOF exits; its real-SIGTERM case is POSIX-only because Windows
+`child.kill` is abrupt. `tests/integration/mcp-stdio-shutdown.test.ts` covers
+signal, transport close, forced finalization failure, and probe disposal
+in-process with injected streams on every platform.
 
 The host-shaped packed smoke is a separate terminating check:
 

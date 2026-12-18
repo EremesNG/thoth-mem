@@ -29,11 +29,13 @@ it('keeps the five registered Pi definitions within their model-facing budget', 
   // Recall scope added 219 chars; project intent adds 63: 6,653 → 6,716 (ceiling 7,038).
   // Pi codemode namespace prefix (thoth_mem__) adds 11 chars per name: 55.
   // Namespace metadata and the always-on guideline are measured separately.
+  // The usual mem_save call adds 241 (description + evidence/memory property prose): 7,012.
   const recallScopeGrowth = 219;
   const projectIntentGrowth = 63;
   const namespacePrefixGrowth = 55;
-  expect(size).toBe(6_434 + recallScopeGrowth + projectIntentGrowth + namespacePrefixGrowth);
-  expect(size).toBeLessThanOrEqual(6_756 + recallScopeGrowth + projectIntentGrowth + namespacePrefixGrowth);
+  const usualSaveCallGrowth = 241;
+  expect(size).toBe(6_434 + recallScopeGrowth + projectIntentGrowth + namespacePrefixGrowth + usualSaveCallGrowth);
+  expect(size).toBeLessThanOrEqual(6_756 + recallScopeGrowth + projectIntentGrowth + namespacePrefixGrowth + usualSaveCallGrowth);
   expect(size).toBeLessThanOrEqual(Math.floor(9_478 * 0.8));
 });
 
@@ -55,7 +57,9 @@ it('locks the six OpenCode native definitions aggregate model-facing budget', as
       ]);
       const size = tools.reduce((total, { name, description, input }) => total + JSON.stringify({ name, description, input }).length, 0);
       // All six native definitions, including identity; project intent adds 194 chars: 9,077 → 9,271.
-      expect(size).toBe(9_271);
+      // The usual mem_save call adds 299 (190 description + 109 evidence/memory field prose): 9,570.
+      const usualSaveCallGrowth = 299;
+      expect(size).toBe(9_271 + usualSaveCallGrowth);
     } finally {
       await cleanup();
     }

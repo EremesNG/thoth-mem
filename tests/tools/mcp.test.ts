@@ -3,9 +3,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
 import { describe, expect, it } from 'vitest';
-import { Client } from '@modelcontextprotocol/sdk/client/index.js';
-import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
-
+import { Client, InMemoryTransport } from '@modelcontextprotocol/client';
 import type { SessionSummaryRecord } from '../../src/memory-core/contracts.js';
 import { MemoryService } from '../../src/memory-core/service.js';
 import { createServer, SERVER_INSTRUCTIONS } from '../../src/server.js';
@@ -15,8 +13,10 @@ describe('MCP boundary', () => {
   it('keeps proactive memory triggers within the always-visible text budgets', () => {
     expect(SERVER_INSTRUCTIONS).toBe('Persistent project memory for coding agents. At the start of non-trivial repository work, recall with task key terms before exploring, unprompted. Expand only selected records. Skip memory for trivial or conversational turns. Save verified decisions, root causes, failed approaches, and non-obvious conventions immediately, unprompted. When a recovered handoff\'s pending action is done, save its outcome under the same topic_key. Save one handoff before meaningful work ends if continuation helps. Use verified identity for attribution, exclude private, transient, canonical, user-forbidden, and duplicate content, and reserve mem_session for actual root lifecycle events.');
     expect(SERVER_INSTRUCTIONS.length).toBeLessThanOrEqual(699);
-    // Compacted: 1,574 chars across six descriptions, with 5% headroom.
-    expect(Object.values(TOOL_DESCRIPTIONS).reduce((total, text) => total + text.length, 0)).toBeLessThanOrEqual(1_653);
+    // Compacted: 1,574 chars across six descriptions; the usual mem_save call adds 190 (1,764), with 5% headroom.
+    const usualSaveCallGrowth = 190;
+    expect(Object.values(TOOL_DESCRIPTIONS).reduce((total, text) => total + text.length, 0)).toBe(1_574 + usualSaveCallGrowth);
+    expect(Object.values(TOOL_DESCRIPTIONS).reduce((total, text) => total + text.length, 0)).toBeLessThanOrEqual(1_850);
     expect(SERVER_INSTRUCTIONS).toContain('At the start of non-trivial repository work, recall with task key terms before exploring, unprompted.');
     expect(SERVER_INSTRUCTIONS).toContain('Save verified decisions, root causes, failed approaches, and non-obvious conventions immediately, unprompted.');
     expect(SERVER_INSTRUCTIONS).toContain('When a recovered handoff\'s pending action is done, save its outcome under the same topic_key.');
@@ -25,6 +25,7 @@ describe('MCP boundary', () => {
     expect(TOOL_DESCRIPTIONS.mem_recall).toContain('Call at the start of non-trivial repository work before exploring, with task key terms, unprompted.');
     expect(TOOL_DESCRIPTIONS.mem_save).toContain('Save unprompted as soon as decisions, root causes, failed approaches, or non-obvious conventions are verified.');
     expect(TOOL_DESCRIPTIONS.mem_save).toContain('close a finished handoff by saving its outcome under the same topic_key');
+    expect(TOOL_DESCRIPTIONS.mem_save).toContain('Usual call: project_key, project_name, evidence {kind:"explicit_save", content: why it is saved}, memory {kind, title, content, topic_key?}; memory fields never go top-level.');
   });
 
   it('derives tools/list names, descriptions, and schemas from the authoritative catalog', async () => {
@@ -54,7 +55,7 @@ describe('MCP boundary', () => {
         } });
       }
       const saveTool = listed.find((tool) => tool.name === 'mem_save');
-      expect(saveTool?.description).toContain('Send exactly one branch: evidence, observation, observation_review, or observation_promotion.');
+      expect(saveTool?.description).toContain('Send exactly one of evidence or the review workflows observation, observation_review, observation_promotion.');
       expect(saveTool?.description).toContain('memory.content uses labeled Result, Rationale, Scope, Caveat / safe action lines; omit inapplicable Scope/Caveat and never invent details.');
       expect(saveTool?.description).toContain('Handoffs: Objective, Completed, First pending action, Blockers, Key files/checks; require a stable workstream topic_key;');
       expect(saveTool?.description).toContain('Supply root_session_key and harness together or omit both.');
@@ -63,8 +64,8 @@ describe('MCP boundary', () => {
           root_session_key: { description: 'Verified root session key; blank is absent.' },
           harness: { description: 'Verified native harness.' },
           event_key: { description: 'Stable idempotency key.' },
-          evidence: { description: 'Compact factual evidence; metadata requires event_key + session pair and forbids memory.' },
-          memory: { description: 'Direct promoted memory; requires evidence without metadata.' },
+          evidence: { description: 'Compact factual evidence; kind "explicit_save" for a usual save with memory. Metadata requires event_key + session pair and forbids memory.' },
+          memory: { description: 'Promoted memory holding all memory fields; send with evidence {kind:"explicit_save", content} without metadata.' },
           observation: { description: 'Supported candidate, not promoted; requires event_key. Session scope needs session pair + coverage; project scope forbids coverage.' },
           observation_review: { description: 'Review supported observation; requires event_key + session pair.' },
           observation_promotion: { description: 'Promote accepted observation without new prose; requires event_key + session pair.' },
@@ -372,9 +373,9 @@ describe('MCP boundary', () => {
       const handlers = createToolHandlers(service);
       for (const query of ['', ' \t ', undefined, 7]) {
         const result = await handlers.mem_recall({ project_key: 'repo:missing', query });
-        expect(result).toMatchObject({ isError: true, structuredContent: { error: { message: 'query must be a non-empty search string' } } });
+        expect(result).toMatchObject({ isError: true, structuredContent: { error: { code: 'invalid_request', message: 'query: query must be a non-empty search string' } } });
       }
-      expect(await handlers.mem_recall({ project_key: ' ', query: ' ' })).toMatchObject({ isError: true, structuredContent: { error: { message: 'project_key is required' } } });
+      expect(await handlers.mem_recall({ project_key: ' ', query: 'valid' })).toMatchObject({ isError: true, structuredContent: { error: { message: 'project_key is required' } } });
       expect(service.listProjects()).toEqual([]);
     } finally { service.close(); }
   });
@@ -783,7 +784,7 @@ describe('MCP boundary', () => {
       expect(result).toMatchObject({ isError: true });
       expect(result.structuredContent).toEqual({
         schema: 'thoth-mem.mcp.error',
-        error: { code: 'invalid_request', message: 'memory: memory requires direct evidence: send { evidence: { kind, content }, memory }', retryable: false },
+        error: { code: 'invalid_request', message: 'memory: { evidence: { kind: "explicit_save", content: "<why saved>" }, memory: { kind: "decision", title: "<title>", content: "<content>" } } is the usual save; memory requires direct evidence', retryable: false },
       });
       expect(service.listProjects()).toEqual([]);
     } finally { service.close(); }
@@ -795,7 +796,7 @@ describe('MCP boundary', () => {
       const result = await createToolHandlers(service).mem_save({ project_key: 'repo:no-branch', project_name: 'validation' });
       expect(result).toMatchObject({
         isError: true,
-        structuredContent: { error: { message: 'request: send exactly one of evidence, observation, observation_review, observation_promotion' } },
+        structuredContent: { error: { message: 'request: { evidence: { kind: "explicit_save", content: "<why saved>" }, memory: { kind: "decision", title: "<title>", content: "<content>" } } is the usual save; otherwise send exactly one of evidence, observation, observation_review, observation_promotion' } },
       });
       expect(service.listProjects()).toEqual([]);
     } finally { service.close(); }
@@ -891,7 +892,7 @@ describe('MCP boundary', () => {
         schema: 'thoth-mem.mcp.error',
         error: {
           code: 'invalid_request', retryable: false,
-          message: 'project_key: Too small: expected string to have >=1 characters; project_name: Too small: expected string to have >=1 characters; evidence.kind: Invalid input; request: Unrecognized key: "unexpected"',
+          message: 'request: unknown field "unexpected"; project_key: Too small: expected string to have >=1 characters; project_name: Too small: expected string to have >=1 characters; evidence.kind: Invalid input',
         },
       });
       expect(service.listProjects()).toEqual([]);

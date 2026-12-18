@@ -8,12 +8,13 @@ import { pathToFileURL } from 'node:url';
 import type { Plugin } from '@opencode/plugin';
 import type { Info, ToolContext, ToolEditor } from '@opencode/plugin/promise/tool';
 import type { SkillEditor } from '@opencode/plugin/promise/skill';
-import { Client } from '@modelcontextprotocol/sdk/client/index.js';
-import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
+import { Client, InMemoryTransport } from '@modelcontextprotocol/client';
+import { StdioClientTransport } from '@modelcontextprotocol/client/stdio';
 import Database from 'better-sqlite3';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { MemoryService } from '../../src/memory-core/service.js';
+import { createServer } from '../../src/server.js';
 import { resolveLocalProjectIdentity } from '../../src/integration/project-identity.js';
 import { identityOnlyRecovery } from '../../src/integration/recovery.js';
 import { MEMORY_TOOL_CATALOG } from '../../src/tools/index.js';
@@ -235,6 +236,52 @@ describe('native OpenCode V2 entry', () => {
     expect(JSON.stringify(failed)).not.toContain('secret');
     expect(await tools[0]!.execute({}, caller)).toEqual({ content: [{ type: 'text', text: '{"data":"reconnected"}' }] });
     await cleanup();
+  });
+
+  it('returns the server validation envelope for forwarded invalid calls instead of a generic retry', async () => {
+    const root = mkdtempSync(join(tmpdir(), 'thoth-opencode-strict-'));
+    const built = createServer({ dataDir: root, databasePath: ':memory:' });
+    const sdk = new Client({ name: 'thoth-mem-opencode', version: '1' });
+    const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+    const client = createMcpChildClient({
+      command: 'node', args: [], clientIdentity: { name: 'thoth-mem-opencode', version: '1' }, nativeHost: 'opencode',
+      label: 'test MCP', errorPrefix: 'test bridge failed', diagnosticPrefix: 'test_mcp',
+      connect: async () => ({ callTool: (name, args) => sdk.callTool({ name, arguments: args }), close: async () => undefined }),
+    });
+    const context = fakeContext();
+    const tools: Info[] = [];
+    vi.mocked(context.tool.transform).mockImplementation(async (transform) => {
+      transform({ add: (tool: Info) => tools.push(tool) } as ToolEditor);
+      return { dispose: async () => undefined };
+    });
+    try {
+      await built.server.connect(serverTransport);
+      await sdk.connect(clientTransport);
+      const cleanup = await createThothMemPlugin({ client }).setup(context);
+      const caller = { signal: new AbortController().signal, sessionID: 'root' } as ToolContext;
+      const save = tools.find((tool) => tool.name === 'mem_save')!;
+      const recall = tools.find((tool) => tool.name === 'mem_recall')!;
+      const cases: Array<[Info, Record<string, unknown>, string | RegExp]> = [
+        [save, { project_key: 'repo:opencode-strict', project_intent: 'create', evidence: { kind: 'explicit_save', content: 'Must not persist.' } }, /^project_name: /u],
+        [save, { project_key: 'repo:opencode-strict', project_name: 'strict', project_intent: 'create', evidence: { kind: 'explicit_save', content: 'Must not persist.' }, memory: { kind: 'discovery', title: 'Strict', content: 'Strict.' }, topic_key: 'area/topic' }, 'request: unknown field "topic_key" (did you mean memory.topic_key?)'],
+        [tools.find((tool) => tool.name === 'mem_get')!, { id: 'missing', '<private>SYNTHETIC-PRIVATE</private>': true, [`<private>SYNTHETIC-PRIVATE${'p'.repeat(80)}</private>`]: true }, 'request: unknown fields "[REDACTED]", "[REDACTED]"'],
+        [recall, { project_key: 'repo:opencode-strict', query: 'strict', limt: 3 }, 'request: unknown field "limt"'],
+      ];
+      for (const [tool, input, message] of cases) {
+        const result = await tool.execute(input, caller) as { content: Array<{ text: string }> };
+        const envelope = JSON.parse(result.content[0]!.text) as { schema: string; error: { code: string; message: string; retryable: boolean } };
+        expect(envelope).toEqual({ schema: 'thoth-mem.mcp.error', error: { code: 'invalid_request', message: typeof message === 'string' ? message : expect.stringMatching(message), retryable: false } });
+        expect(result.content[0]!.text).not.toMatch(/tool_request_failed|-32602/u);
+      }
+      expect(built.service.listProjects()).toEqual([]);
+      await cleanup();
+    } finally {
+      await client.close();
+      await sdk.close();
+      await built.server.close();
+      built.service.close();
+      rmSync(root, { recursive: true, force: true });
+    }
   });
 
   it('resolves read-only root and delegated identities through V2 session.get and location', async () => {

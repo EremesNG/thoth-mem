@@ -28,7 +28,7 @@ The root `AGENTS.md` is the only confirmed repository-wide instruction entrypoin
 ## Verified baseline
 
 - Package manager: pnpm `11.20.0`, pinned by `package.json#packageManager`; Node.js runtime floor: `>=22.12.0`.
-- Stack: strict TypeScript, Node16 ESM, Vitest, SQLite/FTS5 via `better-sqlite3`, zod, and the MCP SDK.
+- Stack: strict TypeScript, Node16 ESM, Vitest, SQLite/FTS5 via `better-sqlite3`, zod, and the MCP SDK v2 (`@modelcontextprotocol/server` and `@modelcontextprotocol/client`).
 - Common scripts from `package.json`: `pnpm install --frozen-lockfile`, `pnpm run dev`, `pnpm run build`, `pnpm test`, `pnpm run integration:verify`, `pnpm run integration:smoke`, `pnpm run benchmark:fixture`, and `pnpm run prepublishOnly`.
 - There is no root lint script. Do not invent or claim `pnpm run lint`; use only checks verified in manifests or CI.
 - Detailed test selection and verification rules are owned by [`docs/agent/testing.md`](docs/agent/testing.md).

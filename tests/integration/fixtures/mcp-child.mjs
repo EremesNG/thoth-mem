@@ -6,6 +6,7 @@ appendFileSync(process.env.THOTH_TEST_PID_FILE, `${process.pid}\n`);
 const keepAlive = setInterval(() => {}, 1_000);
 createInterface({ input: process.stdin }).on('line', (line) => {
   const request = JSON.parse(line);
+  appendFileSync(`${process.env.THOTH_TEST_PID_FILE}.methods`, `${request.method ?? 'response'}\n`);
   if (process.env.THOTH_TEST_MCP_MODE === 'hang') return;
   if (request.id === undefined) return;
   const result = request.method === 'initialize'

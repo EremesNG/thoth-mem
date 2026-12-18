@@ -169,7 +169,7 @@ describe('Pi project-scope setup', () => {
     const { base, root, localRoot, run } = fixture();
     cpSync(join(process.cwd(), 'dist', 'pi.js'), join(localRoot, 'dist', 'pi.js'));
     mkdirSync(join(localRoot, 'node_modules', '@modelcontextprotocol'), { recursive: true });
-    for (const name of ['zod', '@modelcontextprotocol/sdk']) {
+    for (const name of ['zod', '@modelcontextprotocol/client']) {
       symlinkSync(realpathSync.native(join(process.cwd(), 'node_modules', name)), join(localRoot, 'node_modules', name), 'junction');
     }
     run({ packageRoot: localRoot });
