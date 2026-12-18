@@ -2,7 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { mkdirSync } from 'node:fs';
 import { join } from 'node:path';
 
-import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
+import { CLIENT_INFO_META_KEY, McpServer, type ServerContext } from '@modelcontextprotocol/server';
 
 import { loadRuntimeConfig } from './config/runtime.js';
 import { MemoryService, validateProjectSelector } from './memory-core/service.js';
@@ -13,7 +13,23 @@ export interface ServerOptions { dataDir?: string; databasePath?: string }
 
 export const SERVER_INSTRUCTIONS = MEMORY_INSTRUCTION_SENTENCES.join(' ');
 
-export function createServer(options: ServerOptions = {}): { server: McpServer; service: MemoryService; databasePath: string; finalizeConnectionSessions: () => void } {
+type NativeHarness = 'opencode' | 'codex' | 'claude' | 'pi';
+
+/** Process-wide state shared by every connection server built from it. */
+export interface ServerRuntime {
+  service: MemoryService;
+  databasePath: string;
+  workspaceProjectKey?: string;
+  nativeHarness?: NativeHarness;
+}
+
+export interface ConnectionServer {
+  server: McpServer;
+  /** Idempotent. Later calls rethrow the first call's failure so a shutdown can still report it. */
+  finalizeConnectionSessions: () => void;
+}
+
+export function createServerRuntime(options: ServerOptions = {}): ServerRuntime {
   const workspaceProjectKey = process.env.THOTH_MEM_WORKSPACE_PROJECT_KEY;
   if (workspaceProjectKey !== undefined) {
     try {
@@ -27,16 +43,31 @@ export function createServer(options: ServerOptions = {}): { server: McpServer; 
   mkdirSync(dataDir, { recursive: true });
   const databasePath = options.databasePath ?? join(dataDir, 'memory.sqlite');
   const service = new MemoryService({ databasePath });
-  const server = new McpServer({ name: 'thoth-mem', version: VERSION }, { instructions: SERVER_INSTRUCTIONS });
   // Only the launch marker can admit fingerprints. Client info is attribution-only.
   const launchHost = process.env.THOTH_MEM_NATIVE_HOST?.trim();
   const nativeHarness = (['opencode', 'codex', 'claude', 'pi'] as const).find((host) => host === launchHost);
+  return { service, databasePath, ...(workspaceProjectKey !== undefined ? { workspaceProjectKey } : {}), ...(nativeHarness ? { nativeHarness } : {}) };
+}
+
+// 2026-07-28 requests carry client info per request under the namespaced envelope key;
+// 2025-era connections carry none there and reported it once through initialize.
+function envelopeClientName(ctx: ServerContext): string | undefined {
+  const envelope: Record<string, unknown> | undefined = ctx.mcpReq.envelope;
+  const info = envelope?.[CLIENT_INFO_META_KEY];
+  if (!info || typeof info !== 'object') return undefined;
+  const name: unknown = (info as Record<string, unknown>).name;
+  return typeof name === 'string' ? name : undefined;
+}
+
+/** Builds the server for one connection. Its connection-session state never outlives that connection. */
+export function createConnectionServer(runtime: ServerRuntime): ConnectionServer {
+  const { service, nativeHarness, workspaceProjectKey } = runtime;
+  const server = new McpServer({ name: 'thoth-mem', version: VERSION }, { instructions: SERVER_INSTRUCTIONS });
   let nativeClient: boolean | undefined;
   let rootSessionKey: string | undefined;
   let finalized = false;
-  const finalizeConnectionSessions = (): void => {
-    if (finalized) return;
-    finalized = true;
+  let failure: { error: unknown } | undefined;
+  const finalize = (): void => {
     if (!rootSessionKey) return;
     const errors: unknown[] = [];
     for (const project of service.listProjects()) {
@@ -48,15 +79,33 @@ export function createServer(options: ServerOptions = {}): { server: McpServer; 
     }
     if (errors.length) throw new AggregateError(errors, 'Could not finalize all MCP connection sessions');
   };
-  server.server.onclose = finalizeConnectionSessions;
+  const finalizeConnectionSessions = (): void => {
+    if (!finalized) {
+      finalized = true;
+      try { finalize(); } catch (error) { failure = { error }; }
+    }
+    if (failure) throw failure.error;
+  };
+  // Never throw into the SDK close path; the owner reports the failure through finalizeConnectionSessions.
+  server.server.onclose = () => { try { finalizeConnectionSessions(); } catch { /* kept in failure */ } };
   registerTools(server, service, {
     nativeHarness,
     workspaceProjectKey,
-    connectionSession: () => {
+    describeRequest: (ctx) => {
+      const clientName = envelopeClientName(ctx) ?? server.server.getClientVersion()?.name;
+      return clientName === undefined ? undefined : { clientName };
+    },
+    connectionSession: (_projectKey, request) => {
       if (finalized) throw new Error('MCP connection is closed');
-      nativeClient ??= nativeHarness !== undefined || server.server.getClientVersion()?.name === 'thoth-mem-pi';
+      nativeClient ??= nativeHarness !== undefined || request?.clientName === 'thoth-mem-pi';
       return nativeClient ? undefined : { rootSessionKey: rootSessionKey ??= `${MCP_CONNECTION_SESSION_PREFIX}${randomUUID()}`, harness: 'mcp' };
     },
   });
-  return { server, service, databasePath, finalizeConnectionSessions };
+  return { server, finalizeConnectionSessions };
+}
+
+/** One runtime plus one connection server, for in-process transports and library use. */
+export function createServer(options: ServerOptions = {}): { server: McpServer; service: MemoryService; databasePath: string; finalizeConnectionSessions: () => void } {
+  const runtime = createServerRuntime(options);
+  return { ...createConnectionServer(runtime), service: runtime.service, databasePath: runtime.databasePath };
 }

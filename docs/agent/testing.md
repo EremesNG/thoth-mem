@@ -72,8 +72,18 @@ calls. Every input validation failure is a `thoth-mem.mcp.error`
 `invalid_request` envelope; no SDK `-32602` text reaches clients.
 `published-schema.test.ts` also pins `tools/list` against
 `tests/tools/fixtures/tools-list-baseline.json` (captured before the low-level
-tool boundary); only the `mem_save` `evidence`/`memory` field descriptions may
-differ.
+tool boundary, re-baselined without `execution` for SDK v2); only the
+`mem_save` `evidence`/`memory` field descriptions may differ.
+
+`InMemoryTransport` pairs only exercise the 2025 era. Two-era coverage spawns
+the stdio server: `tests/integration/mcp-two-era-stdio.test.ts` drives an
+`initialize` client and a client pinned to 2026-07-28 (through a recording
+child transport, which probes in place rather than on a sibling) and compares
+wire-level definitions and envelopes, normalized saves, per-connection sessions,
+and clean EOF exits; its real-SIGTERM case is POSIX-only because Windows
+`child.kill` is abrupt. `tests/integration/mcp-stdio-shutdown.test.ts` covers
+signal, transport close, forced finalization failure, and probe disposal
+in-process with injected streams on every platform.
 
 The host-shaped packed smoke is a separate terminating check:
 

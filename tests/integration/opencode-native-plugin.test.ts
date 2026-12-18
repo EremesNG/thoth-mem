@@ -8,9 +8,8 @@ import { pathToFileURL } from 'node:url';
 import type { Plugin } from '@opencode/plugin';
 import type { Info, ToolContext, ToolEditor } from '@opencode/plugin/promise/tool';
 import type { SkillEditor } from '@opencode/plugin/promise/skill';
-import { Client } from '@modelcontextprotocol/sdk/client/index.js';
-import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
-import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
+import { Client, InMemoryTransport } from '@modelcontextprotocol/client';
+import { StdioClientTransport } from '@modelcontextprotocol/client/stdio';
 import Database from 'better-sqlite3';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 

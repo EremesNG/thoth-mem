@@ -2,9 +2,7 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
-import { Client } from '@modelcontextprotocol/sdk/client/index.js';
-import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
-import { InitializeResultSchema, LATEST_PROTOCOL_VERSION } from '@modelcontextprotocol/sdk/types.js';
+import { Client, InMemoryTransport, LATEST_PROTOCOL_VERSION } from '@modelcontextprotocol/client';
 import Database from 'better-sqlite3';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
@@ -143,7 +141,7 @@ describe('generic MCP connection sessions', () => {
       const pair = { root_session_key: assigned.rootSessionKey, harness: assigned.harness };
       await connection.client.request({ method: 'initialize', params: {
         protocolVersion: LATEST_PROTOCOL_VERSION, capabilities: {}, clientInfo: { name: 'thoth-mem-pi', version: '1' },
-      } }, InitializeResultSchema);
+      } });
       expect((await save(connection.client)).sessionId).toBe(saved.sessionId);
       const denied = { isError: true, structuredContent: { error: {
         code: 'invalid_request', message: 'Connection sessions are unverified and cannot authorize observation review, promotion, or mem_session operations.',

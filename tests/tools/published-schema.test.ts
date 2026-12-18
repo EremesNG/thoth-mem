@@ -2,8 +2,7 @@ import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
-import { Client } from '@modelcontextprotocol/sdk/client/index.js';
-import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
+import { Client, InMemoryTransport } from '@modelcontextprotocol/client';
 import { describe, expect, it } from 'vitest';
 import { z } from 'zod';
 
@@ -208,7 +207,7 @@ describe('compact publication and strict validation', () => {
   });
 });
 
-const baseline = JSON.parse(readFileSync(new URL('./fixtures/tools-list-baseline.json', import.meta.url), 'utf8')) as Array<{ name: MemoryToolName; inputSchema: Record<string, any>; execution: unknown }>;
+const baseline = JSON.parse(readFileSync(new URL('./fixtures/tools-list-baseline.json', import.meta.url), 'utf8')) as Array<{ name: MemoryToolName; inputSchema: Record<string, any> }>;
 const EVIDENCE_DESCRIPTION = 'Compact factual evidence; kind "explicit_save" for a usual save with memory. Metadata requires event_key + session pair and forbids memory.';
 const MEMORY_DESCRIPTION = 'Promoted memory holding all memory fields; send with evidence {kind:"explicit_save", content} without metadata.';
 const USUAL_SAVE_CALL = '{ evidence: { kind: "explicit_save", content: "<why saved>" }, memory: { kind: "decision", title: "<title>", content: "<content>" } }';
@@ -231,7 +230,7 @@ function errorOf(result: Awaited<ReturnType<Client['callTool']>>): { code: strin
 }
 
 describe('structured and corrective input errors', () => {
-  it('keeps every listed schema and execution byte-identical except two mem_save field descriptions, and adds titles and annotations', async () => {
+  it('keeps every listed schema byte-identical except two mem_save field descriptions, drops the removed tasks execution member, and adds titles and annotations', async () => {
     await withClient(async (client) => {
       expect(client.getServerCapabilities()?.tools).toEqual({ listChanged: true });
       const listed = (await client.listTools()).tools;
@@ -244,7 +243,9 @@ describe('structured and corrective input errors', () => {
           expected.properties.memory.description = MEMORY_DESCRIPTION;
         }
         expect(JSON.stringify(tool.inputSchema), tool.name).toBe(JSON.stringify(expected));
-        expect(tool.execution).toEqual(baseline[index]!.execution);
+        // SDK v2 removed tasks; an absent execution member means the same as taskSupport "forbidden".
+        expect(tool).not.toHaveProperty('execution');
+        expect(baseline[index]).not.toHaveProperty('execution');
       }
       expect(Object.fromEntries(listed.map((tool) => [tool.name, { title: tool.title, annotations: tool.annotations }]))).toEqual({
         mem_save: { title: 'Save memory', annotations: { readOnlyHint: false, destructiveHint: false, openWorldHint: false } },

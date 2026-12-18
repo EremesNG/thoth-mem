@@ -1,5 +1,4 @@
-import type { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
-import { CallToolRequestSchema, ListToolsRequestSchema, type ToolAnnotations } from '@modelcontextprotocol/sdk/types.js';
+import type { McpServer, ServerContext, ToolAnnotations } from '@modelcontextprotocol/server';
 import { z } from 'zod';
 
 import {
@@ -56,7 +55,9 @@ export const MCP_CONNECTION_SESSION_PREFIX = 'thoth-mem:mcp-connection:';
 export const ALL_TOOLS = ['mem_save', 'mem_recall', 'mem_context', 'mem_get', 'mem_project', 'mem_session'] as const;
 export type MemoryToolName = typeof ALL_TOOLS[number];
 export interface ToolResult { [key: string]: unknown; content: Array<{ type: 'text'; text: string }>; structuredContent: Record<string, unknown>; isError?: boolean }
-type ToolHandler = (input: Record<string, unknown>) => Promise<ToolResult>;
+/** Per-request facts the transport supplies; attribution-only. */
+export interface ToolRequestInfo { clientName?: string }
+type ToolHandler = (input: Record<string, unknown>, request?: ToolRequestInfo) => Promise<ToolResult>;
 type ToolHandlers = Record<MemoryToolName, ToolHandler>;
 
 export const TOOL_DESCRIPTIONS: Readonly<Record<MemoryToolName, string>> = {
@@ -332,8 +333,8 @@ function boundedResult(envelope: Record<string, unknown>): ToolResult {
 }
 function failure(message: string, code = 'invalid_request'): ToolResult { const structuredContent = { schema: 'thoth-mem.mcp.error', error: { code, message: clipMessage(message), retryable: false } }; return { isError: true, content: [{ type: 'text', text: JSON.stringify(structuredContent) }], structuredContent }; }
 function guarded(handler: ToolHandler): ToolHandler {
-  return async (input) => {
-    try { return await handler(input); }
+  return async (input, request) => {
+    try { return await handler(input, request); }
     catch (error) {
       if (error instanceof ProjectAdmissionError) return failure(error.message, error.code);
       return failure(error instanceof Error ? error.message : String(error));
@@ -457,28 +458,30 @@ function recordSourceIds(record: Record<string, unknown>): string[] {
 }
 
 export interface ToolSessionPolicy {
-  connectionSession(projectKey: string): SessionIdentityInput | undefined;
+  connectionSession(projectKey: string, request?: ToolRequestInfo): SessionIdentityInput | undefined;
+  /** Resolves attribution-only facts for one tools/call request. */
+  describeRequest?(ctx: ServerContext): ToolRequestInfo | undefined;
   nativeHarness?: 'opencode' | 'codex' | 'claude' | 'pi';
   workspaceProjectKey?: string;
 }
 
 export function createToolHandlers(service: MemoryService, sessions?: ToolSessionPolicy): ToolHandlers {
   const workspaceProjectKey = sessions?.workspaceProjectKey;
-  const attribute = (input: Record<string, unknown>): Record<string, unknown> => {
+  const attribute = (input: Record<string, unknown>, request?: ToolRequestInfo): Record<string, unknown> => {
     const root = input.root_session_key;
     const rootAbsent = root === undefined || (typeof root === 'string' && !root.trim());
     if (!rootAbsent || input.harness !== undefined) return input;
-    const session = sessions?.connectionSession(string(input.project_key, 'project_key'));
+    const session = sessions?.connectionSession(string(input.project_key, 'project_key'), request);
     return session ? { ...input, root_session_key: session.rootSessionKey, harness: session.harness } : input;
   };
   const requireRoot = (session: SessionIdentityInput): void => {
     if (session.harness === 'mcp' && session.rootSessionKey.startsWith(MCP_CONNECTION_SESSION_PREFIX)) throw new Error('Connection sessions are unverified and cannot authorize observation review, promotion, or mem_session operations.');
   };
   return {
-    mem_save: guarded(async (input) => {
+    mem_save: guarded(async (input, request) => {
       // Validate the caller's own fields before connection attribution can fill the session pair.
       parseToolInput(memSaveBaseInputSchema, input, { suggestMemory: true });
-      const parsed = parseToolInput(memSaveInputSchema, attribute(input), { suggestMemory: true });
+      const parsed = parseToolInput(memSaveInputSchema, attribute(input, request), { suggestMemory: true });
       const policy = { intent: parsed.project_intent, workspaceProjectKey };
       const project = { key: parsed.project_key, name: parsed.project_name };
       const session = sessionIdentity(optionalString(parsed.root_session_key), parsed.harness);
@@ -529,7 +532,7 @@ export function createToolHandlers(service: MemoryService, sessions?: ToolSessio
       envelope.telemetry = recordTelemetry();
       return boundedResult(envelope);
     }),
-    mem_context: guarded(async (input) => { parseToolInput(memContextInputSchema, input); const attributed = attribute(input); const parsed = parseToolInput(memContextInputSchema, attributed); const result = service.context({ projectKey: parsed.project_key, rootSessionKey: parsed.root_session_key, harness: parsed.harness, budgetChars: number(parsed.budget_chars, 4000), correlationId: optionalString(parsed.correlation_id) }, attributed === input ? 'explicit' : 'recovery'); return success('mem_context', { items: result.items.map(publicContextItem), selectedSummaryIds: result.selectedSummaryIds, selectedMemoryIds: result.selectedMemoryIds, selectedRecordIds: result.selectedRecordIds }, { sources: result.items.map((item) => item.id), budget: { requested_chars: result.budget.requestedChars, returned_chars: result.budget.returnedChars, truncated_chars: result.budget.truncatedChars, source_chars: result.budget.sourceChars, evidence_chars: result.budget.evidenceChars, full_chars: result.budget.fullChars, compression_ratio: result.budget.compressionRatio, token_basis: result.budget.tokenBasis }, lanes: result.lanes, warnings: result.warnings, correlation_id: result.correlationId, telemetry: service.retrievalTelemetry(result.correlationId, 'context', parsed.finalize_answer === true) }); }),
+    mem_context: guarded(async (input, request) => { parseToolInput(memContextInputSchema, input); const attributed = attribute(input, request); const parsed = parseToolInput(memContextInputSchema, attributed); const result = service.context({ projectKey: parsed.project_key, rootSessionKey: parsed.root_session_key, harness: parsed.harness, budgetChars: number(parsed.budget_chars, 4000), correlationId: optionalString(parsed.correlation_id) }, attributed === input ? 'explicit' : 'recovery'); return success('mem_context', { items: result.items.map(publicContextItem), selectedSummaryIds: result.selectedSummaryIds, selectedMemoryIds: result.selectedMemoryIds, selectedRecordIds: result.selectedRecordIds }, { sources: result.items.map((item) => item.id), budget: { requested_chars: result.budget.requestedChars, returned_chars: result.budget.returnedChars, truncated_chars: result.budget.truncatedChars, source_chars: result.budget.sourceChars, evidence_chars: result.budget.evidenceChars, full_chars: result.budget.fullChars, compression_ratio: result.budget.compressionRatio, token_basis: result.budget.tokenBasis }, lanes: result.lanes, warnings: result.warnings, correlation_id: result.correlationId, telemetry: service.retrievalTelemetry(result.correlationId, 'context', parsed.finalize_answer === true) }); }),
     mem_get: guarded(async (input) => {
       parseToolInput(memGetInputSchema, input);
       const selected = service.get({ id: string(input.id, 'id'), history: input.history === true });
@@ -537,7 +540,7 @@ export function createToolHandlers(service: MemoryService, sessions?: ToolSessio
       const correlationId = optionalString(input.correlation_id);
       return success('mem_get', result, { sources: [...new Set([recordSourceIds(result.record as unknown as Record<string, unknown>), ...result.lineage.map((item) => recordSourceIds(item as unknown as Record<string, unknown>))].flat())], lanes: { structured: 'ready' }, warnings: [], ...(correlationId ? { correlation_id: correlationId } : {}), telemetry: correlationId ? service.retrievalTelemetry(correlationId, 'full_fetch') : { stage: 'full_fetch', finalized: true, escalated: true, avoided: false, full_fetches: 1, avoided_full_fetches: 0 } });
     }),
-    mem_project: guarded(async (input) => {
+    mem_project: guarded(async (input, request) => {
       const parsed = parseToolInput(memProjectInputSchema, input); const action = parsed.action;
       if (action === 'timeline') {
         const forbiddenFields = (['id', 'root_session_key', 'harness', 'temporal', 'state'] as const).filter((field) => parsed[field] !== undefined);
@@ -553,7 +556,7 @@ export function createToolHandlers(service: MemoryService, sessions?: ToolSessio
       if (timelineFields.length > 0) throw new Error(`received ${timelineFields.join(', ')} for action="${action}"; omit these timeline-only fields or use action="timeline"`);
       if (action === 'list') return success('mem_project', { projects: service.listProjects() });
       const identity = sessionIdentity(parsed.root_session_key, parsed.harness);
-      if (action === 'briefing') { const projectKey = string(parsed.project_key, 'project_key', `project_key is required for action="${action}"`); const connection = identity ? undefined : sessions?.connectionSession(projectKey); const result = service.context({ projectKey, ...(identity ?? connection ?? {}), budgetChars: number(parsed.budget_chars, 5000) }, connection ? 'recovery' : 'explicit'); return success('mem_project', { action, items: result.items.map(publicContextItem), selectedSummaryIds: result.selectedSummaryIds, selectedMemoryIds: result.selectedMemoryIds, selectedRecordIds: result.selectedRecordIds }, { sources: result.items.map((item) => item.id), budget: { requested_chars: result.budget.requestedChars, returned_chars: result.budget.returnedChars, compression_ratio: result.budget.compressionRatio } }); }
+      if (action === 'briefing') { const projectKey = string(parsed.project_key, 'project_key', `project_key is required for action="${action}"`); const connection = identity ? undefined : sessions?.connectionSession(projectKey, request); const result = service.context({ projectKey, ...(identity ?? connection ?? {}), budgetChars: number(parsed.budget_chars, 5000) }, connection ? 'recovery' : 'explicit'); return success('mem_project', { action, items: result.items.map(publicContextItem), selectedSummaryIds: result.selectedSummaryIds, selectedMemoryIds: result.selectedMemoryIds, selectedRecordIds: result.selectedRecordIds }, { sources: result.items.map((item) => item.id), budget: { requested_chars: result.budget.requestedChars, returned_chars: result.budget.returnedChars, compression_ratio: result.budget.compressionRatio } }); }
       if (action === 'history') { const result = service.get({ id: string(parsed.id, 'id', 'id is required for action="history"; send a record id from a prior result'), history: true }); return success('mem_project', { action, lineage: result.lineage }, { sources: [...new Set(result.lineage.flatMap((item) => recordSourceIds(item as unknown as Record<string, unknown>)))] }); }
       if (action === 'summaries') { const result = service.projectSummaries({ projectKey: string(parsed.project_key, 'project_key', `project_key is required for action="${action}"`), ...(identity ?? {}), history: parsed.temporal === 'history', budgetChars: number(parsed.budget_chars, 4_000) }); return success('mem_project', { action, items: result.items }, { sources: [...new Set(result.items.flatMap((item) => recordSourceIds(item as unknown as Record<string, unknown>)))], budget: { requested_chars: result.requestedChars, returned_chars: result.returnedChars }, warnings: result.truncated ? ['payload_truncated'] : [] }); }
       if (action === 'observations') { const result = service.listObservations({ projectKey: string(parsed.project_key, 'project_key', `project_key is required for action="${action}"`), ...(identity ?? {}), temporal: parsed.temporal, state: parsed.state, limit: parsed.limit, budgetChars: number(parsed.budget_chars, 4_000) }); return success('mem_project', { action, items: result.items }, { sources: result.items.map((item) => item.id), budget: { requested_chars: result.requestedChars, returned_chars: result.returnedChars }, warnings: result.truncated ? ['payload_truncated'] : [] }); }
@@ -607,15 +610,14 @@ export function registerTools(server: McpServer, service: MemoryService, session
     name: item.name,
     title: TOOL_TITLES[item.name],
     description: item.description,
-    inputSchema: { ...item.inputSchema, $schema: 'http://json-schema.org/draft-07/schema#' },
+    inputSchema: { ...item.inputSchema, type: 'object' as const, $schema: 'http://json-schema.org/draft-07/schema#' },
     annotations: TOOL_ANNOTATIONS[item.name],
-    execution: { taskSupport: 'forbidden' as const },
   }));
   server.server.registerCapabilities({ tools: { listChanged: true } });
-  server.server.setRequestHandler(ListToolsRequestSchema, () => ({ tools }));
-  server.server.setRequestHandler(CallToolRequestSchema, async ({ params }) => {
+  server.server.setRequestHandler('tools/list', () => ({ tools }));
+  server.server.setRequestHandler('tools/call', async ({ params }, ctx) => {
     if (!isMemoryToolName(params.name)) return failure(`Unknown tool ${JSON.stringify(displayName(params.name))}; use one of ${ALL_TOOLS.join(', ')}.`, 'unknown_tool');
-    return handlers[params.name](params.arguments ?? {});
+    return handlers[params.name](params.arguments ?? {}, sessions?.describeRequest?.(ctx));
   });
 }
 export function getToolCount(): number { return ALL_TOOLS.length; }

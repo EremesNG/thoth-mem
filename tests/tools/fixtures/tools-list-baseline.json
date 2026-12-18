@@ -387,9 +387,6 @@
         "project_name"
       ],
       "$schema": "http://json-schema.org/draft-07/schema#"
-    },
-    "execution": {
-      "taskSupport": "forbidden"
     }
   },
   {
@@ -466,9 +463,6 @@
         "query"
       ],
       "$schema": "http://json-schema.org/draft-07/schema#"
-    },
-    "execution": {
-      "taskSupport": "forbidden"
     }
   },
   {
@@ -512,9 +506,6 @@
         "project_key"
       ],
       "$schema": "http://json-schema.org/draft-07/schema#"
-    },
-    "execution": {
-      "taskSupport": "forbidden"
     }
   },
   {
@@ -539,9 +530,6 @@
         "id"
       ],
       "$schema": "http://json-schema.org/draft-07/schema#"
-    },
-    "execution": {
-      "taskSupport": "forbidden"
     }
   },
   {
@@ -626,9 +614,6 @@
         "action"
       ],
       "$schema": "http://json-schema.org/draft-07/schema#"
-    },
-    "execution": {
-      "taskSupport": "forbidden"
     }
   },
   {
@@ -807,9 +792,6 @@
         "event_key"
       ],
       "$schema": "http://json-schema.org/draft-07/schema#"
-    },
-    "execution": {
-      "taskSupport": "forbidden"
     }
   }
 ]
