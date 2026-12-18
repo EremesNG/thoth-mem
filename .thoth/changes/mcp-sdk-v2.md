@@ -20,6 +20,17 @@ Human decisions (2026-12-17, question tool):
 - Plan ready (2026-12-17): the human chose "Parar". No plan review was run and nothing is implemented. Authorization stays pending.
 - Resumed with: "Retomemos, adelante con la revisión con oracle". This is conditional consent: implementation starts on a valid OKAY.
 
+Final verification round 1 (Oracle, FAIL, 1 blocker) and repair (commit 2944c9f):
+
+- R-2/S-2, S-5: SDK 2.5.0 lifts `_meta['io.modelcontextprotocol/clientInfo']` into `ctx.mcpReq.envelope` on 2025-era requests as well. `describeRequest` preferred the envelope over `initialize` client info, so on a 2025 connection a first sessionless save that claimed `thoth-mem-pi` suppressed the generic session and its final summary, and the inverse claim created a generic session for an initialized Pi client.
+- Repair: `createConnectionServer(runtime, era = 'legacy')`, where `runStdioServer` passes the factory context's `era`. Modern connections read only the envelope; legacy connections read only `getClientVersion()`.
+- Regressions:
+  - `tests/tools/connection-session.test.ts` covers both conflicting directions in-process.
+  - `tests/integration/mcp-stdio-shutdown.test.ts` covers the `runStdioServer` legacy path end to end, through finalization.
+  - All three fail on 4b03125 source and pass on the repair.
+- The 2026 `thoth-mem-pi` envelope case still passes.
+- Checks: `pnpm run build`; `pnpm test` (1446 passed, 3 skipped); `pnpm run integration:verify`; `git diff --check`.
+
 Implementation notes (root, 2026-12-17, commit 4b03125):
 
 - Dependencies resolved to `@modelcontextprotocol/server` and `@modelcontextprotocol/client` 2.5.0 (lockfile). `@modelcontextprotocol/sdk` 1.29.0 stays in the lockfile only as a transitive dev dependency of the Pi 1.5.0 SDK.
