@@ -1,4 +1,5 @@
 import type { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
+import { CallToolRequestSchema, ListToolsRequestSchema, type ToolAnnotations } from '@modelcontextprotocol/sdk/types.js';
 import { z } from 'zod';
 
 import {
@@ -60,9 +61,10 @@ type ToolHandlers = Record<MemoryToolName, ToolHandler>;
 export const TOOL_DESCRIPTIONS: Readonly<Record<MemoryToolName, string>> = {
   mem_save: [
     'Save unprompted as soon as decisions, root causes, failed approaches, or non-obvious conventions are verified. Save durable discoveries and continuation handoffs.',
+    'Usual call: project_key, project_name, evidence {kind:"explicit_save", content: why it is saved}, memory {kind, title, content, topic_key?}; memory fields never go top-level.',
     'Direct promoted memory (not handoff): memory.content uses labeled Result, Rationale, Scope, Caveat / safe action lines; omit inapplicable Scope/Caveat and never invent details.',
     'Handoffs: Objective, Completed, First pending action, Blockers, Key files/checks; require a stable workstream topic_key; close a finished handoff by saving its outcome under the same topic_key.',
-    'Send exactly one branch: evidence, observation, observation_review, or observation_promotion.',
+    'Send exactly one of evidence or the review workflows observation, observation_review, observation_promotion.',
     'Supply root_session_key and harness together or omit both.',
   ].join(' '),
   mem_recall: 'Call at the start of non-trivial repository work before exploring, with task key terms, unprompted. Search promoted project memory before expanding selected records.',
@@ -148,19 +150,20 @@ const memSaveBaseInputSchema = z.object({
   root_session_key: z.string().optional().describe('Verified root session key; blank is absent.'),
   harness: z.enum(HARNESS_VALUES).optional().describe('Verified native harness.'),
   event_key: z.string().optional().describe('Stable idempotency key.'),
-  evidence: evidenceInputSchema.optional().describe('Compact factual evidence; metadata requires event_key + session pair and forbids memory.'),
-  memory: memoryInputSchema.optional().describe('Direct promoted memory; requires evidence without metadata.'),
+  evidence: evidenceInputSchema.optional().describe('Compact factual evidence; kind "explicit_save" for a usual save with memory. Metadata requires event_key + session pair and forbids memory.'),
+  memory: memoryInputSchema.optional().describe('Promoted memory holding all memory fields; send with evidence {kind:"explicit_save", content} without metadata.'),
   observation: observationSchema.optional().describe('Supported candidate, not promoted; requires event_key. Session scope needs session pair + coverage; project scope forbids coverage.'),
   observation_review: observationReviewSchema.optional().describe('Review supported observation; requires event_key + session pair.'),
   observation_promotion: observationPromotionSchema.optional().describe('Promote accepted observation without new prose; requires event_key + session pair.'),
 }).strict();
+const USUAL_SAVE_CALL = '{ evidence: { kind: "explicit_save", content: "<why saved>" }, memory: { kind: "decision", title: "<title>", content: "<content>" } }';
 const memSaveInputSchema = memSaveBaseInputSchema.superRefine((value, context) => {
   const branchNames = ['evidence', 'observation', 'observation_review', 'observation_promotion'] as const;
   const receivedBranches = branchNames.filter((name) => value[name] !== undefined);
   const branchInstruction = `send exactly one of ${branchNames.join(', ')}`;
-  if (receivedBranches.length === 0 && !value.memory) context.addIssue({ code: 'custom', path: [], message: branchInstruction });
+  if (receivedBranches.length === 0 && !value.memory) context.addIssue({ code: 'custom', path: [], message: `${USUAL_SAVE_CALL} is the usual save; otherwise ${branchInstruction}` });
   if (receivedBranches.length > 1) context.addIssue({ code: 'custom', path: [], message: `received ${receivedBranches.join(' and ')}; ${branchInstruction}` });
-  if (value.memory && !value.evidence) context.addIssue({ code: 'custom', path: ['memory'], message: 'memory requires direct evidence: send { evidence: { kind, content }, memory }' });
+  if (value.memory && !value.evidence) context.addIssue({ code: 'custom', path: ['memory'], message: `${USUAL_SAVE_CALL} is the usual save; memory requires direct evidence` });
   if (value.evidence && 'metadata' in value.evidence && value.memory) context.addIssue({ code: 'custom', path: ['memory'], message: 'structured support evidence cannot include memory' });
   const requiresEvent = value.observation || value.observation_review || value.observation_promotion || (value.evidence && 'metadata' in value.evidence);
   if (requiresEvent && !value.event_key) context.addIssue({ code: 'custom', path: ['event_key'], message: 'event_key is required for observation operations' });
@@ -213,6 +216,24 @@ const memContextInputSchema = z.object({
   correlation_id: z.string().optional(),
   finalize_answer: z.boolean().optional(),
 }).strict();
+const recallQueryMessage = 'query must be a non-empty search string';
+// correlation_id stays unbounded here so scoped recall keeps its correlation_id_too_long error.
+const memRecallInputSchema = z.object({
+  project_key: projectKeySchema,
+  query: z.string({ error: recallQueryMessage }).refine((query) => query.trim().length > 0, recallQueryMessage).describe('Non-empty task search terms.'),
+  mode: z.enum(['compact', 'context']).optional().describe('compact (default): snippets; context: selected content.'),
+  temporal: z.enum(['current', 'history']).optional().describe('current (default) or historical guidance.'),
+  budget_chars: z.number().optional(),
+  limit: z.number().optional(),
+  correlation_id: z.string().optional(),
+  finalize_answer: z.boolean().optional(),
+  scope: recallScopeSchema,
+}).strict();
+const memGetInputSchema = z.object({
+  id: z.string().describe('Memory, summary, observation, or evidence id.'),
+  history: z.boolean().optional().describe('Include predecessors; evidence has none.'),
+  correlation_id: z.string().optional(),
+}).strict();
 const projectLimitMessage = 'limit must be an integer from 1 to 100 for action="timeline" or action="observations"';
 const projectCursorMessage = 'cursor must be an unchanged nextCursor from mem_project action="timeline"';
 const memProjectInputSchema = z.object({
@@ -233,10 +254,31 @@ const memProjectInputSchema = z.object({
 function string(value: unknown, label: string, message = `${label} is required`): string { if (typeof value !== 'string' || !value.trim()) throw new Error(message); return value; }
 function optionalString(value: unknown): string | undefined { return typeof value === 'string' && value.trim() ? value : undefined; }
 function number(value: unknown, fallback: number): number { return typeof value === 'number' && Number.isFinite(value) ? value : fallback; }
-function parseToolInput<T>(schema: z.ZodType<T>, input: unknown): T {
+const UNKNOWN_KEY_LIMIT = 10;
+const UNKNOWN_KEY_MAX_CODE_POINTS = 64;
+const MEMORY_FIELD_NAMES: ReadonlySet<string> = new Set(['kind', 'title', 'content', 'topic_key', 'outcome', 'supersedes_id']);
+function clipKey(key: string): string {
+  const points = Array.from(key);
+  return points.length <= UNKNOWN_KEY_MAX_CODE_POINTS ? key : `${points.slice(0, UNKNOWN_KEY_MAX_CODE_POINTS - 1).join('')}…`;
+}
+// Unknown keys come first, bounded, so host bridges that cap error text keep them.
+function unknownKeyMessages(issues: Array<{ path: PropertyKey[]; keys: string[] }>, suggestMemory: boolean, usualCall?: string): string[] {
+  let remaining = UNKNOWN_KEY_LIMIT;
+  return issues.map(({ path, keys }) => {
+    const listed = keys.slice(0, remaining);
+    remaining -= listed.length;
+    const omitted = keys.length - listed.length;
+    const names = [...listed.map((key) => JSON.stringify(clipKey(key))), ...(omitted ? [`+${omitted} more`] : [])].join(', ');
+    const moved = suggestMemory && path.length === 0 ? listed.filter((key) => MEMORY_FIELD_NAMES.has(key)) : [];
+    const hint = moved.length ? `; did you mean ${moved.map((key) => `memory.${key}`).join(', ')}?${usualCall ? ` Usual save: ${usualCall}` : ''}` : '';
+    return `${path.join('.') || 'request'}: unknown field${keys.length === 1 ? '' : 's'} ${names}${hint}`;
+  });
+}
+function parseToolInput<T>(schema: z.ZodType<T>, input: unknown, options: { suggestMemory?: boolean } = {}): T {
   const parsed = schema.safeParse(input);
   if (parsed.success) return parsed.data;
-  const messages = parsed.error.issues.map((issue) => {
+  const unknownKeys = parsed.error.issues.flatMap((issue) => issue.code === 'unrecognized_keys' ? [{ path: issue.path, keys: issue.keys }] : []);
+  const messages = parsed.error.issues.filter((issue) => issue.code !== 'unrecognized_keys').map((issue) => {
     let field = issue.path.join('.') || 'request';
     if (field === 'evidence' && typeof input === 'object' && input !== null && 'evidence' in input) {
       const evidence = (input as { evidence?: unknown }).evidence;
@@ -244,7 +286,9 @@ function parseToolInput<T>(schema: z.ZodType<T>, input: unknown): T {
     }
     return `${field}: ${issue.message}`;
   });
-  throw new Error(messages.join('; '));
+  // Without evidence, misplaced memory fields also need the usual call that the skipped refinement would show.
+  const withoutEvidence = typeof input === 'object' && input !== null && !('evidence' in input);
+  throw new Error([...unknownKeyMessages(unknownKeys, options.suggestMemory === true, withoutEvidence ? USUAL_SAVE_CALL : undefined), ...messages].join('; '));
 }
 function success(tool: MemoryToolName, data: unknown, extras: Record<string, unknown> = {}): ToolResult {
   return boundedResult({ schema: `thoth-mem.mcp.${tool}`, data, ...extras });
@@ -390,8 +434,9 @@ export function createToolHandlers(service: MemoryService, sessions?: ToolSessio
   const attribute = (input: Record<string, unknown>): Record<string, unknown> => {
     const root = input.root_session_key;
     const rootAbsent = root === undefined || (typeof root === 'string' && !root.trim());
-    if (!rootAbsent || input.harness !== undefined) return input;
-    const session = sessions?.connectionSession(string(input.project_key, 'project_key'));
+    // Invalid identities fall through to schema validation, which reports them by field.
+    if (!rootAbsent || input.harness !== undefined || typeof input.project_key !== 'string' || !input.project_key.trim()) return input;
+    const session = sessions?.connectionSession(input.project_key);
     return session ? { ...input, root_session_key: session.rootSessionKey, harness: session.harness } : input;
   };
   const requireRoot = (session: SessionIdentityInput): void => {
@@ -399,7 +444,7 @@ export function createToolHandlers(service: MemoryService, sessions?: ToolSessio
   };
   return {
     mem_save: guarded(async (input) => {
-      const parsed = parseToolInput(memSaveInputSchema, attribute(input));
+      const parsed = parseToolInput(memSaveInputSchema, attribute(input), { suggestMemory: true });
       const policy = { intent: parsed.project_intent, workspaceProjectKey };
       const project = { key: parsed.project_key, name: parsed.project_name };
       const session = sessionIdentity(optionalString(parsed.root_session_key), parsed.harness);
@@ -432,7 +477,7 @@ export function createToolHandlers(service: MemoryService, sessions?: ToolSessio
       const data = service.save(saveInput, policy); return success('mem_save', data, { sources: [data.evidence.id, ...(data.memory ? [data.memory.id] : [])], lanes: { lexical: 'ready' }, warnings: [] });
     }),
     mem_recall: guarded(async (input) => {
-      const scope = parseToolInput(recallScopeSchema, input.scope);
+      const { scope } = parseToolInput(memRecallInputSchema, input);
       if (scope !== undefined && correlationTooLong(input.correlation_id)) {
         return failure(`Scoped correlation_id must not exceed ${SCOPED_CORRELATION_MAX_CODE_POINTS} code points.`, 'correlation_id_too_long');
       }
@@ -452,6 +497,7 @@ export function createToolHandlers(service: MemoryService, sessions?: ToolSessio
     }),
     mem_context: guarded(async (input) => { const attributed = attribute(input); const parsed = parseToolInput(memContextInputSchema, attributed); const result = service.context({ projectKey: parsed.project_key, rootSessionKey: parsed.root_session_key, harness: parsed.harness, budgetChars: number(parsed.budget_chars, 4000), correlationId: optionalString(parsed.correlation_id) }, attributed === input ? 'explicit' : 'recovery'); return success('mem_context', { items: result.items.map(publicContextItem), selectedSummaryIds: result.selectedSummaryIds, selectedMemoryIds: result.selectedMemoryIds, selectedRecordIds: result.selectedRecordIds }, { sources: result.items.map((item) => item.id), budget: { requested_chars: result.budget.requestedChars, returned_chars: result.budget.returnedChars, truncated_chars: result.budget.truncatedChars, source_chars: result.budget.sourceChars, evidence_chars: result.budget.evidenceChars, full_chars: result.budget.fullChars, compression_ratio: result.budget.compressionRatio, token_basis: result.budget.tokenBasis }, lanes: result.lanes, warnings: result.warnings, correlation_id: result.correlationId, telemetry: service.retrievalTelemetry(result.correlationId, 'context', parsed.finalize_answer === true) }); }),
     mem_get: guarded(async (input) => {
+      parseToolInput(memGetInputSchema, input);
       const selected = service.get({ id: string(input.id, 'id'), history: input.history === true });
       const result = { record: selected.record, lineage: input.history === true ? selected.lineage.slice(1) : [] };
       const correlationId = optionalString(input.correlation_id);
@@ -495,24 +541,56 @@ export function createToolHandlers(service: MemoryService, sessions?: ToolSessio
   };
 }
 
+const TOOL_TITLES: Readonly<Record<MemoryToolName, string>> = {
+  mem_save: 'Save memory',
+  mem_recall: 'Recall memory',
+  mem_context: 'Session context',
+  mem_get: 'Get record',
+  mem_project: 'Project views',
+  mem_session: 'Session lifecycle',
+};
+
+const READ_ONLY_ANNOTATIONS: ToolAnnotations = { readOnlyHint: true, openWorldHint: false };
+const TOOL_ANNOTATIONS: Readonly<Record<MemoryToolName, ToolAnnotations>> = {
+  mem_save: { readOnlyHint: false, destructiveHint: false, openWorldHint: false },
+  mem_recall: READ_ONLY_ANNOTATIONS,
+  mem_context: READ_ONLY_ANNOTATIONS,
+  mem_get: READ_ONLY_ANNOTATIONS,
+  mem_project: READ_ONLY_ANNOTATIONS,
+  mem_session: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+};
+
+function isMemoryToolName(name: string): name is MemoryToolName {
+  return (ALL_TOOLS as readonly string[]).includes(name);
+}
+
+// thoth-mem owns tools/list and tools/call instead of McpServer.registerTool: SDK
+// pre-validation stripped unknown keys and answered with unstructured -32602 text.
+// Handlers validate every input strictly and return thoth-mem.mcp.error envelopes.
 export function registerTools(server: McpServer, service: MemoryService, sessions?: ToolSessionPolicy): void {
   const handlers = createToolHandlers(service, sessions);
-  for (const item of MEMORY_TOOL_CATALOG) {
-    // Metadata changes JSON Schema publication only. Keep the SDK's original
-    // pre-validation (including text-only errors) and strict nested objects.
-    const shape = TOOL_SCHEMA_SHAPES[item.name];
-    // Refuse fingerprints on other tools instead of silently stripping the reserved input.
-    const inputSchema = z.object(item.name === 'mem_session' ? shape : { ...shape, fingerprints: z.never().optional() }).meta(item.inputSchema);
-    server.registerTool(item.name, { description: item.description, inputSchema }, async (args) => handlers[item.name](args));
-  }
+  const tools = MEMORY_TOOL_CATALOG.map((item) => ({
+    name: item.name,
+    title: TOOL_TITLES[item.name],
+    description: item.description,
+    inputSchema: { ...item.inputSchema, $schema: 'http://json-schema.org/draft-07/schema#' },
+    annotations: TOOL_ANNOTATIONS[item.name],
+    execution: { taskSupport: 'forbidden' as const },
+  }));
+  server.server.registerCapabilities({ tools: { listChanged: true } });
+  server.server.setRequestHandler(ListToolsRequestSchema, () => ({ tools }));
+  server.server.setRequestHandler(CallToolRequestSchema, async ({ params }) => {
+    if (!isMemoryToolName(params.name)) return failure(`Unknown tool ${JSON.stringify(clipKey(params.name))}; use one of ${ALL_TOOLS.join(', ')}.`, 'unknown_tool');
+    return handlers[params.name](params.arguments ?? {});
+  });
 }
 export function getToolCount(): number { return ALL_TOOLS.length; }
 
 const TOOL_SCHEMA_SHAPES: Record<MemoryToolName, Record<string, z.ZodType>> = {
   mem_save: memSaveBaseInputSchema.shape,
-  mem_recall: { project_key: projectKeySchema, query: z.string().min(1, 'query must be a non-empty search string').describe('Non-empty task search terms.'), mode: z.enum(['compact', 'context']).optional().describe('compact (default): snippets; context: selected content.'), temporal: z.enum(['current', 'history']).optional().describe('current (default) or historical guidance.'), budget_chars: z.number().optional(), limit: z.number().optional(), correlation_id: z.string().optional(), finalize_answer: z.boolean().optional(), scope: recallScopeSchema },
+  mem_recall: memRecallInputSchema.shape,
   mem_context: memContextInputSchema.shape,
-  mem_get: { id: z.string().describe('Memory, summary, observation, or evidence id.'), history: z.boolean().optional().describe('Include predecessors; evidence has none.'), correlation_id: z.string().optional() },
+  mem_get: memGetInputSchema.shape,
   mem_project: memProjectInputSchema.shape,
   mem_session: memSessionInputSchema.shape,
 };
