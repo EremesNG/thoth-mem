@@ -20,6 +20,25 @@ Human decisions (2026-12-17, question tool):
 - Plan ready (2026-12-17): the human chose "Parar". No plan review was run and nothing is implemented. Authorization stays pending.
 - Resumed with: "Retomemos, adelante con la revisión con oracle". This is conditional consent: implementation starts on a valid OKAY.
 
+Implementation notes (root, 2026-12-17, commit 4b03125):
+
+- Dependencies resolved to `@modelcontextprotocol/server` and `@modelcontextprotocol/client` 2.5.0 (lockfile). `@modelcontextprotocol/sdk` 1.29.0 stays in the lockfile only as a transitive dev dependency of the Pi 1.5.0 SDK.
+- The low-level-`Server` assumption was dropped: v2 marks `Server` `@deprecated` for non-advanced use, so `McpServer` is kept. It is constructed without declared capabilities, so it installs no eager handlers, and thoth-mem's `tools/list` and `tools/call` (registered by method string) are the only tool handlers.
+- Client-name resolution moved out of `src/tools/index.ts` into `src/server.ts` as `ToolSessionPolicy.describeRequest(ctx)`. A value import of `CLIENT_INFO_META_KEY` in `tools/index.ts` had made `dist/pi.js` and `dist/opencode.js` import `@modelcontextprotocol/server`; both bundles now import only `@modelcontextprotocol/client`.
+- Each `createConnectionServer` finalizer is idempotent and remembers its first failure; later calls rethrow it. The SDK `onclose` path swallows the failure so that `runStdioServer`'s shutdown can report it.
+- Wire-level parity follows the round-2 caution: the e2e test records raw JSON-RPC results through its own child transport and compares `JSON.stringify(result.tools)` from the wire.
+- Mutation checks, each reverted afterwards:
+  - The plan's original `envelope.clientInfo` lookup fails the 2026 `thoth-mem-pi` test.
+  - Closing the store in a connection's `onclose` fails the probe-discard test.
+  - Bridge `versionNegotiation: 'auto'` fails the one-child assertion with two child PIDs.
+- POSIX: the real-SIGTERM case (skipped on win32) passed in WSL Ubuntu (Node 22.22.1, `pnpm install --frozen-lockfile` on a clean clone of the branch), together with `mcp-stdio-shutdown` and `mcp-stdin-eof` (8/8).
+- Checks on Windows:
+  - `pnpm run build`
+  - `pnpm test`: 92 files passed and 1 skipped; 1443 tests passed and 3 skipped. This includes the packed four-host smoke in `tests/packaging/first-product.test.ts`.
+  - `pnpm run integration:verify`
+  - `git diff --check`
+  - No `@modelcontextprotocol/sdk` reference remains outside the lockfile, `dist`, `node_modules` and archived records.
+
 Plan review round 1 (Oracle, REJECT, 3 blockers) and repairs:
 
 - S-5/R-3: the plan read `ctx.mcpReq.envelope?.clientInfo?.name`. In both 2.5.0 and 2.6.0 the envelope keeps the namespaced key `io.modelcontextprotocol/clientInfo` (`CLIENT_INFO_META_KEY`), and the published `RequestMetaEnvelope` type is `{}`; root confirmed this in `index-Bw6eohQt.d.mts:377`. Repair: a type-guarded lookup by `CLIENT_INFO_META_KEY` on modern connections, `getClientVersion()` on legacy ones, and native admission stays marker-only.
@@ -129,15 +148,18 @@ Focused checks:
 
 Broad checks: `pnpm run build`, `pnpm test`, `pnpm run integration:verify`, `git diff --check`, and `grep -rn "@modelcontextprotocol/sdk"` outside `.thoth/changes/archive`, `dist`, `node_modules` and `.claude/worktrees`.
 
-- [ ] S-1: Swap dependencies and migrate every import
+- [x] S-1: Swap dependencies and migrate every import
+  - Commit: 4b03125
   - Owner: root
   - Writes: package.json, pnpm-lock.yaml, src/index.ts, src/server.ts, src/tools/index.ts, src/integration/mcp-child-client.ts, tests (13 files that import the SDK), tests/packaging/first-product.test.ts, tests/setup/pi-project.test.ts
   - Check: `pnpm run build` passes; the dependency list test expects `@modelcontextprotocol/client` and `@modelcontextprotocol/server`; the grep finds no `@modelcontextprotocol/sdk` in the scoped paths (R-4).
-- [ ] S-2: Keep the 2025 wire unchanged except `execution`
+- [x] S-2: Keep the 2025 wire unchanged except `execution`
+  - Commit: 4b03125
   - Owner: root
   - Writes: src/tools/index.ts, tests/tools/fixtures/tools-list-baseline.json, tests/tools/published-schema.test.ts, tests/tools/mcp.test.ts
   - Check: the paired `tools/list` regression matches the re-baselined fixture with only `execution` removed. Every existing `tests/tools` envelope assertion passes unchanged, and `mcp-stdin-eof.test.ts` passes with an `initialize` client (R-2).
-- [ ] S-3: Serve 2026-07-28 over stdio with the same registry
+- [x] S-3: Serve 2026-07-28 over stdio with the same registry
+  - Commit: 4b03125
   - Owner: root
   - Writes: src/index.ts, src/server.ts, tests/integration/mcp-two-era-stdio.test.ts (new)
   - Check: the new test spawns the server twice over stdio, once with a 2025 client and once with a client pinned to `2026-07-28`. The 2026 client uses an in-place-probing `StdioClientTransport` subclass so the test itself never launches a sibling. Each lists tools and gets instructions, saves, sends an unknown top-level key and an unknown tool, and closes stdin. The test asserts:
@@ -146,7 +168,8 @@ Broad checks: `pnpm run build`, `pnpm test`, `pnpm run integration:verify`, `git
     - for each era: valid IDs, the save's session is that connection's `mcp` session, and `text` equals the JSON of `structuredContent`;
     - no comparison of `_meta` or `resultType`;
     - the negotiated version is `2026-07-28` (R-3).
-- [ ] S-4: Two-era shutdown and finalization
+- [x] S-4: Two-era shutdown and finalization
+  - Commit: 4b03125
   - Owner: root
   - Writes: src/index.ts, src/server.ts, tests/integration/mcp-two-era-stdio.test.ts, tests/integration/mcp-stdin-eof.test.ts
   - Writes (also): tests/integration/mcp-stdio-shutdown.test.ts (new, in-process)
@@ -157,15 +180,18 @@ Broad checks: `pnpm run build`, `pnpm test`, `pnpm run integration:verify`, `git
       - `process.emit('SIGTERM')` and closing the injected transport each finalize once and close the service.
       - A forced finalization failure (spy on `service.lifecycle` that throws) writes the error to the injected stderr, sets exit code 1, and still closes the service.
       - A factory-built probe instance closed before the pinned one leaves the service open and creates no session.
-- [ ] S-5: Attribution in both eras
+- [x] S-5: Attribution in both eras
+  - Commit: 4b03125
   - Owner: root
   - Writes: src/server.ts, src/tools/index.ts, tests/tools/connection-session.test.ts, tests/integration/mcp-two-era-stdio.test.ts
   - Check: existing connection-session cases pass in the 2025 era. In the 2026 era, a client named `thoth-mem-pi` without the marker gets no generic session, and a generic client gets an `mcp` connection session. Only the marker admits native fingerprints (R-3).
-- [ ] S-6: v2 bridges with legacy negotiation
+- [x] S-6: v2 bridges with legacy negotiation
+  - Commit: 4b03125
   - Owner: root
   - Writes: src/integration/mcp-child-client.ts, tests/integration/mcp-child-client.test.ts, tests/integration/pi-native-plugin.test.ts, tests/integration/opencode-native-plugin.test.ts
   - Check: the existing bridge suites pass. A test asserts that one bridge connection spawns exactly one child process: a fixture launcher counts its starts (R-2).
-- [ ] S-7: Specs, docs and packed verification
+- [x] S-7: Specs, docs and packed verification
+  - Commit: 4b03125 (the tools spec delta is applied at archive)
   - Owner: root
   - Writes: .thoth/specs/tools/spec.md (at archive), docs/agent/surfaces.md, docs/agent/testing.md, docs/agent/native-lifecycle.md, AGENTS.md
   - Check: `pnpm run integration:verify` passes, packed plugins included. The docs name the v2 packages and two-era stdio serving (R-4).
