@@ -281,18 +281,22 @@ function clipMessage(message: string): string {
 }
 // Unknown keys come first, each memory hint beside its key, with the omission count
 // inside a bounded segment, so host bridges that cap error text keep the correction.
+// Top-level keys go first (Zod reports nested groups first) and one budget spans all
+// groups, so the first top-level key and its hint always lead the message.
 function unknownKeyMessages(issues: Array<{ path: PropertyKey[]; keys: string[] }>, suggestMemory: boolean): string[] {
   let remaining = UNKNOWN_KEY_LIMIT;
-  return issues.map(({ path, keys }) => {
+  let used = 0;
+  const ordered = [...issues.filter(({ path }) => path.length === 0), ...issues.filter(({ path }) => path.length > 0)];
+  return ordered.map(({ path, keys }, group) => {
     const prefix = `${path.join('.') || 'request'}: unknown field${keys.length === 1 ? '' : 's'} `;
     const parts: string[] = [];
-    let used = codePoints(prefix);
+    used += codePoints(prefix) + (group > 0 ? 2 : 0);
     for (const key of keys) {
       if (remaining === 0) break;
       const hint = suggestMemory && path.length === 0 && MEMORY_FIELD_NAMES.has(key) ? ` (did you mean memory.${key}?)` : '';
       const part = `${JSON.stringify(displayName(key))}${hint}`;
       const cost = codePoints(part) + 2;
-      if (parts.length > 0 && used + cost > UNKNOWN_KEY_SEGMENT_CODE_POINTS) break;
+      if ((group > 0 || parts.length > 0) && used + cost > UNKNOWN_KEY_SEGMENT_CODE_POINTS) break;
       parts.push(part);
       used += cost;
       remaining -= 1;

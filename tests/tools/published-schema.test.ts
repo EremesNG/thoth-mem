@@ -284,6 +284,17 @@ describe('structured and corrective input errors', () => {
       const first = errorOf(await client.callTool({ name: 'mem_save', arguments: { ...validCalls.mem_save, topic_key: 'area/topic', ...crowded } })).message;
       expect(Array.from(first).slice(0, 300).join('')).toContain('"topic_key" (did you mean memory.topic_key?)');
       expect(first).toMatch(/^request: unknown fields "topic_key" \(did you mean memory\.topic_key\?\), "0x{63}", "1x{63}", \+3 more$/u);
+      // Nested unknown groups (reported first by Zod) never displace the top-level correction.
+      const nestedCases = [
+        Object.fromEntries(Array.from({ length: 4 }, (_, index) => [`${index}${'n'.repeat(63)}`, true])),
+        Object.fromEntries(Array.from({ length: 10 }, (_, index) => [`n${index}`, true])),
+      ];
+      for (const nested of nestedCases) {
+        const mixed = errorOf(await client.callTool({ name: 'mem_save', arguments: { topic_key: 'area/topic', ...validCalls.mem_save, memory: { ...memory, ...nested } } })).message;
+        expect(mixed.startsWith('request: unknown field "topic_key" (did you mean memory.topic_key?); memory: unknown fields ')).toBe(true);
+        expect(mixed).toMatch(/\+\d+ more/u);
+        expect(Array.from(mixed).length).toBeLessThanOrEqual(300);
+      }
       expect(built.service.listProjects()).toEqual([]);
     });
   });
