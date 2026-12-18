@@ -136,6 +136,24 @@ describe('stdio server shutdown', () => {
     expect(finalizedSummaries()).toBe(0);
   });
 
+  it('ignores per-request client metadata on a 2025-era stdio connection and still finalizes its session', async () => {
+    const server = start();
+    const client = new Client({ name: 'shutdown-test', version: '1' });
+    await client.connect(server.transport);
+    const result = await client.callTool({ name: 'mem_save', _meta: { 'io.modelcontextprotocol/clientInfo': { name: 'thoth-mem-pi', version: '1' } }, arguments: {
+      ...project,
+      evidence: { kind: 'explicit_save', content: 'Legacy attribution is initialize-scoped.' },
+      memory: { kind: 'decision', title: 'Legacy attribution', content: 'Ignore per-request client metadata on 2025-era connections.' },
+    } });
+    expect(result.isError).not.toBe(true);
+    expect((result.structuredContent as { data: SaveMemoryResult }).data.sessionId).toEqual(expect.any(String));
+    server.stdin.end();
+    await vi.waitFor(expectClosed);
+    await server.running.shutdown();
+    expect(finalizedSummaries()).toBe(1);
+    expect(server.stderr()).toBe('');
+  });
+
   it('keeps the store open when a discarded version-probe instance closes', async () => {
     const server = start();
     const probe = await server.transport.raw({ jsonrpc: '2.0', id: 'probe-1', method: 'server/discover', params: { _meta: {

@@ -118,6 +118,33 @@ describe('generic MCP connection sessions', () => {
     } finally { await connection.close(); }
   });
 
+  it.each([
+    { initialized: 'generic-test', requested: 'thoth-mem-pi', session: 'generic' },
+    { initialized: 'thoth-mem-pi', requested: 'generic-test', session: 'none' },
+  ])('keeps 2025-era attribution initialize-scoped when request metadata claims $requested', async ({ initialized, requested, session }) => {
+    const connection = await connect(initialized);
+    try {
+      const call = async () => {
+        const result = await connection.client.callTool({ name: 'mem_save', _meta: { 'io.modelcontextprotocol/clientInfo': { name: requested, version: '1' } }, arguments: {
+          ...project, project_intent: 'create',
+          evidence: { kind: 'explicit_save', content: 'Request metadata must not change attribution.' },
+        } });
+        expect(result.isError).not.toBe(true);
+        return (result.structuredContent!.data as SaveMemoryResult).sessionId;
+      };
+      const first = await call();
+      const second = await call();
+      if (session === 'generic') {
+        expect(first).toEqual(expect.any(String));
+        expect(second).toBe(first);
+        expect(connection.service.adoption(project.project_key).sessions.perSession).toMatchObject([{ sessionId: first, harness: 'mcp' }]);
+      } else {
+        expect([first, second]).toEqual([null, null]);
+        expect(connection.service.adoption(project.project_key).sessions.count).toBe(0);
+      }
+    } finally { await connection.close(); }
+  });
+
   it('leaves explicit pairs untouched and rejects incomplete pairs', async () => {
     const connection = await connect();
     try {

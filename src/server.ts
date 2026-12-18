@@ -49,8 +49,8 @@ export function createServerRuntime(options: ServerOptions = {}): ServerRuntime 
   return { service, databasePath, ...(workspaceProjectKey !== undefined ? { workspaceProjectKey } : {}), ...(nativeHarness ? { nativeHarness } : {}) };
 }
 
-// 2026-07-28 requests carry client info per request under the namespaced envelope key;
-// 2025-era connections carry none there and reported it once through initialize.
+// 2026-07-28 requests carry client info per request under the namespaced envelope key.
+// The SDK lifts that key on 2025-era requests too, so only modern connections may read it.
 function envelopeClientName(ctx: ServerContext): string | undefined {
   const envelope: Record<string, unknown> | undefined = ctx.mcpReq.envelope;
   const info = envelope?.[CLIENT_INFO_META_KEY];
@@ -59,8 +59,11 @@ function envelopeClientName(ctx: ServerContext): string | undefined {
   return typeof name === 'string' ? name : undefined;
 }
 
-/** Builds the server for one connection. Its connection-session state never outlives that connection. */
-export function createConnectionServer(runtime: ServerRuntime): ConnectionServer {
+/**
+ * Builds the server for one connection. Its connection-session state never outlives that connection.
+ * `era` is the protocol era `serveStdio` selected; in-process transports are 2025-era.
+ */
+export function createConnectionServer(runtime: ServerRuntime, era: 'legacy' | 'modern' = 'legacy'): ConnectionServer {
   const { service, nativeHarness, workspaceProjectKey } = runtime;
   const server = new McpServer({ name: 'thoth-mem', version: VERSION }, { instructions: SERVER_INSTRUCTIONS });
   let nativeClient: boolean | undefined;
@@ -92,7 +95,8 @@ export function createConnectionServer(runtime: ServerRuntime): ConnectionServer
     nativeHarness,
     workspaceProjectKey,
     describeRequest: (ctx) => {
-      const clientName = envelopeClientName(ctx) ?? server.server.getClientVersion()?.name;
+      // 2025-era attribution is initialize-scoped; per-request metadata must not override it.
+      const clientName = era === 'modern' ? envelopeClientName(ctx) : server.server.getClientVersion()?.name;
       return clientName === undefined ? undefined : { clientName };
     },
     connectionSession: (_projectKey, request) => {

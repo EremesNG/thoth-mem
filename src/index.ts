@@ -71,8 +71,8 @@ export function runStdioServer(runtime: ServerRuntime, io: StdioServerIo = proce
     }
   })();
   const stop = (): void => { void shutdown(); };
-  const handle = serveStdio(() => {
-    const instance = createConnectionServer(runtime);
+  const handle = serveStdio(({ era }) => {
+    const instance = createConnectionServer(runtime, era);
     instances.push(instance);
     return instance.server;
   }, { transport, onerror: report });
