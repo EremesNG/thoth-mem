@@ -264,7 +264,8 @@ describe('native OpenCode V2 entry', () => {
       const recall = tools.find((tool) => tool.name === 'mem_recall')!;
       const cases: Array<[Info, Record<string, unknown>, string | RegExp]> = [
         [save, { project_key: 'repo:opencode-strict', project_intent: 'create', evidence: { kind: 'explicit_save', content: 'Must not persist.' } }, /^project_name: /u],
-        [save, { project_key: 'repo:opencode-strict', project_name: 'strict', project_intent: 'create', evidence: { kind: 'explicit_save', content: 'Must not persist.' }, memory: { kind: 'discovery', title: 'Strict', content: 'Strict.' }, topic_key: 'area/topic' }, 'request: unknown field "topic_key"; did you mean memory.topic_key?'],
+        [save, { project_key: 'repo:opencode-strict', project_name: 'strict', project_intent: 'create', evidence: { kind: 'explicit_save', content: 'Must not persist.' }, memory: { kind: 'discovery', title: 'Strict', content: 'Strict.' }, topic_key: 'area/topic' }, 'request: unknown field "topic_key" (did you mean memory.topic_key?)'],
+        [tools.find((tool) => tool.name === 'mem_get')!, { id: 'missing', '<private>SYNTHETIC-PRIVATE</private>': true, [`<private>SYNTHETIC-PRIVATE${'p'.repeat(80)}</private>`]: true }, 'request: unknown fields "[REDACTED]", "[REDACTED]"'],
         [recall, { project_key: 'repo:opencode-strict', query: 'strict', limt: 3 }, 'request: unknown field "limt"'],
       ];
       for (const [tool, input, message] of cases) {

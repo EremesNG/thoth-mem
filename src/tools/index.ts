@@ -28,6 +28,7 @@ import {
   type SummaryContextItem,
   type TimelineResult,
 } from '../memory-core/contracts.js';
+import { sanitizePrivateContent } from '../memory-core/privacy.js';
 import type { MemoryService, RetrievalTelemetry } from '../memory-core/service.js';
 import { boundedJson, TOOL_OUTPUT_MAX_CHARS } from './bounded-json.js';
 
@@ -256,22 +257,48 @@ function optionalString(value: unknown): string | undefined { return typeof valu
 function number(value: unknown, fallback: number): number { return typeof value === 'number' && Number.isFinite(value) ? value : fallback; }
 const UNKNOWN_KEY_LIMIT = 10;
 const UNKNOWN_KEY_MAX_CODE_POINTS = 64;
+// Host bridges keep 300 code points; leave room for the rest of the first issue.
+const UNKNOWN_KEY_SEGMENT_CODE_POINTS = 240;
+const ERROR_MESSAGE_MAX_UTF16 = 1_000;
 const MEMORY_FIELD_NAMES: ReadonlySet<string> = new Set(['kind', 'title', 'content', 'topic_key', 'outcome', 'supersedes_id']);
-function clipKey(key: string): string {
-  const points = Array.from(key);
-  return points.length <= UNKNOWN_KEY_MAX_CODE_POINTS ? key : `${points.slice(0, UNKNOWN_KEY_MAX_CODE_POINTS - 1).join('')}…`;
+function codePoints(value: string): number { return Array.from(value).length; }
+/** Caller-controlled names: neutralize controls and private content before clipping, never after. */
+function displayName(name: string): string {
+  const normalized = name.replace(/[\p{Cc}\p{Bidi_Control}]/gu, ' ');
+  if (/(?:<|\[)\/?\s*private\b/iu.test(normalized)) return '[REDACTED]';
+  const points = Array.from(sanitizePrivateContent(normalized));
+  return points.length <= UNKNOWN_KEY_MAX_CODE_POINTS ? points.join('') : `${points.slice(0, UNKNOWN_KEY_MAX_CODE_POINTS - 1).join('')}…`;
 }
-// Unknown keys come first, bounded, so host bridges that cap error text keep them.
-function unknownKeyMessages(issues: Array<{ path: PropertyKey[]; keys: string[] }>, suggestMemory: boolean, usualCall?: string): string[] {
+/** Clip to the UTF-16 bound without splitting a surrogate pair. */
+function clipMessage(message: string): string {
+  if (message.length <= ERROR_MESSAGE_MAX_UTF16) return message;
+  let clipped = '';
+  for (const point of message) {
+    if (clipped.length + point.length > ERROR_MESSAGE_MAX_UTF16) break;
+    clipped += point;
+  }
+  return clipped;
+}
+// Unknown keys come first, each memory hint beside its key, with the omission count
+// inside a bounded segment, so host bridges that cap error text keep the correction.
+function unknownKeyMessages(issues: Array<{ path: PropertyKey[]; keys: string[] }>, suggestMemory: boolean): string[] {
   let remaining = UNKNOWN_KEY_LIMIT;
   return issues.map(({ path, keys }) => {
-    const listed = keys.slice(0, remaining);
-    remaining -= listed.length;
-    const omitted = keys.length - listed.length;
-    const names = [...listed.map((key) => JSON.stringify(clipKey(key))), ...(omitted ? [`+${omitted} more`] : [])].join(', ');
-    const moved = suggestMemory && path.length === 0 ? listed.filter((key) => MEMORY_FIELD_NAMES.has(key)) : [];
-    const hint = moved.length ? `; did you mean ${moved.map((key) => `memory.${key}`).join(', ')}?${usualCall ? ` Usual save: ${usualCall}` : ''}` : '';
-    return `${path.join('.') || 'request'}: unknown field${keys.length === 1 ? '' : 's'} ${names}${hint}`;
+    const prefix = `${path.join('.') || 'request'}: unknown field${keys.length === 1 ? '' : 's'} `;
+    const parts: string[] = [];
+    let used = codePoints(prefix);
+    for (const key of keys) {
+      if (remaining === 0) break;
+      const hint = suggestMemory && path.length === 0 && MEMORY_FIELD_NAMES.has(key) ? ` (did you mean memory.${key}?)` : '';
+      const part = `${JSON.stringify(displayName(key))}${hint}`;
+      const cost = codePoints(part) + 2;
+      if (parts.length > 0 && used + cost > UNKNOWN_KEY_SEGMENT_CODE_POINTS) break;
+      parts.push(part);
+      used += cost;
+      remaining -= 1;
+    }
+    const omitted = keys.length - parts.length;
+    return `${prefix}${[...parts, ...(omitted ? [`+${omitted} more`] : [])].join(', ')}`;
   });
 }
 function parseToolInput<T>(schema: z.ZodType<T>, input: unknown, options: { suggestMemory?: boolean } = {}): T {
@@ -288,7 +315,9 @@ function parseToolInput<T>(schema: z.ZodType<T>, input: unknown, options: { sugg
   });
   // Without evidence, misplaced memory fields also need the usual call that the skipped refinement would show.
   const withoutEvidence = typeof input === 'object' && input !== null && !('evidence' in input);
-  throw new Error([...unknownKeyMessages(unknownKeys, options.suggestMemory === true, withoutEvidence ? USUAL_SAVE_CALL : undefined), ...messages].join('; '));
+  const misplacedMemory = options.suggestMemory === true && unknownKeys.some(({ path, keys }) => path.length === 0 && keys.some((key) => MEMORY_FIELD_NAMES.has(key)));
+  const usualCall = misplacedMemory && withoutEvidence ? [`request: usual save is ${USUAL_SAVE_CALL}`] : [];
+  throw new Error([...unknownKeyMessages(unknownKeys, options.suggestMemory === true), ...usualCall, ...messages].join('; '));
 }
 function success(tool: MemoryToolName, data: unknown, extras: Record<string, unknown> = {}): ToolResult {
   return boundedResult({ schema: `thoth-mem.mcp.${tool}`, data, ...extras });
@@ -297,7 +326,7 @@ function boundedResult(envelope: Record<string, unknown>): ToolResult {
   const { text, structuredContent, isError } = boundedJson(envelope);
   return { content: [{ type: 'text', text }], structuredContent, ...(isError ? { isError } : {}) };
 }
-function failure(message: string, code = 'invalid_request'): ToolResult { const structuredContent = { schema: 'thoth-mem.mcp.error', error: { code, message: message.slice(0, 1000), retryable: false } }; return { isError: true, content: [{ type: 'text', text: JSON.stringify(structuredContent) }], structuredContent }; }
+function failure(message: string, code = 'invalid_request'): ToolResult { const structuredContent = { schema: 'thoth-mem.mcp.error', error: { code, message: clipMessage(message), retryable: false } }; return { isError: true, content: [{ type: 'text', text: JSON.stringify(structuredContent) }], structuredContent }; }
 function guarded(handler: ToolHandler): ToolHandler {
   return async (input) => {
     try { return await handler(input); }
@@ -434,9 +463,8 @@ export function createToolHandlers(service: MemoryService, sessions?: ToolSessio
   const attribute = (input: Record<string, unknown>): Record<string, unknown> => {
     const root = input.root_session_key;
     const rootAbsent = root === undefined || (typeof root === 'string' && !root.trim());
-    // Invalid identities fall through to schema validation, which reports them by field.
-    if (!rootAbsent || input.harness !== undefined || typeof input.project_key !== 'string' || !input.project_key.trim()) return input;
-    const session = sessions?.connectionSession(input.project_key);
+    if (!rootAbsent || input.harness !== undefined) return input;
+    const session = sessions?.connectionSession(string(input.project_key, 'project_key'));
     return session ? { ...input, root_session_key: session.rootSessionKey, harness: session.harness } : input;
   };
   const requireRoot = (session: SessionIdentityInput): void => {
@@ -444,6 +472,8 @@ export function createToolHandlers(service: MemoryService, sessions?: ToolSessio
   };
   return {
     mem_save: guarded(async (input) => {
+      // Validate the caller's own fields before connection attribution can fill the session pair.
+      parseToolInput(memSaveBaseInputSchema, input, { suggestMemory: true });
       const parsed = parseToolInput(memSaveInputSchema, attribute(input), { suggestMemory: true });
       const policy = { intent: parsed.project_intent, workspaceProjectKey };
       const project = { key: parsed.project_key, name: parsed.project_name };
@@ -495,7 +525,7 @@ export function createToolHandlers(service: MemoryService, sessions?: ToolSessio
       envelope.telemetry = recordTelemetry();
       return boundedResult(envelope);
     }),
-    mem_context: guarded(async (input) => { const attributed = attribute(input); const parsed = parseToolInput(memContextInputSchema, attributed); const result = service.context({ projectKey: parsed.project_key, rootSessionKey: parsed.root_session_key, harness: parsed.harness, budgetChars: number(parsed.budget_chars, 4000), correlationId: optionalString(parsed.correlation_id) }, attributed === input ? 'explicit' : 'recovery'); return success('mem_context', { items: result.items.map(publicContextItem), selectedSummaryIds: result.selectedSummaryIds, selectedMemoryIds: result.selectedMemoryIds, selectedRecordIds: result.selectedRecordIds }, { sources: result.items.map((item) => item.id), budget: { requested_chars: result.budget.requestedChars, returned_chars: result.budget.returnedChars, truncated_chars: result.budget.truncatedChars, source_chars: result.budget.sourceChars, evidence_chars: result.budget.evidenceChars, full_chars: result.budget.fullChars, compression_ratio: result.budget.compressionRatio, token_basis: result.budget.tokenBasis }, lanes: result.lanes, warnings: result.warnings, correlation_id: result.correlationId, telemetry: service.retrievalTelemetry(result.correlationId, 'context', parsed.finalize_answer === true) }); }),
+    mem_context: guarded(async (input) => { parseToolInput(memContextInputSchema, input); const attributed = attribute(input); const parsed = parseToolInput(memContextInputSchema, attributed); const result = service.context({ projectKey: parsed.project_key, rootSessionKey: parsed.root_session_key, harness: parsed.harness, budgetChars: number(parsed.budget_chars, 4000), correlationId: optionalString(parsed.correlation_id) }, attributed === input ? 'explicit' : 'recovery'); return success('mem_context', { items: result.items.map(publicContextItem), selectedSummaryIds: result.selectedSummaryIds, selectedMemoryIds: result.selectedMemoryIds, selectedRecordIds: result.selectedRecordIds }, { sources: result.items.map((item) => item.id), budget: { requested_chars: result.budget.requestedChars, returned_chars: result.budget.returnedChars, truncated_chars: result.budget.truncatedChars, source_chars: result.budget.sourceChars, evidence_chars: result.budget.evidenceChars, full_chars: result.budget.fullChars, compression_ratio: result.budget.compressionRatio, token_basis: result.budget.tokenBasis }, lanes: result.lanes, warnings: result.warnings, correlation_id: result.correlationId, telemetry: service.retrievalTelemetry(result.correlationId, 'context', parsed.finalize_answer === true) }); }),
     mem_get: guarded(async (input) => {
       parseToolInput(memGetInputSchema, input);
       const selected = service.get({ id: string(input.id, 'id'), history: input.history === true });
@@ -580,7 +610,7 @@ export function registerTools(server: McpServer, service: MemoryService, session
   server.server.registerCapabilities({ tools: { listChanged: true } });
   server.server.setRequestHandler(ListToolsRequestSchema, () => ({ tools }));
   server.server.setRequestHandler(CallToolRequestSchema, async ({ params }) => {
-    if (!isMemoryToolName(params.name)) return failure(`Unknown tool ${JSON.stringify(clipKey(params.name))}; use one of ${ALL_TOOLS.join(', ')}.`, 'unknown_tool');
+    if (!isMemoryToolName(params.name)) return failure(`Unknown tool ${JSON.stringify(displayName(params.name))}; use one of ${ALL_TOOLS.join(', ')}.`, 'unknown_tool');
     return handlers[params.name](params.arguments ?? {});
   });
 }

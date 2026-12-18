@@ -34,10 +34,10 @@ const invalidInputs: Array<{ label: string; name: MemoryToolName; input: Record<
   { label: 'metadata with memory', name: 'mem_save', input: { ...identity, event_key: 'invalid', evidence: { kind: 'explicit_save', content: 'Support.', metadata: { observation_validation: validation } }, memory: observation.proposed_memory }, error: 'handler' },
 ];
 
-async function withClient(run: (client: Client, built: ReturnType<typeof createServer>) => Promise<void>): Promise<void> {
+async function withClient(run: (client: Client, built: ReturnType<typeof createServer>) => Promise<void>, clientName = 'thoth-mem-pi'): Promise<void> {
   const root = mkdtempSync(join(tmpdir(), 'thoth-published-schema-'));
   const built = createServer({ dataDir: root, databasePath: ':memory:' });
-  const client = new Client({ name: 'thoth-mem-pi', version: '1' });
+  const client = new Client({ name: clientName, version: '1' });
   const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
   try {
     await built.server.connect(serverTransport);
@@ -271,13 +271,19 @@ describe('structured and corrective input errors', () => {
     await withClient(async (client, built) => {
       const { memory, ...withoutMemory } = validCalls.mem_save as { memory: Record<string, unknown> };
       const topic = errorOf(await client.callTool({ name: 'mem_save', arguments: { ...validCalls.mem_save, topic_key: 'area/topic' } }));
-      expect(topic).toEqual({ code: 'invalid_request', message: 'request: unknown field "topic_key"; did you mean memory.topic_key?', retryable: false });
+      expect(topic).toEqual({ code: 'invalid_request', message: 'request: unknown field "topic_key" (did you mean memory.topic_key?)', retryable: false });
+      const fields = '"kind" (did you mean memory.kind?), "title" (did you mean memory.title?), "content" (did you mean memory.content?)';
       const withEvidence = errorOf(await client.callTool({ name: 'mem_save', arguments: { ...withoutMemory, ...memory } }));
-      expect(withEvidence.message).toBe('request: unknown fields "kind", "title", "content"; did you mean memory.kind, memory.title, memory.content?');
+      expect(withEvidence.message).toBe(`request: unknown fields ${fields}`);
       const { evidence: _evidence, ...identityOnly } = withoutMemory as Record<string, unknown>;
       const flat = errorOf(await client.callTool({ name: 'mem_save', arguments: { ...identityOnly, ...memory } }));
-      expect(flat.message).toBe(`request: unknown fields "kind", "title", "content"; did you mean memory.kind, memory.title, memory.content? Usual save: ${USUAL_SAVE_CALL}`);
+      expect(flat.message).toBe(`request: unknown fields ${fields}; request: usual save is ${USUAL_SAVE_CALL}`);
       expect(Array.from(flat.message).length).toBeLessThanOrEqual(300);
+      // The first suggestion stays beside its key and inside the bridges' 300-code-point cap.
+      const crowded = Object.fromEntries(Array.from({ length: 5 }, (_, index) => [`${index}${'x'.repeat(63)}`, true]));
+      const first = errorOf(await client.callTool({ name: 'mem_save', arguments: { ...validCalls.mem_save, topic_key: 'area/topic', ...crowded } })).message;
+      expect(Array.from(first).slice(0, 300).join('')).toContain('"topic_key" (did you mean memory.topic_key?)');
+      expect(first).toMatch(/^request: unknown fields "topic_key" \(did you mean memory\.topic_key\?\), "0x{63}", "1x{63}", \+3 more$/u);
       expect(built.service.listProjects()).toEqual([]);
     });
   });
@@ -304,7 +310,38 @@ describe('structured and corrective input errors', () => {
       const extra = Object.fromEntries([long, ...Array.from({ length: 10 }, (_, index) => `extra_${index}`)].map((key) => [key, true]));
       const { message } = errorOf(await client.callTool({ name: 'mem_get', arguments: { id: 'missing', ...extra } }));
       expect(message).toBe(`request: unknown fields "${'k'.repeat(63)}…", ${Array.from({ length: 9 }, (_, index) => `"extra_${index}"`).join(', ')}, +1 more`);
+      // Astral keys clip on code points and keep the omission count.
+      const astral = Object.fromEntries(Array.from({ length: 11 }, (_, index) => [`${index}${'\u{1F600}'.repeat(70)}`, true]));
+      const astralMessage = errorOf(await client.callTool({ name: 'mem_get', arguments: { id: 'missing', ...astral } })).message;
+      expect(astralMessage).toMatch(/, \+\d+ more$/u);
+      expect(astralMessage.isWellFormed()).toBe(true);
+      expect(Array.from(astralMessage).length).toBeLessThanOrEqual(300);
     });
+  });
+
+  it('redacts private content and controls in caller-supplied names before clipping', async () => {
+    await withClient(async (client) => {
+      const secret = 'SYNTHETIC-PRIVATE-MARKER';
+      for (const key of [`<private>${secret}</private>`, `<private>${secret}${'p'.repeat(80)}</private>`, `[private]${secret}`, `token=ghp_${'a'.repeat(30)}`, `bad\u0000‮key`]) {
+        const { message } = errorOf(await client.callTool({ name: 'mem_get', arguments: { id: 'missing', [key]: true } }));
+        expect(message).not.toContain(secret);
+        expect(message).not.toContain('ghp_');
+        expect(message).not.toMatch(/[\u0000‮]/u);
+      }
+      const tool = errorOf(await client.callTool({ name: `<private>${secret}${'t'.repeat(80)}</private>`, arguments: {} }));
+      expect(tool.code).toBe('unknown_tool');
+      expect(tool.message).not.toContain(secret);
+    });
+  });
+
+  it('keeps rejecting blank identities before generic connection attribution', async () => {
+    await withClient(async (client, built) => {
+      expect(errorOf(await client.callTool({ name: 'mem_context', arguments: { project_key: identity.project_key, root_session_key: '' } })).message).toMatch(/^root_session_key: /u);
+      expect(errorOf(await client.callTool({ name: 'mem_context', arguments: { project_key: ' ' } })).message).toBe('project_key is required');
+      const { root_session_key: _root, harness: _harness, ...sessionless } = validCalls.mem_save;
+      expect(errorOf(await client.callTool({ name: 'mem_save', arguments: { ...sessionless, project_key: ' ' } })).message).toBe('project_key is required');
+      expect(built.service.listProjects()).toEqual([]);
+    }, 'generic-client');
   });
 
   it('rejects typos, mistyped fields, omitted arguments, and unknown tools with envelopes', async () => {
