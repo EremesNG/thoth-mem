@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 
-import { normalizeAdapterEvent, normalizeNativePayload } from '../../src/integration/adapters/index.js';
+import { codexLifecycleSkipReason, normalizeAdapterEvent, normalizeNativePayload } from '../../src/integration/adapters/index.js';
 
 describe('native adapters', () => {
   it('maps each host to one host-neutral lifecycle contract and denies delegation', () => {
@@ -90,8 +90,34 @@ describe('native adapters', () => {
     expect(normalizeNativePayload('codex', { ...base, hook_event_name: 'PostCompact', turn_id: 'turn', compact_summary: 'must not harvest', summary: 'must not harvest' })).not.toHaveProperty('content');
   });
 
+  it('never maps ephemeral or subagent Codex threads to lifecycle operations', () => {
+    const root = { session_id: 'thread', transcript_path: 'C:/repo/.codex/rollout.jsonl', cwd: 'C:/repo' };
+    const events = [
+      { hook_event_name: 'SessionStart', source: 'startup' },
+      { hook_event_name: 'UserPromptSubmit', turn_id: 'turn-1', prompt: 'This is an app-generated request for a suggested next user message.' },
+      { hook_event_name: 'PreCompact', turn_id: 'turn-1', trigger: 'auto' },
+      { hook_event_name: 'PostCompact', turn_id: 'turn-1', trigger: 'auto' },
+      { hook_event_name: 'SessionEnd', reason: 'other' },
+    ];
+    for (const event of events) {
+      // Codex reports transcript_path null only when the thread has no rollout (ephemeral threads).
+      const ephemeral = { ...root, ...event, transcript_path: null };
+      expect(codexLifecycleSkipReason(ephemeral)).toBe('ephemeral');
+      expect(() => normalizeNativePayload('codex', ephemeral)).toThrow(/ephemeral/u);
+      expect(codexLifecycleSkipReason({ ...root, ...event })).toBeUndefined();
+    }
+    const delegated = { ...root, hook_event_name: 'UserPromptSubmit', turn_id: 'turn-1', prompt: 'delegated task', agent_id: 'agent-1', agent_type: 'worker' };
+    expect(codexLifecycleSkipReason(delegated)).toBe('delegated');
+    expect(() => normalizeNativePayload('codex', delegated)).toThrow(/delegated/u);
+    // Older Codex builds omitted the field entirely; absence is not an ephemeral signal.
+    const { transcript_path: _omitted, ...legacy } = { ...root, hook_event_name: 'UserPromptSubmit', turn_id: 'turn-1', prompt: 'root request' };
+    void _omitted;
+    expect(codexLifecycleSkipReason(legacy)).toBeUndefined();
+    expect(normalizeNativePayload('codex', legacy)).toMatchObject({ operation: 'capture_root', content: 'root request' });
+  });
+
   it('derives retry-stable Codex identity and degrades missing turn identity', () => {
-    const base = { hook_event_name: 'UserPromptSubmit', session_id: 'root', transcript_path: null, cwd: 'C:/repo', prompt: 'same request' };
+    const base = { hook_event_name: 'UserPromptSubmit', session_id: 'root', transcript_path: 'C:/repo/.codex/rollout.jsonl', cwd: 'C:/repo', prompt: 'same request' };
     const first = normalizeNativePayload('codex', { ...base, turn_id: 'turn-1' });
     const retry = normalizeNativePayload('codex', { ...base, turn_id: 'turn-1' });
     const nextTurn = normalizeNativePayload('codex', { ...base, turn_id: 'turn-2' });

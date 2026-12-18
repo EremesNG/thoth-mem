@@ -231,6 +231,43 @@ describe('public plugin runner', () => {
     }
   });
 
+  it.each([
+    ['an ephemeral app-generated suggestion thread', { transcript_path: null, prompt: 'This is an app-generated request for a suggested next user message. The user did not write this message.' }],
+    ['a subagent turn', { transcript_path: 'C:/repo/.codex/rollout.jsonl', agent_id: 'agent-1', agent_type: 'worker', prompt: 'Delegated task text.' }],
+  ] as const)('records nothing and stays silent for %s on Codex', (_label, extra) => {
+    const root = mkdtempSync(join(tmpdir(), 'thoth codex skipped thread '));
+    try {
+      const project = projectFixture(root);
+      mkdirSync(project.path, { recursive: true });
+      const command = createPackedRuntimeShim(root);
+      const configRoot = join(root, 'config');
+      const dataDir = join(root, 'shared data');
+      mkdirSync(join(configRoot, 'thoth-mem'), { recursive: true });
+      writeFileSync(join(configRoot, 'thoth-mem', 'config.json'), `${JSON.stringify({ version: 2, dataDir }, null, 2)}\n`);
+      const run = (payload: Record<string, unknown>) => spawnSync(process.execPath, [runner, '--harness', 'codex'], {
+        cwd: tmpdir(),
+        input: JSON.stringify({ session_id: 'skipped-thread', cwd: project.path, model: 'gpt', permission_mode: 'default', ...extra, ...payload }),
+        encoding: 'utf8',
+        env: { ...process.env, XDG_CONFIG_HOME: configRoot, THOTH_MEM_PUBLIC_NPX_COMMAND: command },
+        windowsHide: true,
+      });
+      for (const payload of [
+        { hook_event_name: 'SessionStart', source: 'startup' },
+        { hook_event_name: 'UserPromptSubmit', turn_id: 'turn-1' },
+        { hook_event_name: 'SessionEnd', reason: 'other' },
+      ]) {
+        const result = run(payload);
+        expect(result.status, result.stderr).toBe(0);
+        expect(result.stderr).toBe('');
+        expect(JSON.parse(result.stdout)).toEqual({});
+      }
+      // The runtime never opened the store, so no session, evidence, or summary exists.
+      expect(existsSync(join(dataDir, 'memory.sqlite'))).toBe(false);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
   it.each(['codex', 'claude'] as const)('rejects a child root identity that differs from the %s host payload', (harness) => {
     const root = mkdtempSync(join(tmpdir(), 'thoth public runner root mismatch '));
     try {
