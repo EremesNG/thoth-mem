@@ -347,3 +347,13 @@ Every input that reaches the server and fails schema validation (including omitt
 - **GIVEN** `mem_save` calls without `project_name`, with memory fields at the top level, and with `topic_key` at the top level, a `mem_recall` call with `limt`, and a `mem_get` call without arguments
 - **WHEN** each reaches the server through MCP or is forwarded by the Pi and OpenCode bridges
 - **THEN** each returns the `invalid_request` envelope naming the missing field or unknown key (with `memory.topic_key` suggested for `topic_key`), none persists any row, and none reports `tool_request_failed` or `-32602` text, while a scoped `mem_recall` with an over-long `correlation_id` still returns `correlation_id_too_long`
+
+### Requirement: The stdio Server MUST Serve Both Protocol Eras
+
+The stdio MCP server MUST serve clients that open with the 2025-era `initialize` handshake and clients that negotiate protocol revision 2026-07-28 from one tool registry, with the same server instructions, six tool definitions, and error envelopes in both eras, and `tools/call` results that differ only in generated identifiers, timestamps, and SDK-owned protocol metadata. Each connection MUST receive its own connection-session state in either era, and shutdown MUST finalize each generic connection session exactly once before the shared store closes. Pi and OpenCode bridges that launch the server as a child MUST keep the 2025 handshake and MUST NOT spawn an additional server process for protocol-version probing.
+
+#### Scenario: The stdio Server MUST Serve Both Protocol Eras
+
+- **GIVEN** the built server launched over stdio
+- **WHEN** one generic client connects with `initialize` and another pins 2026-07-28, each lists tools, saves a memory, sends an unknown key and an unknown tool, and closes stdin
+- **THEN** both receive identical tool definitions, instructions and error envelopes and equivalent save results (generated identifiers, timestamps and SDK-owned protocol metadata excepted), each save belongs to its own finalized `mcp` connection session, and each process exits 0 with empty stderr
