@@ -138,9 +138,11 @@ export function deriveSessionSummary(database: Database.Database, sessionId: str
     if (!content || supportIds.length === 0) continue;
     if (memory.kind === 'handoff' && memory.status === 'superseded') {
       // A closure is a completed claim only when the closure itself has in-session support.
+      // CROSS JOIN fixes the loop order: supersedes_id has no index, so a nested memories lookup
+      // would rescan the whole table for every session event.
       const closureRow = database.prepare(`
-        SELECT DISTINCT c.* FROM memories c JOIN memory_evidence me ON me.memory_id=c.id
-        JOIN session_events se ON se.evidence_id=me.evidence_id
+        SELECT DISTINCT c.* FROM memories c CROSS JOIN memory_evidence me ON me.memory_id=c.id
+        CROSS JOIN session_events se ON se.evidence_id=me.evidence_id
         WHERE c.supersedes_id=? AND c.topic_key=? AND c.kind<>'handoff'
           AND c.status IN ('current','superseded') AND se.session_id=? AND se.sequence<=?
         ORDER BY c.id LIMIT 1

@@ -2,10 +2,10 @@ import type { LifecycleResult } from '../../memory-core/contracts.js';
 import { TOOL_OUTPUT_MAX_CHARS } from '../../tools/bounded-json.js';
 import type { MemoryToolName } from '../../tools/index.js';
 import { parsePiExposure, resolvePiExposure, PI_MEMORY_GUIDELINE, PI_TOOL_CATALOG, PI_TOOL_NAMESPACE, type PiToolName, type PiToolExposure } from './tool-surface.js';
-import { createWorkspaceMcpClient, mcpToolErrorEnvelope, type WorkspaceMcpClient } from '../mcp-child-client.js';
+import { createWorkspaceMcpClient, mcpToolErrorEnvelope, safeErrorMessage, type WorkspaceMcpClient } from '../mcp-child-client.js';
 import { resolveLocalProjectIdentityAsync } from '../project-identity.js';
 import { recoveryWithProvenance, type RecoveryBlock } from '../recovery.js';
-import { createPiMcpClient, PiMcpStartupTimeoutError, type PiMcpClient, type PiMcpClientOptions } from './mcp-client.js';
+import { createPiMcpClient, PI_MCP_ERROR_PREFIX, PiMcpStartupTimeoutError, type PiMcpClient, type PiMcpClientOptions } from './mcp-client.js';
 import { createToolRenderers } from './render.js';
 import {
   createPiLifecycleState,
@@ -93,6 +93,12 @@ function lifecycleArguments(input: ReturnType<typeof piSessionStartInput>): Reco
   };
 }
 
+function lifecycleFailureReason(error: unknown): string {
+  const message = error instanceof Error ? error.message : String(error);
+  const prefix = `${PI_MCP_ERROR_PREFIX}: `;
+  return safeErrorMessage(message.startsWith(prefix) ? message.slice(prefix.length) : message, 200) || 'unknown error';
+}
+
 function hasRecoverySinceCompaction(context: PiExtensionContext): boolean {
   const branch = context.sessionManager.getBranch();
   for (let index = branch.length - 1; index >= 0; index -= 1) {
@@ -106,14 +112,14 @@ function hasRecoverySinceCompaction(context: PiExtensionContext): boolean {
 export function createPiExtension(options: PiExtensionOptions = {}): (pi: PiExtensionApi) => void {
   return (pi) => {
     let startupTimeoutWarned = false;
-    const report = (code: string, context?: PiExtensionContext): void => {
+    const report = (code: string, context?: PiExtensionContext, detail?: string): void => {
       try { options.onDiagnostic?.(code); } catch { /* diagnostics must not affect Pi */ }
       const startupTimeout = code === 'pi_mcp_startup_timeout';
       if (startupTimeout) {
         if (!context?.ui || startupTimeoutWarned) return;
         startupTimeoutWarned = true;
       }
-      const message = `thoth-mem degraded: ${code}${startupTimeout ? ' — the memory server did not start in time; if memory stays unavailable, run `thoth-mem migrate`' : ''}`;
+      const message = `thoth-mem degraded: ${code}${startupTimeout ? ' — the memory server did not start in time; if memory stays unavailable, run `thoth-mem migrate`' : ''}${detail ? ` (${detail})` : ''}`;
       try { context?.ui?.notify(message, 'warning'); } catch { /* UI is optional */ }
     };
     const createBridge = (): WorkspaceMcpClient => {
@@ -144,9 +150,16 @@ export function createPiExtension(options: PiExtensionOptions = {}): (pi: PiExte
     const dispatch = async (input: ReturnType<typeof piSessionStartInput>, context?: PiExtensionContext, target = bridge): Promise<LifecycleResult | undefined> => {
       try {
         const result = await target.callTool(input.project.key, 'mem_session', lifecycleArguments(input));
-        if (result.isError === true) throw new Error('Lifecycle request failed');
+        if (result.isError === true) {
+          const error = mcpToolErrorEnvelope(result)?.error;
+          throw new Error(error ? `${error.code}: ${error.message}` : 'memory tool returned an error');
+        }
         return lifecycleResult(result);
-      } catch (error) { report(error instanceof PiMcpStartupTimeoutError ? 'pi_mcp_startup_timeout' : 'pi_lifecycle_request_failed', context); return undefined; }
+      } catch (error) {
+        if (error instanceof PiMcpStartupTimeoutError) report('pi_mcp_startup_timeout', context);
+        else report('pi_lifecycle_request_failed', context, `${input.operation}: ${lifecycleFailureReason(error)}`);
+        return undefined;
+      }
     };
 
     const exposures = new Map<PiToolName, PiToolExposure>();

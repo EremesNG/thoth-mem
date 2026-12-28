@@ -1,9 +1,14 @@
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+
+import Database from 'better-sqlite3';
 import { describe, expect, it } from 'vitest';
 
 import type { MemoryKind, SessionSummaryInput } from '../../src/memory-core/contracts.js';
 import { MemoryService } from '../../src/memory-core/service.js';
 import { canonicalizeSessionSummary } from '../../src/memory-core/session-summaries.js';
-import { parseHostCompactionClaims } from '../../src/memory-core/session-summary-derivation.js';
+import { deriveSessionSummary, parseHostCompactionClaims } from '../../src/memory-core/session-summary-derivation.js';
 
 describe('host compaction claims', () => {
   it('parses Pi split-turn compaction with one Goal objective and one deduplicated changed surface', () => {
@@ -436,6 +441,32 @@ describe('deterministic session summary derivation', () => {
         expect.objectContaining({ kind: 'completed', content: 'Native SQLite: Node owns the native driver.', outcome: 'failed', supportIds: saved.map((result) => result.evidence.id).sort().slice(0, 16) }),
       ]);
     } finally { service.close(); }
+  });
+
+  it('scans memories at most once per closed handoff instead of once per session event', () => {
+    const root = mkdtempSync(join(tmpdir(), 'thoth-closure-plan-'));
+    const databasePath = join(root, 'memory.sqlite');
+    const service = new MemoryService({ databasePath });
+    const project = { key: 'repo:closure-plan', name: 'closure-plan' };
+    const session = { harness: 'pi' as const, rootSessionKey: 'root' };
+    let database: Database.Database | undefined;
+    try {
+      service.save({ project, session, evidence: { kind: 'handoff', content: 'Plan.' }, memory: { kind: 'handoff', title: 'Plan', content: 'Plan.', topicKey: 'work' } });
+      const closure = service.save({ project, session, evidence: { kind: 'explicit_save', content: 'Done.' }, memory: { kind: 'decision', title: 'Done', content: 'Result: Shipped.', topicKey: 'work' } });
+      const reader = database = new Database(databasePath, { readonly: true });
+      const statements: string[] = [];
+      const recorder = { prepare: (sql: string) => { statements.push(sql); return reader.prepare(sql); } } as unknown as Database.Database;
+      expect(deriveSessionSummary(recorder, closure.sessionId!, 2)?.claims).toContainEqual(expect.objectContaining({ kind: 'completed', content: 'Done: Shipped.' }));
+      const closureSql = statements.filter((sql) => sql.includes('c.supersedes_id=?'));
+      expect(closureSql).toHaveLength(1);
+      const plan = reader.prepare(`EXPLAIN QUERY PLAN ${closureSql[0]}`).all('memory', 'work', closure.sessionId, 2) as Array<{ detail: string }>;
+      // The unindexed memories lookup must be the outer loop; nested, it repeats for every session event.
+      expect(plan[0]!.detail).toMatch(/^(?:SCAN|SEARCH) c\b/u);
+    } finally {
+      database?.close();
+      service.close();
+      rmSync(root, { recursive: true, force: true });
+    }
   });
 
   it('keeps replacement handoffs open rather than treating them as closures', () => {

@@ -86,8 +86,13 @@ export function createWorkspaceMcpClient(createClient: (projectKey: string | und
   };
 }
 
-function boundErrorMessage(message: string): string {
-  return Array.from(message).slice(0, 300).join('');
+function boundErrorMessage(message: string, maxCodePoints = 300): string {
+  return Array.from(message).slice(0, maxCodePoints).join('');
+}
+
+/** Normalize controls before credential redaction, then bound the result. */
+export function safeErrorMessage(message: string, maxCodePoints?: number): string {
+  return boundErrorMessage(sanitizePrivateContent(message.replace(/[\p{Cc}\p{Bidi_Control}]/gu, ' ')).trimStart(), maxCodePoints).trimEnd();
 }
 
 function asRecord(value: unknown): Record<string, unknown> | undefined {
@@ -103,10 +108,10 @@ export function mcpToolErrorEnvelope(result: Record<string, unknown>) {
   const { code, message, retryable } = error;
   if (typeof code !== 'string' || !/^[A-Za-z0-9_.-]{1,100}$/u.test(code)
     || typeof message !== 'string' || typeof retryable !== 'boolean') return undefined;
-  // Keep the fixed admission messages. Normalize controls before credential redaction.
+  // Keep the fixed admission messages.
   const safeMessage = code === 'project_not_found' || code === 'project_mismatch'
     ? new ProjectAdmissionError(code).message
-    : boundErrorMessage(sanitizePrivateContent(message.replace(/[\p{Cc}\p{Bidi_Control}]/gu, ' ')).trimStart()).trimEnd();
+    : safeErrorMessage(message);
   return { schema: payload.schema, error: { code, message: safeMessage || 'Memory tool returned an error.', retryable } };
 }
 
