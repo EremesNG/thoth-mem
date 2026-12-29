@@ -720,7 +720,30 @@ describe('Pi native extension', () => {
     await handlers.get('session_shutdown')!({ reason: 'reload' }, context);
   });
 
-  it('keeps repeated generic lifecycle warnings and tool failure diagnostics unchanged', async () => {
+  it.each([
+    ['a thrown failure', () => { throw new Error('thoth-mem Pi bridge failed: request timed out'); }, 'request timed out'],
+    ['a server error envelope', () => ({ isError: true, structuredContent: { schema: 'thoth-mem.mcp.error', error: { code: 'invalid_request', message: 'database is locked', retryable: false } } }), 'invalid_request: database is locked'],
+    ['an unstructured error result', () => ({ isError: true }), 'memory tool returned an error'],
+    ['credentials, control characters and long text', () => { throw new Error(`password=supersecretvalue\n\u202e${'🙂'.repeat(500)}`); }, `password=[REDACTED]  ${'🙂'.repeat(179)}`],
+  ])('names the failed operation and its bounded reason for %s', async (_label, respond, reason) => {
+    const cwd = mkdtempSync(join(tmpdir(), 'thoth-pi-lifecycle-reason-')); roots.push(cwd);
+    const handlers = new Map<string, (event: Record<string, unknown>, context: Record<string, unknown>) => Promise<unknown> | unknown>();
+    const notify = vi.fn();
+    const diagnostics: string[] = [];
+    const client: PiMcpClient = {
+      callTool: async (_name, args) => args.operation === 'checkpoint_pre_compact' ? respond() : { structuredContent: { data: { outcome: 'degraded' } } },
+      close: async () => undefined,
+    };
+    createPiExtension({ client, onDiagnostic: (code) => diagnostics.push(code) })({ registerTool: () => undefined, on: (name, handler) => handlers.set(name, handler) });
+    const context = { cwd, sessionManager: { getSessionId: () => 'session-1', getLeafId: () => 'leaf-1' }, ui: { notify } };
+    await handlers.get('session_start')!({}, context);
+    await handlers.get('session_before_compact')!({ reason: 'threshold', preparation: { firstKeptEntryId: 'entry-1' } }, context);
+    expect(notify.mock.calls).toEqual([[`thoth-mem degraded: pi_lifecycle_request_failed (checkpoint_pre_compact: ${reason})`, 'warning']]);
+    expect(diagnostics).toEqual(['pi_lifecycle_request_failed']);
+    await handlers.get('session_shutdown')!({ reason: 'reload' }, context);
+  });
+
+  it('keeps repeated generic lifecycle warnings and tool failure diagnostics', async () => {
     const cwd = mkdtempSync(join(tmpdir(), 'thoth-pi-generic-fault-')); roots.push(cwd);
     const tools: PiToolDefinition[] = [];
     const handlers = new Map<string, (event: Record<string, unknown>, context: Record<string, unknown>) => Promise<unknown> | unknown>();
@@ -737,7 +760,7 @@ describe('Pi native extension', () => {
     await handlers.get('before_agent_start')!({ systemPromptOptions: { sections: {} } }, context);
     await handlers.get('before_agent_start')!({}, context);
     await expect(tools[0]!.execute('call', {}, undefined, undefined, context)).rejects.toThrow('request timed out');
-    expect(notify.mock.calls).toEqual(Array.from({ length: 4 }, () => ['thoth-mem degraded: pi_lifecycle_request_failed', 'warning']));
+    expect(notify.mock.calls).toEqual(['enroll', 'recover', 'capture_root', 'recover'].map((operation) => [`thoth-mem degraded: pi_lifecycle_request_failed (${operation}: request timed out)`, 'warning']));
     expect(diagnostics).toEqual([...Array<string>(4).fill('pi_lifecycle_request_failed'), 'pi_tool_request_failed']);
     await handlers.get('session_shutdown')!({ reason: 'reload' }, context);
   });

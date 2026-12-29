@@ -266,7 +266,7 @@ The importer fingerprints its inputs, creates a verified backup and isolated can
 
 If memory stays unavailable after an upgrade, look for these host diagnostics:
 
-- **Pi:** `` thoth-mem degraded: pi_mcp_startup_timeout — the memory server did not start in time; if memory stays unavailable, run `thoth-mem migrate` `` (at most once per session). Other failures retain codes such as `pi_lifecycle_request_failed`.
+- **Pi:** `` thoth-mem degraded: pi_mcp_startup_timeout — the memory server did not start in time; if memory stays unavailable, run `thoth-mem migrate` `` (at most once per session). Other lifecycle failures name the operation and the reason, such as `pi_lifecycle_request_failed (checkpoint_pre_compact: request timed out)`; Pi continues without that memory step.
 - **OpenCode logs:** `[thoth-mem] OpenCode bridge degraded: <code>`, where `<code>` is `opencode_mcp_startup_timeout`, `opencode_mcp_request_failed`, or `lifecycle_request_failed_or_timed_out`. A timeout alone does not mean a migration is pending; if memory stays unavailable, run `thoth-mem migrate`.
 - **Codex / Claude Code hook stderr:** `thoth-mem public plugin: Lifecycle failed: SQLite migration revision A→B failed: …`, including the observed failure and the `thoth-mem migrate` recommendation.
 

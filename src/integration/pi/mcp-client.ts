@@ -6,6 +6,8 @@ import { createMcpChildClient, McpChildStartupTimeoutError, type McpChildClient,
 export type PiMcpConnection = McpChildConnection;
 export type PiMcpClient = McpChildClient;
 
+export const PI_MCP_ERROR_PREFIX = 'thoth-mem Pi bridge failed';
+
 export class PiMcpStartupTimeoutError extends McpChildStartupTimeoutError {
   constructor(message = 'memory server startup timed out') {
     super(message);
@@ -39,7 +41,7 @@ export function createPiMcpClient(options: PiMcpClientOptions = {}, workspacePro
     clientIdentity: { name: 'thoth-mem-pi', version: '1' },
     nativeHost: 'pi',
     label: 'Pi MCP',
-    errorPrefix: 'thoth-mem Pi bridge failed',
+    errorPrefix: PI_MCP_ERROR_PREFIX,
     diagnosticPrefix: 'pi_mcp',
     startupTimeoutError: (message) => new PiMcpStartupTimeoutError(message),
   });
