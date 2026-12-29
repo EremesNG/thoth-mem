@@ -6,7 +6,7 @@ import { isAbsolute, join, relative, resolve } from 'node:path';
 import Database from 'better-sqlite3';
 
 import { loadRuntimeConfig } from './config/runtime.js';
-import { normalizeAdapterEvent, normalizeNativePayload, type AdapterEvent } from './integration/adapters/index.js';
+import { codexLifecycleSkipReason, normalizeAdapterEvent, normalizeNativePayload, type AdapterEvent } from './integration/adapters/index.js';
 import { LegacyImportFailure, applyLegacyImport, findCommittedLegacyImport, parseImportPlan, parseMappingManifest, planLegacyImport } from './memory-core/import/legacy-v1.js';
 import { MemoryService, projectSelectorExists, validateProjectRenameInput, validateProjectSelector } from './memory-core/service.js';
 import { SQLITE_SCHEMA_REVISION, type MigrationReport } from './memory-core/sqlite/migrations.js';
@@ -383,6 +383,12 @@ export async function runCli(args: string[]): Promise<number> {
       const event = JSON.parse(readFileSync(0, 'utf8')) as AdapterEvent;
       const nativeHarness = value(args, '--harness');
       if (nativeHarness !== undefined && nativeHarness !== 'opencode' && nativeHarness !== 'codex' && nativeHarness !== 'claude') throw new Error('Unsupported native lifecycle harness');
+      const skipped = nativeHarness === 'codex' ? codexLifecycleSkipReason(event) : undefined;
+      if (skipped) {
+        // Ephemeral and subagent Codex threads are not root sessions; answer without opening the store.
+        process.stdout.write(`${JSON.stringify({ schema: 'thoth-mem.lifecycle.skipped', reason: skipped })}\n`);
+        return 0;
+      }
       const dataDir = loadRuntimeConfig({ explicitDataDir: value(args, '--data-dir') }).dataDir;
       mkdirSync(dataDir, { recursive: true });
       const service = new MemoryService({ databasePath: join(dataDir, 'memory.sqlite') });
