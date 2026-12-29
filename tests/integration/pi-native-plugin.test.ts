@@ -22,6 +22,9 @@ type PiApi = Parameters<ReturnType<typeof createPiExtension>>[0];
 type PiToolDefinition = Parameters<PiApi['registerTool']>[0];
 
 const STARTUP_TIMEOUT_WARNING = 'thoth-mem degraded: pi_mcp_startup_timeout — the memory server did not start in time; if memory stays unavailable, run `thoth-mem migrate`';
+// session_start returns before recovery; extension input waits for the pending start and captures nothing.
+const WAIT_FOR_START = { source: 'extension', text: '' };
+
 const roots: string[] = [];
 afterEach(() => { for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true }); });
 
@@ -80,7 +83,9 @@ describe('Pi native extension', () => {
     const start = vi.spyOn(StdioClientTransport.prototype, 'start');
     try {
       await pi.event('session_start');
+      await pi.event('input', WAIT_FOR_START);
       await pi.event('session_start', { reason: 'resume' });
+      await pi.event('input', WAIT_FOR_START);
       expect(start).toHaveBeenCalledTimes(1);
       await pi.event('input', { source: 'interactive', text: 'Capture verified path workspace state before Git initialization.' });
       execFileSync('git', ['-C', cwd, 'init'], { stdio: 'pipe', windowsHide: true });
@@ -123,6 +128,7 @@ describe('Pi native extension', () => {
     if (reason === 'reload') pi.context.sessionManager.getBranch = () => { throw new Error('branch unavailable'); };
     try {
       await pi.event('session_start', { reason });
+      await pi.event('input', WAIT_FOR_START);
       expect(pi.diagnostic.mock.calls).toEqual([['pi_session_start_failed']]);
       expect(await pi.event('before_agent_start')).toBeUndefined();
       await expect.soft(pi.save('foreign')).rejects.toMatchObject(mismatch);
@@ -197,6 +203,7 @@ describe('Pi native extension', () => {
     const prompt = { systemPromptOptions: { sections } };
     try {
       await handlers.get('session_start')!({ reason }, context);
+      await handlers.get('input')!(WAIT_FOR_START, context);
       const block = results.at(-1)!.recovery!.context;
       expect(await handlers.get('before_agent_start')!(prompt, context)).toEqual({ message: { customType: 'thoth-mem-recovery', content: block, display: false } });
       expect(await handlers.get('before_agent_start')!(prompt, context)).toBeUndefined();
@@ -271,6 +278,7 @@ describe('Pi native extension', () => {
     const context = { cwd, sessionManager: { getSessionId: () => 'root', getLeafId: () => 'leaf', getBranch: () => [] } };
     try {
       await handlers.get('session_start')!({ reason: 'startup' }, context);
+      await handlers.get('input')!(WAIT_FOR_START, context);
       if (boundary === 'compact') {
         await handlers.get('before_agent_start')!({}, context);
         unavailable = true;
@@ -341,6 +349,7 @@ describe('Pi native extension', () => {
     createPiExtension({ client: { callTool, close: async () => undefined } })({ registerTool: () => undefined, on: (name, handler) => handlers.set(name, handler) });
     const context = { cwd, sessionManager: { getSessionId: () => root, getLeafId: () => 'leaf', getBranch: () => [] } };
     await handlers.get('session_start')!({ reason: 'startup' }, context);
+    await handlers.get('input')!(WAIT_FOR_START, context);
     const initialCalls = callTool.mock.calls.length;
     for (let index = 0; index < 2; index += 1) {
       expect(await handlers.get('before_agent_start')!({ systemPromptOptions: { promptGuidelines: [] } }, context)).toBeUndefined();

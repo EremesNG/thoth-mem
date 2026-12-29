@@ -116,6 +116,8 @@ The Pi extension maps documented events as follows:
 | `session_compact_failed` / `agent_settled` | Emit bounded degradation when needed; preserve safe recovery and never finalize. |
 | `session_shutdown` | Finalize for quit/session replacement, skip finalization on hot reload, and close the owned MCP child in every case. |
 
+Pi awaits every `session_start` handler before it accepts input, so the handler returns immediately and identity resolution, MCP startup, enroll, and recover finish in the background. `input`, `before_agent_start`, and both compaction hooks wait for that pending start, which keeps enroll → recover → capture order and first-prompt delivery. Tools and `session_shutdown` wait only for identity; a shutdown during a pending start closes the child without a degradation warning.
+
 Each `session_start` creates a random UUID nonce in the per-run lifecycle state.
 Enroll, recover (including pending-delivery retries), and finalize keys include
 it: they are stable within one run but distinct across runs of the same root.
