@@ -243,8 +243,10 @@ try {
       fail(child.error?.message ?? child.stderr ?? `runtime exited ${child.status}`);
     } else {
       const lifecycle = JSON.parse(child.stdout);
-      if (lifecycle?.schema !== 'thoth-mem.lifecycle' || !lifecycle.data) throw new Error('runtime returned an invalid lifecycle result');
-      process.stdout.write(JSON.stringify(renderHostOutput(payload, lifecycle)));
+      // Ephemeral and subagent Codex threads are skipped by the runtime: no memory, no context.
+      if (harness === 'codex' && lifecycle?.schema === 'thoth-mem.lifecycle.skipped') process.stdout.write('{}');
+      else if (lifecycle?.schema !== 'thoth-mem.lifecycle' || !lifecycle.data) throw new Error('runtime returned an invalid lifecycle result');
+      else process.stdout.write(JSON.stringify(renderHostOutput(payload, lifecycle)));
     }
   }
 } catch (error) {

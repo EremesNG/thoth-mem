@@ -42,6 +42,21 @@ export function normalizeAdapterEvent(event: AdapterEvent): LifecycleInput {
   return { operation, harness: event.harness, project: { key: event.projectKey, name: event.projectName }, rootSessionKey: event.rootSessionKey, eventKey: event.eventKey, ...(content ? { content } : {}), ...(summary ? { summary } : {}) };
 }
 
+export type CodexLifecycleSkipReason = 'ephemeral' | 'delegated';
+
+/**
+ * Codex threads that must never reach the ledger. Codex sends `transcript_path: null` only when a
+ * thread has no rollout, i.e. an in-memory ephemeral thread such as the desktop app's generated
+ * next-message suggestion; subagent turns carry `agent_id`. An absent field is not a signal.
+ */
+export function codexLifecycleSkipReason(value: unknown): CodexLifecycleSkipReason | undefined {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return undefined;
+  const payload = value as Record<string, unknown>;
+  if (payload.agent_id !== undefined) return 'delegated';
+  if (payload.transcript_path === null) return 'ephemeral';
+  return undefined;
+}
+
 export function normalizeNativePayload(harness: NativeHarness, value: unknown): LifecycleInput {
   const payload = object(value, harness);
   if (harness === 'opencode') {
@@ -59,6 +74,8 @@ export function normalizeNativePayload(harness: NativeHarness, value: unknown): 
   }
   const event = required(payload.hook_event_name, 'event'); const rootSessionKey = required(payload.session_id, 'root session'); const directory = required(payload.cwd, 'project');
   if (harness === 'codex') {
+    const skip = codexLifecycleSkipReason(payload);
+    if (skip) throw new Error(`Codex ${skip} threads are not recorded`);
     let operation: LifecycleInput['operation'];
     let stablePart: string | undefined;
     if (event === 'SessionStart') {
