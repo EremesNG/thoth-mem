@@ -173,12 +173,85 @@ function piHandlers(options: Parameters<typeof createPiExtension>[0]) {
   return { event: (name: string, context: PiContext, payload = {}) => handlers.get(name)!(payload, context), tools };
 }
 
+// session_start returns before recovery; extension input waits for the pending start and captures nothing.
+const WAIT_FOR_START = { source: 'extension', text: '' };
+
 function pauseIdentityLookup() {
   const ready = Promise.withResolvers<Awaited<ReturnType<typeof resolveLocalProjectIdentityAsync>>>();
   const started = Promise.withResolvers<void>();
   asyncIdentitySpy.mockImplementationOnce(() => { started.resolve(); return ready.promise; });
   return { started: started.promise, release: (key: string) => ready.resolve({ key, name: 'test', aliases: [] }) };
 }
+
+describe('Pi background session start', () => {
+  const block = (key: string) => ({ structuredContent: { data: { outcome: 'degraded', key } } });
+
+  function heldStart(held: 'enroll' | 'recover') {
+    const calls: unknown[] = [];
+    const diagnostics: string[] = [];
+    const notify = vi.fn();
+    const reached = Promise.withResolvers<void>();
+    const response = Promise.withResolvers<Record<string, unknown>>();
+    const pi = piHandlers({ onDiagnostic: (code) => diagnostics.push(code), client: {
+      callTool: async (_name, args) => {
+        calls.push(args.operation);
+        if (args.operation !== held) return block(String(args.operation));
+        reached.resolve();
+        return response.promise;
+      },
+      close: async () => { response.reject(new Error('Memory bridge is closed')); },
+    } });
+    const context = { ...piContext('root'), ui: { notify } };
+    return { ...pi, calls, diagnostics, notify, context, reached: reached.promise, release: () => response.resolve(block(held)) };
+  }
+
+  const pending = async (value: unknown) => {
+    const marker = Symbol('pending');
+    return await Promise.race([value, new Promise((resolve) => { setTimeout(() => resolve(marker), 25); })]) === marker;
+  };
+
+  it('returns before recovery finishes and holds the first prompt until it is ready', async () => {
+    const { event: emit, calls, context, reached, release } = heldStart('recover');
+    expect(await pending(emit('session_start', context, { reason: 'startup' }))).toBe(false);
+    await reached;
+    const input = emit('input', context, { source: 'interactive', text: 'typed while memory was loading' });
+    const prompt = emit('before_agent_start', context);
+    expect(await pending(input)).toBe(true);
+    expect(await pending(prompt)).toBe(true);
+    expect(calls).toEqual(['enroll', 'recover']);
+    release();
+    expect(await input).toEqual({ action: 'continue' });
+    expect(await prompt).toMatchObject({ message: { customType: 'thoth-mem-recovery', content: expect.stringContaining('root_session_id=root;') } });
+    expect(calls).toEqual(['enroll', 'recover', 'capture_root']);
+    await emit('session_shutdown', context, { reason: 'reload' });
+  });
+
+  it('keeps compaction events behind a pending start', async () => {
+    const { event: emit, calls, context, reached, release } = heldStart('recover');
+    await emit('session_start', context, { reason: 'resume' });
+    await reached;
+    const before = emit('session_before_compact', context, { reason: 'manual' });
+    const after = emit('session_compact', context, { compactionEntry: { id: 'compact-1' } });
+    expect(await pending(before)).toBe(true);
+    expect(calls).toEqual(['enroll', 'recover']);
+    release();
+    await Promise.all([before, after]);
+    expect(calls).toEqual(['enroll', 'recover', 'checkpoint_pre_compact', 'guide_post_compact']);
+    await emit('session_shutdown', context, { reason: 'reload' });
+  });
+
+  it.each(['enroll', 'recover'] as const)('shuts down during a pending %s without waiting for it or warning', async (held) => {
+    const { event: emit, calls, diagnostics, notify, context, reached } = heldStart(held);
+    await emit('session_start', context, { reason: 'startup' });
+    await reached;
+    const prompt = emit('before_agent_start', context);
+    expect(await pending(emit('session_shutdown', context, { reason: 'reload' }))).toBe(false);
+    expect(await prompt).toBeUndefined();
+    expect(calls).toEqual(held === 'enroll' ? ['enroll'] : ['enroll', 'recover']);
+    expect(diagnostics).toEqual([]);
+    expect(notify).not.toHaveBeenCalled();
+  });
+});
 
 describe('Pi session_start identity resolution', () => {
   it.each([
@@ -202,6 +275,7 @@ describe('Pi session_start identity resolution', () => {
     await emit('session_start', newContext);
     lookup.release('path:old');
     await oldStart;
+    await emit('input', newContext, WAIT_FOR_START);
 
     expect(await stale).toEqual(event === 'input' ? { action: 'continue' } : undefined);
     expect.soft(close).not.toHaveBeenCalled();
@@ -271,8 +345,8 @@ describe('Pi session_start identity resolution', () => {
 
     let ticks = 0;
     let settled = false;
-    const start = Promise.resolve(emit('session_start', context, { reason: 'startup' })).finally(() => { settled = true; });
-    const input = emit('input', context, { source: 'interactive', text: 'arrived while identity was pending' });
+    const start = emit('session_start', context, { reason: 'startup' });
+    const input = Promise.resolve(emit('input', context, { source: 'interactive', text: 'arrived while identity was pending' })).finally(() => { settled = true; });
     while (!settled) {
       await new Promise<void>((resolve) => setImmediate(resolve));
       ticks += 1;
@@ -283,9 +357,7 @@ describe('Pi session_start identity resolution', () => {
     expect(ticks).toBeGreaterThan(1);
     expect(spawnSyncSpy).not.toHaveBeenCalled();
     expect(spawnSpy.mock.calls.some(([file]) => file === 'git')).toBe(true);
-    const operations = calls.map(({ operation }) => operation);
-    expect(operations[0]).toBe('enroll');
-    expect([...operations].sort()).toEqual(['capture_root', 'enroll', 'recover']);
+    expect(calls.map(({ operation }) => operation)).toEqual(['enroll', 'recover', 'capture_root']);
     expect(calls.every(({ project_key: key }) => key === expectedKey)).toBe(true);
   });
 });

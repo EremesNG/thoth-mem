@@ -136,6 +136,9 @@ export function createPiExtension(options: PiExtensionOptions = {}): (pi: PiExte
     // Waiters belong to the start they observed. If superseded, lifecycle hooks
     // skip memory work (input still continues) and leave the successor untouched.
     let identityReady: Promise<void> = Promise.resolve();
+    // Pi awaits session_start before it is usable, so enrollment and recovery finish in the
+    // background. Hooks that depend on their order or result await startReady instead.
+    let startReady: Promise<void> = Promise.resolve();
     let starts = 0;
 
     const workspaceDiagnostic = async (run: PiLifecycleState | undefined, context?: PiExtensionContext): Promise<string | undefined> => {
@@ -147,7 +150,7 @@ export function createPiExtension(options: PiExtensionOptions = {}): (pi: PiExte
       return 'pi_workspace_project_drift';
     };
 
-    const dispatch = async (input: ReturnType<typeof piSessionStartInput>, context?: PiExtensionContext, target = bridge): Promise<LifecycleResult | undefined> => {
+    const dispatch = async (input: ReturnType<typeof piSessionStartInput>, context?: PiExtensionContext, target = bridge, isCurrent = (): boolean => true): Promise<LifecycleResult | undefined> => {
       try {
         const result = await target.callTool(input.project.key, 'mem_session', lifecycleArguments(input));
         if (result.isError === true) {
@@ -156,6 +159,8 @@ export function createPiExtension(options: PiExtensionOptions = {}): (pi: PiExte
         }
         return lifecycleResult(result);
       } catch (error) {
+        // A shutdown closes the bridge under a pending start; that is not a degradation.
+        if (!isCurrent()) return undefined;
         if (error instanceof PiMcpStartupTimeoutError) report('pi_mcp_startup_timeout', context);
         else report('pi_lifecycle_request_failed', context, `${input.operation}: ${lifecycleFailureReason(error)}`);
         return undefined;
@@ -233,14 +238,9 @@ export function createPiExtension(options: PiExtensionOptions = {}): (pi: PiExte
       if (current.size !== next.size || [...next].some((name) => !current.has(name))) pi.setActiveTools?.([...next]);
     };
 
-    pi.on('session_start', async (event, context) => {
-      exposureWarned = false;
-      workspaceWarned = false;
-      reconcileExposure(context);
+    const startSession = async (event: Record<string, unknown>, context: PiExtensionContext, markIdentityReady: () => void): Promise<void> => {
       const previousRun = state;
       const start = ++starts;
-      let markIdentityReady!: () => void;
-      identityReady = new Promise<void>((resolve) => { markIdentityReady = resolve; });
       let run: PiLifecycleState | undefined;
       try {
         // Git identity resolves off the event loop; later events await identityReady instead.
@@ -252,11 +252,12 @@ export function createPiExtension(options: PiExtensionOptions = {}): (pi: PiExte
         delivery = undefined;
         retryAttempt = 0;
         markIdentityReady();
+        const isCurrent = (): boolean => start === starts && state === run;
         const reason = typeof event.reason === 'string' ? event.reason : 'startup';
-        await dispatch(piSessionStartInput(run, reason), context);
-        if (start !== starts || state !== run) return;
-        const recovered = await dispatch(piRecoveryInput(run, 'start'), context);
-        if (start !== starts || state !== run) return;
+        await dispatch(piSessionStartInput(run, reason), context, bridge, isCurrent);
+        if (!isCurrent()) return;
+        const recovered = await dispatch(piRecoveryInput(run, 'start'), context, bridge, isCurrent);
+        if (!isCurrent()) return;
         const recovery = reason === 'reload' && hasRecoverySinceCompaction(context)
           ? undefined
           : recoveryWithProvenance(recovered, run.rootSessionKey, run.project, 'pi');
@@ -270,10 +271,18 @@ export function createPiExtension(options: PiExtensionOptions = {}): (pi: PiExte
         }
         report('pi_session_start_failed', context);
       } finally { markIdentityReady(); }
+    };
+    pi.on('session_start', async (event, context) => {
+      exposureWarned = false;
+      workspaceWarned = false;
+      reconcileExposure(context);
+      let markIdentityReady!: () => void;
+      identityReady = new Promise<void>((resolve) => { markIdentityReady = resolve; });
+      startReady = startSession(event, context, markIdentityReady);
     });
     pi.on('input', async (event, context) => {
       const start = starts;
-      await identityReady;
+      await startReady;
       if (start !== starts || !state) return { action: 'continue' };
       try {
         const mapped = piInputCapture(state, context, {
@@ -288,7 +297,7 @@ export function createPiExtension(options: PiExtensionOptions = {}): (pi: PiExte
     pi.on('before_agent_start', async (event, context) => {
       const start = starts;
       reconcileExposure(context);
-      await identityReady;
+      await startReady;
       if (start !== starts) return undefined;
       const promptOptions = asRecord(event.systemPromptOptions);
       if (promptOptions) {
@@ -313,7 +322,7 @@ export function createPiExtension(options: PiExtensionOptions = {}): (pi: PiExte
     });
     pi.on('session_before_compact', async (event, context) => {
       const start = starts;
-      await identityReady;
+      await startReady;
       if (start !== starts || !state) return;
       try {
         const preparation = asRecord(event.preparation) ?? {};
@@ -322,7 +331,7 @@ export function createPiExtension(options: PiExtensionOptions = {}): (pi: PiExte
     });
     pi.on('session_compact', async (event, context) => {
       const start = starts;
-      await identityReady;
+      await startReady;
       const run = state;
       if (start !== starts || !run) return;
       delivery = undefined;
