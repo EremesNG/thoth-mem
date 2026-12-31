@@ -171,6 +171,12 @@ describe('shared owned MCP client', () => {
     await expect(oversized.callTool('mem_get', {})).rejects.toThrow(/output limit/u);
     const timed = createPiMcpClient({ connect, timeoutMs: 10, maxOutputBytes: 256 });
     await expect(timed.callTool('mem_get', {})).rejects.toThrow(/timed out/u);
+
+    const slow = { callTool: async () => { await new Promise((resolve) => setTimeout(resolve, 50)); return { content: [], structuredContent: { ok: true } }; }, close: async () => undefined };
+    const extended = createPiMcpClient({ connect: async () => slow, timeoutMs: 10 });
+    await expect(extended.callTool('mem_get', {}, undefined, 5_000)).resolves.toMatchObject({ structuredContent: { ok: true } });
+    await expect(extended.callTool('mem_get', {})).rejects.toThrow(/timed out/u);
+    await extended.close();
   });
 
   it('does not launch an abandoned retry while the previous child is still closing', async () => {

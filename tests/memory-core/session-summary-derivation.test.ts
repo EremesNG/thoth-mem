@@ -443,7 +443,7 @@ describe('deterministic session summary derivation', () => {
     } finally { service.close(); }
   });
 
-  it('scans memories at most once per closed handoff instead of once per session event', () => {
+  it('reads memories once and only by id, never by scanning other sessions', () => {
     const root = mkdtempSync(join(tmpdir(), 'thoth-closure-plan-'));
     const databasePath = join(root, 'memory.sqlite');
     const service = new MemoryService({ databasePath });
@@ -457,11 +457,11 @@ describe('deterministic session summary derivation', () => {
       const statements: string[] = [];
       const recorder = { prepare: (sql: string) => { statements.push(sql); return reader.prepare(sql); } } as unknown as Database.Database;
       expect(deriveSessionSummary(recorder, closure.sessionId!, 2)?.claims).toContainEqual(expect.objectContaining({ kind: 'completed', content: 'Done: Shipped.' }));
-      const closureSql = statements.filter((sql) => sql.includes('c.supersedes_id=?'));
-      expect(closureSql).toHaveLength(1);
-      const plan = reader.prepare(`EXPLAIN QUERY PLAN ${closureSql[0]}`).all('memory', 'work', closure.sessionId, 2) as Array<{ detail: string }>;
-      // The unindexed memories lookup must be the outer loop; nested, it repeats for every session event.
-      expect(plan[0]!.detail).toMatch(/^(?:SCAN|SEARCH) c\b/u);
+      const memorySql = statements.filter((sql) => /\bFROM memories\b/u.test(sql));
+      expect(memorySql).toHaveLength(1);
+      const plan = (reader.prepare(`EXPLAIN QUERY PLAN ${memorySql[0]}`).all(closure.sessionId, 2) as Array<{ detail: string }>).map(({ detail }) => detail);
+      expect(plan).toContainEqual(expect.stringMatching(/^SEARCH m USING INDEX \S+ \(id=\?\)/u));
+      expect(plan.filter((detail) => /^SCAN m\b/u.test(detail))).toEqual([]);
     } finally {
       database?.close();
       service.close();

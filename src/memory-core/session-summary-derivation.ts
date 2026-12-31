@@ -124,31 +124,28 @@ export function deriveSessionSummary(database: Database.Database, sessionId: str
   }
 
   const memoryClaims: SessionSummaryClaimInput[] = [];
+  // Resolve session membership before reading memories. A plain join reads every memory of every
+  // project, which outlasts host timeouts when the file cache is cold.
   const rows = database.prepare(`
-    SELECT DISTINCT m.* FROM memories m JOIN memory_evidence me ON me.memory_id=m.id
-    JOIN session_events se ON se.evidence_id=me.evidence_id
-    WHERE se.session_id=? AND se.sequence<=?
-      AND (m.status='current' OR (m.kind='handoff' AND m.status='superseded'))
+    SELECT m.* FROM memories m
+    WHERE m.id IN (
+      SELECT me.memory_id FROM memory_evidence me
+      WHERE me.evidence_id IN (SELECT evidence_id FROM session_events WHERE session_id=? AND sequence<=?)
+    ) AND m.status IN ('current','superseded')
     ORDER BY m.created_at DESC,m.id
   `).all(sessionId, watermark) as Array<Record<string, unknown>>;
-  const memories = hydrateMemoryRows(database, rows).records;
-  for (const memory of memories.values()) {
+  const memories = [...hydrateMemoryRows(database, rows).records.values()];
+  for (const memory of memories) {
+    if (memory.status === 'superseded' && memory.kind !== 'handoff') continue;
     const supportIds = memory.evidenceIds.filter((id) => evidenceById.has(id));
     const content = memoryClaimContent(memory.title, memory.content, memory.kind === 'handoff');
     if (!content || supportIds.length === 0) continue;
     if (memory.kind === 'handoff' && memory.status === 'superseded') {
       // A closure is a completed claim only when the closure itself has in-session support.
-      // CROSS JOIN fixes the loop order: supersedes_id has no index, so a nested memories lookup
-      // would rescan the whole table for every session event.
-      const closureRow = database.prepare(`
-        SELECT DISTINCT c.* FROM memories c CROSS JOIN memory_evidence me ON me.memory_id=c.id
-        CROSS JOIN session_events se ON se.evidence_id=me.evidence_id
-        WHERE c.supersedes_id=? AND c.topic_key=? AND c.kind<>'handoff'
-          AND c.status IN ('current','superseded') AND se.session_id=? AND se.sequence<=?
-        ORDER BY c.id LIMIT 1
-      `).get(memory.id, memory.topicKey, sessionId, watermark) as Record<string, unknown> | undefined;
-      if (!closureRow) continue;
-      const closure = hydrateMemoryRows(database, [closureRow]).records.values().next().value!;
+      const closure = memories
+        .filter((item) => item.supersedesId === memory.id && item.topicKey !== null && item.topicKey === memory.topicKey && item.kind !== 'handoff')
+        .sort((left, right) => (left.id < right.id ? -1 : 1))[0];
+      if (!closure) continue;
       const closureContent = memoryClaimContent(closure.title, closure.content);
       const closureSupports = closure.evidenceIds.filter((id) => evidenceById.has(id));
       if (closureContent && closureSupports.length > 0) memoryClaims.push({ kind: 'completed', content: closureContent, supportIds: [...new Set([...closureSupports, ...supportIds])] });
