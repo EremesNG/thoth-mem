@@ -381,15 +381,25 @@ export function sessionActivityWatermark(database: Database.Database, sessionId:
   return (database.prepare("SELECT coalesce(max(se.sequence),0) AS watermark FROM session_events se JOIN evidence e ON e.id=se.evidence_id WHERE se.session_id=? AND e.kind<>'session_summary'").get(sessionId) as { watermark: number }).watermark;
 }
 
-/** One scoped aggregate over indexed session events; summary writes never count as activity. */
+/**
+ * Orders sessions by their last event, since events are appended in time order; summary writes never
+ * count as activity. Reading captured_at walks past the evidence content, so aggregating it over
+ * every event reads the whole project's evidence from disk.
+ */
 export function previousSessionByActivity(database: Database.Database, scope: ProjectReadScope, currentSessionId: string | null): { id: string; watermark: number } | undefined {
   return database.prepare(`
-    SELECT s.id,max(se.sequence) AS watermark
-    FROM sessions s JOIN session_events se ON se.session_id=s.id
+    SELECT last.id,last.watermark
+    FROM (
+      SELECT s.id,(
+        SELECT se.sequence FROM session_events se JOIN evidence e ON e.id=se.evidence_id
+        WHERE se.session_id=s.id AND e.kind<>'session_summary'
+        ORDER BY se.sequence DESC LIMIT 1
+      ) AS watermark
+      FROM sessions s WHERE ${scope.where('s.project_id')} AND s.id<>?
+    ) last
+    JOIN session_events se ON se.session_id=last.id AND se.sequence=last.watermark
     JOIN evidence e ON e.id=se.evidence_id
-    WHERE ${scope.where('s.project_id')} AND s.id<>? AND e.kind<>'session_summary'
-    GROUP BY s.id
-    ORDER BY max(julianday(e.captured_at)) DESC,s.id ASC
+    ORDER BY julianday(e.captured_at) DESC,last.id ASC
     LIMIT 1
   `).get(scope.parameter, currentSessionId ?? '') as { id: string; watermark: number } | undefined;
 }

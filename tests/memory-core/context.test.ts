@@ -6,8 +6,44 @@ import Database from 'better-sqlite3';
 import { describe, expect, it } from 'vitest';
 
 import { MemoryService } from '../../src/memory-core/service.js';
+import { previousSessionByActivity, projectIdReadScope } from '../../src/memory-core/sqlite/ledger.js';
 
 describe('progressive context funnel', () => {
+  it('selects the previous session from the last activity of each session, without aggregating all evidence', () => {
+    const root = mkdtempSync(join(tmpdir(), 'thoth-previous-session-'));
+    const databasePath = join(root, 'memory.sqlite');
+    const service = new MemoryService({ databasePath });
+    const project = { key: 'repo:previous', name: 'previous' };
+    let database: Database.Database | undefined;
+    try {
+      const save = (rootSessionKey: string, minute: number) => service.save({
+        project, session: { harness: 'pi', rootSessionKey },
+        evidence: { kind: 'root_prompt', content: `Prompt ${rootSessionKey} ${minute}`, capturedAt: `2026-01-01T00:0${minute}:00.000Z` },
+      });
+      const older = save('older', 1);
+      save('newer', 2);
+      const newer = save('newer', 3);
+      const current = save('current', 4);
+      // The summary is the last event of the older session, but it is not activity.
+      expect(service.deriveAndPersistSessionSummary(older.sessionId!)).not.toBeNull();
+
+      const reader = database = new Database(databasePath, { readonly: true });
+      const statements: string[] = [];
+      const recorder = { prepare: (sql: string) => { statements.push(sql); return reader.prepare(sql); } } as unknown as Database.Database;
+      const scope = projectIdReadScope([current.projectId]);
+      expect(previousSessionByActivity(recorder, scope, current.sessionId)).toEqual({ id: newer.sessionId, watermark: 2 });
+      expect(previousSessionByActivity(recorder, scope, newer.sessionId)).toEqual({ id: current.sessionId, watermark: 1 });
+      expect(previousSessionByActivity(recorder, scope, null)).toEqual({ id: current.sessionId, watermark: 1 });
+      expect(previousSessionByActivity(recorder, projectIdReadScope(['missing']), null)).toBeUndefined();
+      const plan = (reader.prepare(`EXPLAIN QUERY PLAN ${statements[0]}`).all(current.projectId, '') as Array<{ detail: string }>).map(({ detail }) => detail);
+      expect(plan.filter((detail) => /GROUP BY|^SCAN (?:e|se)\b/u.test(detail))).toEqual([]);
+    } finally {
+      database?.close();
+      service.close();
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
   it('names the missing session field and explains project-only context', () => {
     const service = new MemoryService({ databasePath: ':memory:' });
     try {
