@@ -261,11 +261,11 @@ export function createPiExtension(options: PiExtensionOptions = {}): (pi: PiExte
         const reason = typeof event.reason === 'string' ? event.reason : 'startup';
         await dispatch(piSessionStartInput(run, reason), context, bridge, isCurrent);
         if (!isCurrent()) return;
+        // The branch already carries this recovery, so another one would only be discarded.
+        if (reason === 'reload' && hasRecoverySinceCompaction(context)) return;
         const recovered = await dispatch(piRecoveryInput(run, 'start'), context, bridge, isCurrent);
         if (!isCurrent()) return;
-        const recovery = reason === 'reload' && hasRecoverySinceCompaction(context)
-          ? undefined
-          : recoveryWithProvenance(recovered, run.rootSessionKey, run.project, 'pi');
+        const recovery = recoveryWithProvenance(recovered, run.rootSessionKey, run.project, 'pi');
         delivery = recovery ? { recovery, fallbackDelivered: false } : undefined;
       } catch {
         if (start !== starts) return;

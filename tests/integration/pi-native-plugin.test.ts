@@ -252,7 +252,7 @@ describe('Pi native extension', () => {
       if (delivers) expect(first).toMatchObject({ message: { customType: 'thoth-mem-recovery', display: false, content: expect.stringContaining('root_session_id=root;') } });
       else expect(first).toBeUndefined();
       expect(await handlers.get('before_agent_start')!({}, context)).toBeUndefined();
-      expect(calls.map(({ operation }) => operation)).toEqual(['enroll', 'recover']);
+      expect(calls.map(({ operation }) => operation)).toEqual(delivers ? ['enroll', 'recover'] : ['enroll']);
     } finally { service.close(); }
   });
 

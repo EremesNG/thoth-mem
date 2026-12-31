@@ -108,7 +108,7 @@ The Pi extension maps documented events as follows:
 
 | Pi event | Lifecycle behavior |
 | --- | --- |
-| `session_start` | Resolve `cwd` and session-manager ID, enroll and recover without creating an untouched session, and schedule one bounded delivery (except reload with a recovery message after the latest compaction). |
+| `session_start` | Resolve `cwd` and session-manager ID, enroll and recover without creating an untouched session, and schedule one bounded delivery. A reload whose branch has a recovery message after the latest compaction only enrolls. |
 | `input` | Capture only `interactive` or `rpc` root input after privacy sanitation; hash the session, leaf, source, streaming mode, and sanitized text for idempotency. `extension` input is excluded. |
 | `before_agent_start` | Return the pending recovery once as a persisted hidden `thoth-mem-recovery` message (`display: false`), without changing the system prompt or its sections. After identity-only fallback, retry `recover` on later root prompts until one verified block is delivered; otherwise return nothing and dispatch no recovery. No per-request `context` hook is registered. |
 | `session_before_compact` | Record a checkpoint event from stable IDs/reason/retry metadata and derive or reuse a session summary from citable session evidence, without copying model, tool, or branch content. |
