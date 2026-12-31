@@ -45,7 +45,8 @@ export interface McpChildClientOptions {
 }
 
 export interface McpChildClient {
-  callTool(name: MemoryToolName, arguments_: Record<string, unknown>, signal?: AbortSignal): Promise<Record<string, unknown>>;
+  /** `requestTimeoutMs` overrides the client's request limit for this call. */
+  callTool(name: MemoryToolName, arguments_: Record<string, unknown>, signal?: AbortSignal, requestTimeoutMs?: number): Promise<Record<string, unknown>>;
   close(): Promise<void>;
 }
 
@@ -240,14 +241,14 @@ export function createMcpChildClient(options: McpChildClientOptions): McpChildCl
   };
 
   return {
-    async callTool(name, arguments_, signal) {
+    async callTool(name, arguments_, signal, requestTimeoutMs = timeoutMs) {
       if (signal?.aborted) throw boundedError(new Error('request aborted'), options);
       let active: McpChildConnection | undefined;
       const callGeneration = generation;
       try {
         active = await timed(connect(callGeneration, signal), signal, options.startupTimeoutError?.() ?? new McpChildStartupTimeoutError(), startupTimeoutMs);
         if (signal?.aborted) throw new Error('request aborted');
-        const value = await timed(active.callTool(name, arguments_, signal), signal);
+        const value = await timed(active.callTool(name, arguments_, signal), signal, undefined, requestTimeoutMs);
         const serialized = JSON.stringify(value);
         if (Buffer.byteLength(serialized, 'utf8') > maxOutputBytes) throw new Error('response exceeded output limit');
         const record = asRecord(value);

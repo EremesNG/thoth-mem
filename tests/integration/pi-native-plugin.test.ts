@@ -747,8 +747,32 @@ describe('Pi native extension', () => {
     const context = { cwd, sessionManager: { getSessionId: () => 'session-1', getLeafId: () => 'leaf-1' }, ui: { notify } };
     await handlers.get('session_start')!({}, context);
     await handlers.get('session_before_compact')!({ reason: 'threshold', preparation: { firstKeptEntryId: 'entry-1' } }, context);
+    await vi.waitFor(() => expect(notify).toHaveBeenCalled());
     expect(notify.mock.calls).toEqual([[`thoth-mem degraded: pi_lifecycle_request_failed (checkpoint_pre_compact: ${reason})`, 'warning']]);
     expect(diagnostics).toEqual(['pi_lifecycle_request_failed']);
+    await handlers.get('session_shutdown')!({ reason: 'reload' }, context);
+  });
+
+  it('starts compaction without waiting for the checkpoint and gives compaction calls a longer limit', async () => {
+    const cwd = mkdtempSync(join(tmpdir(), 'thoth-pi-compact-background-')); roots.push(cwd);
+    const handlers = new Map<string, (event: Record<string, unknown>, context: Record<string, unknown>) => Promise<unknown> | unknown>();
+    const limits: Array<[unknown, number | undefined]> = [];
+    let finishCheckpoint!: () => void;
+    const client: PiMcpClient = {
+      callTool: async (_name, args, _signal, requestTimeoutMs) => {
+        limits.push([args.operation, requestTimeoutMs]);
+        if (args.operation === 'checkpoint_pre_compact') await new Promise<void>((resolve) => { finishCheckpoint = resolve; });
+        return { structuredContent: { data: { outcome: 'degraded' } } };
+      },
+      close: async () => undefined,
+    };
+    createPiExtension({ client })({ registerTool: () => undefined, on: (name, handler) => handlers.set(name, handler) });
+    const context = { cwd, sessionManager: { getSessionId: () => 'session-1', getLeafId: () => 'leaf-1' } };
+    await handlers.get('session_start')!({}, context);
+    await handlers.get('session_before_compact')!({ reason: 'threshold', preparation: { firstKeptEntryId: 'entry-1' } }, context);
+    await handlers.get('session_compact')!({ reason: 'threshold', compactionEntry: { id: 'entry-2', summary: 'Goal' } }, context);
+    finishCheckpoint();
+    expect(limits).toEqual([['enroll', undefined], ['recover', undefined], ['checkpoint_pre_compact', 30_000], ['guide_post_compact', 30_000]]);
     await handlers.get('session_shutdown')!({ reason: 'reload' }, context);
   });
 

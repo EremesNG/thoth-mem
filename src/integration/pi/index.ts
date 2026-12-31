@@ -93,6 +93,10 @@ function lifecycleArguments(input: ReturnType<typeof piSessionStartInput>): Reco
   };
 }
 
+// A stalled machine can delay a child that sat idle, and timing out discards its work.
+// Compaction already takes minutes, so it can wait longer than prompts and tools.
+const COMPACTION_TIMEOUT_MS = 30_000;
+
 function lifecycleFailureReason(error: unknown): string {
   const message = error instanceof Error ? error.message : String(error);
   const prefix = `${PI_MCP_ERROR_PREFIX}: `;
@@ -152,7 +156,8 @@ export function createPiExtension(options: PiExtensionOptions = {}): (pi: PiExte
 
     const dispatch = async (input: ReturnType<typeof piSessionStartInput>, context?: PiExtensionContext, target = bridge, isCurrent = (): boolean => true): Promise<LifecycleResult | undefined> => {
       try {
-        const result = await target.callTool(input.project.key, 'mem_session', lifecycleArguments(input));
+        const compaction = input.operation === 'checkpoint_pre_compact' || input.operation === 'guide_post_compact';
+        const result = await target.callTool(input.project.key, 'mem_session', lifecycleArguments(input), undefined, compaction ? COMPACTION_TIMEOUT_MS : undefined);
         if (result.isError === true) {
           const error = mcpToolErrorEnvelope(result)?.error;
           throw new Error(error ? `${error.code}: ${error.message}` : 'memory tool returned an error');
@@ -323,10 +328,13 @@ export function createPiExtension(options: PiExtensionOptions = {}): (pi: PiExte
     pi.on('session_before_compact', async (event, context) => {
       const start = starts;
       await startReady;
-      if (start !== starts || !state) return;
+      const run = state;
+      if (start !== starts || !run) return;
       try {
         const preparation = asRecord(event.preparation) ?? {};
-        await dispatch(piPreCompactInput(state, { firstKeptEntryId: typeof preparation.firstKeptEntryId === 'string' ? preparation.firstKeptEntryId : undefined, reason: typeof event.reason === 'string' ? event.reason : 'manual', isRetry: event.willRetry === true }), context);
+        // Pi uses no result from the checkpoint, so compaction does not wait for it. The shared
+        // child still handles it before the post-compact call.
+        void dispatch(piPreCompactInput(run, { firstKeptEntryId: typeof preparation.firstKeptEntryId === 'string' ? preparation.firstKeptEntryId : undefined, reason: typeof event.reason === 'string' ? event.reason : 'manual', isRetry: event.willRetry === true }), context, bridge, () => start === starts && state === run);
       } catch { report('pi_pre_compact_failed', context); }
     });
     pi.on('session_compact', async (event, context) => {
